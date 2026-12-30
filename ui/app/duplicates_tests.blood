@@ -1,0 +1,92 @@
+namespace playcaddy.gui
+
+@tag("gui_native")
+test "poda3d Settings review and grouping use stable ids, bounded pages and fast_hover" {
+    let live = shell_fixture()?
+    settings_load(mut live, [("appearance.reduced_motion", "true")])
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.Category(3)), 2)
+    let root = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer).child("group-library").child("line-library.duplicates")
+    click_node(mut live, mut scene, root.child("scan"))?
+    assert live.pending.any({ w => w is .Duplicates(1, .Scan) })
+    let pair = playcaddy.app.DuplicatePair { name: "Quest", year_from: 1999, year_to: 2011, id_a: 12, id_b: 24 }
+    let review = playcaddy.app.DuplicateReview { scanned: 20, grouped: 2, undecided: [pair],
+        clusters: [playcaddy.app.DuplicateCluster { name: "Saga $i", ids: [1, 2], reasons: ["otra edición"] } for i in 0..7u64] }
+    duplicate_answer(mut live, 1, false, .Some(review))
+    let join = root.child("item-0").child("join")
+    sweep(mut live, mut scene, [root.child("scan"), root.child("group"), join])?
+    assert scene.rect_of(root.child("item-6")).is_none()
+    dispatch_click(mut live, .Drawer(.Duplicates(1, .Page(6))), 3)
+    assert copy_card(live.quiet.duplicates).rows.len() == 2
+    dispatch_click(mut live, .Drawer(.Duplicates(1, .Page(0))), 4)
+    click_node(mut live, mut scene, join)?
+    assert live.pending.any({ w => w is .Duplicates(2, .Merge(12, 24)) })
+    duplicate_answer(mut live, 2, true, .Some(playcaddy.app.DuplicateReview {}))
+    dispatch_click(mut live, .Drawer(.Duplicates(1, .Merge(12, 24))), 5)
+    assert !live.quiet.duplicates.busy
+    click_node(mut live, mut scene, root.child("group"))?
+    assert live.pending.any({ w => w is .Duplicates(3, .Regroup) })
+}
+
+@tag("gui_native")
+test "poda3d Dossier copy actions are paint-only, scoped to the loaded game and invalidated on save" {
+    let live = page_live()?
+    settings_load(mut live, [("appearance.reduced_motion", "true")])
+    dispatch_click(mut live, .Tab(0), 1)
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 2560.0, 1440.0)
+    let root = playcaddy.renderer.dossier_id(3, 0).child("page").child("columns").child("editorial").child("copies")
+    let copy = root.child("copy-7")
+    let join = root.child("copy-8").child("join")
+    let cases: Vec<(ui.Id, playcaddy.renderer.DuplicateAction)> = [(copy.child("open"), .Open(7)), (copy.child("show"), .Primary(3, 7)),
+        (copy.child("split"), .Split(7)), (join, .Merge(3, 8))]
+    for (node, action) in cases {
+        let revision = live.quiet.duplicates.revision
+        live.state.chrome.copies = playcaddy.renderer.CopiesView { game: 3, revision, rows: [
+            playcaddy.renderer.CopyRow { id: 7, installed: true, store: "GOG", year: 2000, hidden: false, primary: false, grouped: true },
+            playcaddy.renderer.CopyRow { id: 8, installed: false, store: "Epic", year: 2011, hidden: false, primary: false, grouped: false }] }
+        live.pending.clear()
+        sweep(mut live, mut scene, [copy.child("open"), copy.child("show"), copy.child("split"), join])?
+        click_node(mut live, mut scene, node)?
+        assert live.pending.any({ w => w is .Duplicates(_, sent) && sent == action })
+        if action is .Open(_) { continue }
+        duplicate_answer(mut live, revision + 1, true, .Some(playcaddy.app.DuplicateReview {}))
+        assert live.state.chrome.copies.game == 0 && live.requested.is_none() && live.copies_asked.is_none()
+        dispatch_click(mut live, .CopyAction(3, revision, action), 3)
+        assert !live.quiet.duplicates.busy
+    }
+}
+
+@tag("db_native")
+test "poda3d service finds ungrouped Roman siblings then loads a secondary absent from the library" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        {
+            let db = playcaddy.db.open_raw_ready("/profile/playcaddy.sqlite")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO games(id,name,release_date) VALUES(3,'Quest II','2000'),(8,'Quest 2','2011')")?
+        }
+        app.reload_games()
+        let updates = std.sync.Channel.new<Update>(4)
+        defer std.sync.Channel.release(move updates)
+        let env = std.sys.EnvMap.empty()
+        for grouped in [false, true] {
+            service_command(mut app, .Metadata(3), updates, env)?
+            assert updates.try_recv()? is .Metadata { id: 3, data: .Some(d) } && d.copies == 1
+            service_command(mut app, .Posters(.Copies(3)), updates, env)?
+            let .Posters(data) = updates.try_recv()? else { fail NotFound {} }
+            assert data.answer is .Copies(view) && view.rows.len() == 1 && view.rows[0].id == 8 && view.rows[0].grouped == grouped
+            if !grouped {
+                service_command(mut app, .Duplicates(1, .Merge(3, 8)), updates, env)?
+                assert updates.try_recv()? is .Duplicates(1, true, .Some(r)) && r.grouped == 1
+                assert app.games.len() == 1
+            }
+        }
+        assert (try app.launch_game(8)).err() == .Some(.InvalidAction)
+        app.read_only = true
+        service_command(mut app, .Duplicates(2, .Split(8)), updates, env)?
+        assert updates.try_recv()? is .Duplicates(2, true, .None)
+    }
+}

@@ -71,7 +71,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
 ### Key Architectural Contracts (Frozen After W3 Five-Pilot Dogfood)
 1. **Plugin Protocol v1 (`docs/contracts/plugin-v1.md`)**:
    - **One wire protocol (JSON-RPC 2.0 over stdio), two trust classes**:
-     - `lua` (27 plugins): sandboxed `pkg/lua` running **out-of-process** via `playcaddy.exe --plugin-host` (spawned on demand, terminated when idle → `0` idle processes). No raw `io`/`os`/FFI/sockets; host broker enforces every declared capability (`games.read/propose`, `hltb.write`, `achievements.write`, `media.import`, `net:https:<host>`, `fs.read/write:<scope>`, `auth:<provider>`, `run:<tool>`, `ui.contribute`).
+     - `lua` (25 plugins): sandboxed `pkg/lua` running **out-of-process** via `playcaddy.exe --plugin-host` (spawned on demand, terminated when idle → `0` idle processes). No raw `io`/`os`/FFI/sockets; host broker enforces every declared capability (`games.read/propose`, `hltb.write`, `achievements.write`, `media.import`, `net:https:<host>`, `fs.read/write:<scope>`, `auth:<provider>`, `run:<tool>`, `ui.contribute`).
      - `trusted-worker` (3 plugins: `ludusavi`, `sunshine`, `xbox-library`): external executables over the same JSON-RPC protocol, explicitly labeled **"full access / trusted"** (Job Objects provide resource/cleanup containment, never mislabeled as a security sandbox).
    - **Declarative UI only**: Plugins contribute typed data & action IDs into named slots (`details.<section>`, `home.sections`, `sidebar.items`, `game.badges`, `game.context_actions`, `fullscreen.home`, `fullscreen.game`, `settings.<plugin>`). **No modal dialogs, no plugin windows, no HTML injection, no private APIs for first-party plugins.**
 2. **Theme Spec v1 (`docs/contracts/theme-v1.md`)**:
@@ -85,7 +85,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
 
 ## 4. Extension capability mapping
 
-The original wave plan below is historical. The current bundle has **30 packages** (27 Lua, 3 trusted workers). See [archived packages](../archived-plugins/) for retirements. Core now writes optional OBS text, F3 tidies links, and the Hub breaks down the selected year. The Dossier finds related games and company credits from local facets; image refresh can target games missing artwork. Mi partida reads acquisition, moods and ordered lists directly; library settings unify duplicate terms on request.
+The original wave plan below is historical. The current bundle has **28 packages** (25 Lua, 3 trusted workers). See [archived packages](../archived-plugins/) for retirements. Core now writes optional OBS text, F3 tidies links, and the Hub breaks down the selected year. The Dossier finds related games and company credits from local facets; image refresh can target games missing artwork. Mi partida reads acquisition, moods and ordered lists directly; library settings unify duplicate terms and review repeated games. Core groups copies and the Dossier manages the primary.
 
 The design assigns features to Core, the theme engine or independent packages. This is a scope map, not a guarantee of working store authentication or complete feature parity.
 
@@ -113,7 +113,7 @@ playcaddy/
 ├── themes/                # customnovax/, aniki-remake/ (theme.toml + clean assets)
 ├── core/winhost/shims/    # Thin C ABI shims: media-foundation, controller (XInput), webview2, platform (WinHTTP/DPAPI/JobObjects)
 ├── importer/              # Disposable C#/.NET CLI using Playnite's LiteDB version + reconciliation report
-├── plugins/<slug>/        # 30 independent mini-packages (each: plugin.toml, src/, tests/, README.md, LICENSE)
+├── plugins/<slug>/        # 28 independent mini-packages (each: plugin.toml, src/, tests/, README.md, LICENSE)
 ├── flow-launcher-plugin/  # Upgraded Flow Launcher C# plugin (live IPC + atomic fallback, HLTB, !fav, !installed)
 ├── tests/                 # contracts, integration, migration, performance, fixtures
 ├── docs/                  # Design brief, patterns and contracts/{plugin,theme,import,flow}-v1.md

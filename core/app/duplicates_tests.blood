@@ -1,0 +1,119 @@
+namespace playcaddy.app
+
+test "poda3d duplicate keys keep editions apart and only fold non-leading numerals except X" {
+    assert copy_spelling("  King's™—Quest®:  II –  R’ ") == "kings quest ii r"
+    assert numbered_title(copy_spelling("I Am Alive")) == "i am alive"
+    assert numbered_title(copy_spelling("Mega Man X")) == "mega man x"
+    assert numbered_title("quest i ii ix x xi xvi") == "quest 1 2 9 x 11 16"
+    for suffix in EDITIONS { assert edition_parts("quest ii $suffix") == ("quest ii", suffix.clone()) }
+    assert duplicate_year("1950-01-01") == 1950 && duplicate_year("2100") == 2100
+    for bad in ["9998", "1949-02", "2101", "", "20é9"] { assert duplicate_year(bad) == 0 }
+}
+
+test "poda3d duplicate split anchors windows and gives a veto precedence over transitive same" {
+    let copies: Vec<EditionCopy> = [EditionCopy { id: 3, year: 2011 }, EditionCopy { id: 1, year: 2009 }, EditionCopy { id: 4 }, EditionCopy { id: 2, year: 2010 }]
+    let answers = CopyAnswers {}
+    let sets = split_copies(copies.clone(), answers)
+    assert [[m.id for m in s.members] for s in sets] == [[1, 2], [3], [4]]
+    let _ = answers.same.insert((1, 3))
+    assert split_copies(copies.clone(), answers).len() == 1
+    let _ = answers.other.insert((1, 3))
+    let _ = answers.same.insert((2, 3))
+    assert [[m.id for m in s.members] for s in split_copies(copies, answers)] == [[1], [2, 3], [4]]
+}
+
+test "poda3d duplicate primary orders each tie and refuses an entirely hidden group" {
+    let choices: Set<i64> = [9, 10]
+    let copies: Vec<EditionCopy> = [EditionCopy { id: 10, hidden: true }, EditionCopy { id: 9 }, EditionCopy { id: 8, installed: true },
+        EditionCopy { id: 7, rank: 0 }, EditionCopy { id: 6, seconds: 100 }, EditionCopy { id: 5, favorite: true }, EditionCopy { id: 1 }, EditionCopy { id: 2 }]
+    assert shown_copy([copies[0]], choices).is_none()
+    assert shown_copy(copies, choices) is .Some(best) && best.id == 9
+    for i in 1..copies.len() { assert shown_copy(copies[i..], choices) is .Some(winner) && winner.id == copies[i].id }
+}
+
+@tag("db_native")
+test "poda3d duplicate native grouping round trips legacy choices, answers, owners and corrupt input" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/profile")?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("""
+                INSERT INTO games(id,name,is_installed,is_hidden,release_date) VALUES
+                    (1,'Quest II',1,0,'2000'),(2,'Quest 2',0,0,'2001'),(3,'Quest II',0,0,'2010'),(4,'Quest 2',1,1,'2000'),
+                    (5,'Quest II GOTY',0,0,'9998'),(6,'Quest II',0,0,'2000'),(7,'Quest II',0,0,'2000');
+                INSERT INTO duplicate_groups(id,group_key,created_at) VALUES(1,'manual','now'),(2,'old#1','now');
+                INSERT INTO duplicate_members(group_id,game_id,is_primary) VALUES(1,6,0),(1,7,1),(2,1,1),(2,2,0);
+                """)?
+        }
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let _ = playcaddy.db.set_plugin_kv(mut db, DUPLICATE_HIDER_ID, "choices", "[2,99]")?
+            let _ = playcaddy.db.set_plugin_kv(mut db, DUPLICATE_HIDER_ID, "said", r#"{"same":"12:13","other":"14:15"}"#)?
+            let _ = playcaddy.db.set_plugin_kv(mut db, DUPLICATE_HIDER_ID, "made", std.json.encode("old#1"))?
+        }
+        let scan = app.scan_duplicates()?
+        assert scan.scanned == 7 && scan.undecided.len() == 1 && scan.undecided[0].year_from == 2000 && scan.undecided[0].year_to == 2010
+        assert scan.clusters.len() == 1 && scan.clusters[0].reasons == ["mismo título", "otra edición", "otra forma de escribir el número", "años distintos"]
+        assert app.regroup_duplicates()?.grouped == 2
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let groups = playcaddy.db.copy_groups(mut db)?
+            assert groups.len() == 2 && groups[0].primary == 7 && groups[0].key == "manual"
+            assert groups[1].primary == 2 && groups[1].ids == [1, 2, 4]
+            assert playcaddy.db.get_plugin_kv(mut db, DUPLICATE_HIDER_ID, "made")? is .Some(row) && row.value_json == std.json.encode("quest 2#1")
+        }
+        assert (try app.duplicate_set_primary(2, 4)).is_err()
+        let _ = app.duplicate_set_primary(2, 1)?
+        assert app.duplicate_merge(1, 3)?.undecided.is_empty()
+        assert app.duplicate_split(3)?.undecided.is_empty()
+        let _ = app.regroup_duplicates()?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let groups = playcaddy.db.copy_groups(mut db, 1)?
+            assert groups[0].primary == 1 && groups[0].ids == [1, 2, 4]
+            assert playcaddy.db.get_plugin_kv(mut db, DUPLICATE_HIDER_ID, "choices")? is .Some(row) && row.value_json == "[1,99]"
+            let saved = copy_answers(mut db)?
+            assert saved.same.contains((12, 13)) && saved.other.contains((14, 15)) && saved.other.contains((1, 3)) && !saved.same.contains((1, 3))
+        }
+        for (key, bad) in [("said", r#"{"same":"1:3|bad","other":""}"#), ("choices", "[2,\"bad\"]")] {
+            {
+                let db = app.database()?
+                defer playcaddy.db.Database.close(move db)
+                let _ = playcaddy.db.set_plugin_kv(mut db, DUPLICATE_HIDER_ID, key, bad)?
+            }
+            assert (try app.duplicate_split(1)).is_err()
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_plugin_kv(mut db, DUPLICATE_HIDER_ID, key)? is .Some(row) && row.value_json == bad
+            assert playcaddy.db.copy_groups(mut db, 1)?[0].ids == [1, 2, 4]
+            let _ = playcaddy.db.set_plugin_kv(mut db, DUPLICATE_HIDER_ID, "said", r#"{"same":"","other":""}"#)?
+        }
+    }
+}
+
+@tag("db_native")
+test "poda3d launching a collapsed installed secondary uses its stored play action and native tracker" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = action_profile()?
+        {
+            let raw = raw_connection(app.root)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("UPDATE games SET name='Doom' WHERE id=2")?
+        }
+        let _ = app.regroup_duplicates()?
+        let _ = app.duplicate_set_primary(1, 2)?
+        assert !app.games.any({ g => g.id == 1 })
+        let calls = Mutex.new(ActionCalls {})
+        defer { let _ = Mutex.into_inner(move calls) }
+        provide { ActionHost(calls), NoPrograms } {
+            app.launch_game(1)?
+            assert calls.with({ c => c.tracked.len() == 1 && c.tracked[0].game_id == 1 && c.tracked[0].action_name == "Original" })
+            assert app.tracker.active_game_id == .Some(1)
+        }
+    }
+}

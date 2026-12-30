@@ -164,7 +164,7 @@ priv fn posters_unread(ask: PostersAsk, today: str) -> PostersData fails { playc
     PostersData { today: today.clone(), cells: [], answer }
 }
 
-priv fn posters_work(app: playcaddy.app.AppRuntime, ask: PostersAsk) -> PostersData
+priv fn posters_work(app: playcaddy.app.AppRuntime, ask: PostersAsk, siblings: Vec<i64> = []) -> PostersData
     needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
     let today = playcaddy.db.now_rfc3339()
     let db = app.database() catch { _ => return posters_unread(ask, today)? }
@@ -173,7 +173,7 @@ priv fn posters_work(app: playcaddy.app.AppRuntime, ask: PostersAsk) -> PostersD
         .Load => {},
         .Sessions(id) => return PostersData { cells: [], answer: .Sessions(id, (try read_sessions(mut db, id, today)).ok()), today },
         .Exclusions => return PostersData { today, cells: [], answer: .Exclusions((try playcaddy.db.list_exclusions(mut db)).ok()) },
-        .Copies(id) => return PostersData { today, cells: [], answer: .Copies(playcaddy.renderer.CopiesView { game: id, rows: read_copies(mut db, id) ?? [] }) },
+        .Copies(id) => return PostersData { today, cells: [], answer: .Copies(playcaddy.renderer.CopiesView { game: id, rows: read_copies(mut db, id, siblings) ?? [] }) },
         .Unshared(id) => return PostersData { today, cells: [], answer: .Unshared(id, (try playcaddy.db.get_game_discord_suppress(mut db, id)).ok()) },
         .Forms(ids) => {
             let forms = [form for id in ids if (try playcaddy.db.load_game_form(mut db, id)).ok() is .Some(form)]
@@ -207,17 +207,18 @@ priv fn read_sessions(mut db: playcaddy.db.Database, id: i64, today: str) -> pla
         rows: [playcaddy.renderer.SessionRow { id: r.id, started_at: r.started_at.clone(), duration_s: r.duration_s, origin: r.origin.clone(), editable: r.origin == "playcaddy" } for r in rows] }
 }
 
-priv fn read_copies(mut db: playcaddy.db.Database, id: i64) -> Vec<playcaddy.renderer.CopyRow> needs { std.sys.Fs } fails { playcaddy.db.DbError } {
-    let others: Vec<i64> = []
-    for group in playcaddy.db.list_duplicate_groups(mut db)? {
-        let members = playcaddy.db.list_duplicate_members(mut db, group.id)?
-        if !members.any({ m => m.game_id == id }) { continue }
-        for m in members { if m.game_id != id && !others.contains(m.game_id) { others.push(m.game_id) } }
+priv fn read_copies(mut db: playcaddy.db.Database, id: i64, siblings: Vec<i64>) -> Vec<playcaddy.renderer.CopyRow> needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let others: Map<i64, bool> = []
+    for group in playcaddy.db.copy_groups(mut db, id)? {
+        for member in group.ids { if member != id { others.insert(member, member == group.primary) } }
     }
+    let ids = [member for member in others.keys_view()]
+    for sibling in siblings { if !others.contains(sibling) { ids.push(sibling) } }
     let rows: Vec<playcaddy.renderer.CopyRow> = []
-    for other in others {
+    for other in ids {
         let g = playcaddy.db.get_game(mut db, other)?
-        rows.push(playcaddy.renderer.CopyRow { store: playcaddy.components.store_banner_label(g.primary_source), installed: g.is_installed })
+        rows.push(playcaddy.renderer.CopyRow { id: other, store: playcaddy.components.store_banner_label(g.primary_source), installed: g.is_installed,
+            year: playcaddy.app.duplicate_year(g.release_date), hidden: g.is_hidden, grouped: others.contains(other), primary: others.lookup(other) ?? false })
     }
     rows
 }
@@ -252,7 +253,9 @@ priv fn posters_update(mut live: Live, data: PostersData) {
             return project(mut live)
         },
         .Copies(found) => {
-            if live.state.nav.selected_id == .Some(found.game) { live.state.chrome.copies = found.clone() }
+            if live.state.nav.selected_id == .Some(found.game) {
+                live.state.chrome.copies = playcaddy.renderer.CopiesView { revision: live.quiet.duplicates.revision, ..found.clone() }
+            }
             return project(mut live)
         },
     }

@@ -1,0 +1,497 @@
+/// The old packages used two different notions of a title. Only the exact key
+/// (including the edition) may hide anything. The shorter key is for review.
+namespace playcaddy.app
+
+priv const DUPLICATE_HIDER_ID: str = "duplicate-hider"
+priv const EDITIONS: [str; 9] = ["game of the year edition", "game of the year", "goty edition", "goty",
+    "definitive edition", "definitive", "remastered edition", "remastered", "directors cut"]
+priv const COPY_STORES: [str; 12] = ["steam", "gog", "epic", "ea", "ubisoft", "battlenet", "xbox", "playstation", "xbox-cloud", "amazon", "oculus", "other"]
+
+priv fn copy_spelling(title: str) -> str {
+    if title.len() > 256 { return "" }
+    let out = ""
+    let space = false
+    for c in title.ascii_lower_str().chars() {
+        if c is '™' | '®' | '’' | '\'' { continue }
+        if c is '–' | '—' || (c < 128 && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')) {
+            space = !out.is_empty()
+        } else {
+            if space { out.push(" ") }
+            space = false
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn numbered_title(name: str) -> str {
+    let words = name.split(" ")
+    for i in 1..words.len() {
+        let number = match words[i] {
+            "i" => "1", "ii" => "2", "iii" => "3", "iv" => "4", "v" => "5", "vi" => "6", "vii" => "7", "viii" => "8", "ix" => "9",
+            "xi" => "11", "xii" => "12", "xiii" => "13", "xiv" => "14", "xv" => "15", "xvi" => "16", _ => continue,
+        }
+        words[i] = number
+    }
+    std.text.join(words, " ")
+}
+
+priv fn edition_parts(name: str) -> (str, str) {
+    for suffix in EDITIONS {
+        if name.ends_with(" $suffix") { return (name[..name.len() - suffix.len() - 1].clone(), suffix.clone()) }
+    }
+    (name.clone(), "")
+}
+
+pub fn duplicate_year(date: str) -> i64 {
+    if date.len() < 4 { return 0 }
+    let year: i64 = 0
+    for i in 0..4 {
+        let b = date.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        year = year * 10 + b.to_i64() - 48
+    }
+    if year >= 1950 && year <= 2100 { year } else { 0 }
+}
+
+@derive(Copy)
+priv struct EditionCopy {
+    id: i64, year: i64 = 0, installed: bool = false, hidden: bool = false, favorite: bool = false,
+    rank: u64 = 11, seconds: i64 = 0,
+}
+
+priv fn edition_copy(g: playcaddy.db.DuplicateGame) -> EditionCopy {
+    EditionCopy { id: g.id, year: duplicate_year(g.release), installed: g.installed, hidden: g.hidden, favorite: g.favorite,
+        rank: COPY_STORES.find_index({ s => s == g.store }) ?? 11, seconds: g.seconds }
+}
+
+priv fn preferred_copy(a: EditionCopy, b: EditionCopy, choices: Set<i64>) -> bool {
+    if choices.contains(a.id) != choices.contains(b.id) { return choices.contains(a.id) }
+    if a.installed != b.installed { return a.installed }
+    if a.rank != b.rank { return a.rank < b.rank }
+    if a.seconds != b.seconds { return a.seconds > b.seconds }
+    if a.favorite != b.favorite { return a.favorite }
+    a.id < b.id
+}
+
+priv fn shown_copy(members: [EditionCopy], choices: Set<i64>) -> Option<EditionCopy> {
+    let best: Option<EditionCopy> = .None
+    for g in members {
+        if g.hidden { continue }
+        if best is .Some(b) && !preferred_copy(g, b, choices) { continue }
+        best = .Some(g)
+    }
+    best
+}
+
+priv struct CopyAnswers {
+    choices: Set<i64> = [], same: Set<(i64, i64)> = [], other: Set<(i64, i64)> = [], made: Set<str> = [],
+}
+
+priv fn copy_pair(a: i64, b: i64) -> (i64, i64) { if a < b { (a, b) } else { (b, a) } }
+
+priv fn parse_pairs(raw: str) -> Set<(i64, i64)> fails { AppError } {
+    let pairs: Set<(i64, i64)> = []
+    if raw.is_empty() { return pairs }
+    for pair in raw.split("|") {
+        let parts = pair.split(":")
+        if parts.len() != 2 { fail AppError.Database }
+        let a = std.num.parse_i64(parts[0]) ?? 0
+        let b = std.num.parse_i64(parts[1]) ?? 0
+        if a <= 0 || b <= a || pair != "$a:$b" { fail AppError.Database }
+        let _ = pairs.insert((a, b))
+    }
+    pairs
+}
+
+priv fn pairs_text(pairs: Set<(i64, i64)>) -> str {
+    let list = ["$a:$b" for (a, b) in pairs.items_view()]
+    list.sort()
+    std.text.join(list, "|")
+}
+
+priv fn copy_answers(mut db: playcaddy.db.Database) -> CopyAnswers needs { std.sys.Fs } fails { playcaddy.db.DbError, AppError } {
+    let answers = CopyAnswers {}
+    if playcaddy.db.get_plugin_kv(mut db, DUPLICATE_HIDER_ID, "choices")? is .Some(row) {
+        let ids = std.json.decode<Vec<i64>>(row.value_json) catch { _ => fail AppError.Database }
+        for id in ids {
+            if id <= 0 { fail AppError.Database }
+            let _ = answers.choices.insert(id)
+        }
+    }
+    if playcaddy.db.get_plugin_kv(mut db, DUPLICATE_HIDER_ID, "said")? is .Some(row) {
+        let said = std.json.decode<Map<str, str>>(row.value_json) catch { _ => fail AppError.Database }
+        if said.len() != 2 { fail AppError.Database }
+        answers.same = parse_pairs(said.get("same") catch { _ => fail AppError.Database })?
+        answers.other = parse_pairs(said.get("other") catch { _ => fail AppError.Database })?
+    }
+    if playcaddy.db.get_plugin_kv(mut db, DUPLICATE_HIDER_ID, "made")? is .Some(row) {
+        let keys = std.json.decode<str>(row.value_json) catch { _ => fail AppError.Database }
+        if !keys.is_empty() {
+            for key in keys.split("|") {
+                if key.is_empty() { fail AppError.Database }
+                let _ = answers.made.insert(key.clone())
+            }
+        }
+    }
+    answers
+}
+
+priv struct CopySet { members: Vec<EditionCopy>, windows: Set<i64> = [] }
+
+priv fn across_sets(a: CopySet, b: CopySet, pairs: Set<(i64, i64)>) -> bool {
+    if pairs.is_empty() { return false }
+    for x in a.members {
+        for y in b.members { if pairs.contains(copy_pair(x.id, y.id)) { return true } }
+    }
+    false
+}
+
+/// Restart at the smallest id after each join: a newly joined set can bridge
+/// two earlier sets, but a single explicit veto forbids the entire join.
+priv fn join_copies(mut sets: Vec<CopySet>, answers: CopyAnswers, explicit: bool) {
+    if explicit && answers.same.is_empty() { return }
+    let i: u64 = 0
+    while i + 1 < sets.len() {
+        let joined = false
+        for j in i + 1..sets.len() {
+            let matchable = if explicit { across_sets(sets[i], sets[j], answers.same) }
+                else { sets[i].windows.items_view().any({ w => sets[j].windows.contains(w) }) }
+            if !matchable || across_sets(sets[i], sets[j], answers.other) { continue }
+            let other = sets.remove(j) ?? break
+            for w in other.windows.items_view() { let _ = sets[i].windows.insert(w) }
+            sets[i].members.append_move(other.members)
+            joined = true
+            break
+        }
+        i = if joined { 0 } else { i + 1 }
+    }
+}
+
+priv fn split_copies(move members: Vec<EditionCopy>, answers: CopyAnswers) -> Vec<CopySet> {
+    members.sort_by { a, b => a.id.cmp(b.id) }
+    let years = [g.year for g in members if g.year > 0]
+    years.sort()
+    let first: i64 = 0
+    let window: Map<i64, i64> = []
+    for year in years {
+        if year > first + 1 { first = year }
+        window.insert(year, first)
+    }
+    let sets: Vec<CopySet> = []
+    for g in members {
+        let set = CopySet { members: [g] }
+        if window.lookup(g.year) is .Some(w) { let _ = set.windows.insert(w) }
+        sets.push(set)
+    }
+    join_copies(mut sets, answers, true)
+    join_copies(mut sets, answers, false)
+    let dated = sets.count({ s => !s.windows.is_empty() })
+    for s in mut sets {
+        if dated <= 1 || s.windows.is_empty() { let _ = s.windows.insert(0) }
+    }
+    join_copies(mut sets, answers, false)
+    for s in mut sets { s.members.sort_by { a, b => a.id.cmp(b.id) } }
+    sets
+}
+
+pub struct DuplicatePair { pub name: str, pub year_from: i64, pub year_to: i64, pub id_a: i64, pub id_b: i64 }
+pub struct DuplicateCluster { pub name: str, pub ids: Vec<i64>, pub reasons: Vec<str> }
+pub struct DuplicateReview {
+    pub scanned: u64 = 0, pub grouped: u64 = 0,
+    pub undecided: Vec<DuplicatePair> = [], pub clusters: Vec<DuplicateCluster> = [],
+}
+
+priv struct ExactTitle { name: str, members: Vec<EditionCopy> = [] }
+
+priv struct SimilarTitles {
+    name: str, base: str, edition: str, ids: Vec<i64> = [], spellings: Set<str> = [],
+    editions: bool = false, numerals: bool = false, apart: bool = false,
+}
+
+priv fn review_cluster(group: SimilarTitles) -> DuplicateCluster {
+    let reasons: Vec<str> = []
+    if group.ids.len() > group.spellings.len() { reasons.push("mismo título") }
+    if group.editions { reasons.push("otra edición") }
+    if group.numerals { reasons.push("otra forma de escribir el número") }
+    if group.apart { reasons.push("años distintos") }
+    DuplicateCluster { name: group.name.clone(), ids: group.ids.clone(), reasons }
+}
+
+priv fn review_years(mut review: DuplicateReview, name: str, sets: [CopySet], answers: CopyAnswers) {
+    // One question per pair of sets; never ask again about a settled split.
+    for i in 0..sets.len() {
+        for j in i + 1..sets.len() {
+            if across_sets(sets[i], sets[j], answers.other) { continue }
+            let best = DuplicatePair { name: name.clone(), year_from: 0, year_to: 0, id_a: 0, id_b: 0 }
+            for a in sets[i].members {
+                if a.hidden || a.year == 0 { continue }
+                for b in sets[j].members {
+                    if b.hidden || b.year == 0 { continue }
+                    let (x, y) = if a.year < b.year { (a, b) } else { (b, a) }
+                    if y.year - x.year <= best.year_to - best.year_from { continue }
+                    best.year_from = x.year
+                    best.year_to = y.year
+                    best.id_a = x.id
+                    best.id_b = y.id
+                }
+            }
+            if best.year_to - best.year_from >= 2 { review.undecided.push(best) }
+        }
+    }
+}
+
+priv fn managed(group: playcaddy.db.CopyGroup, answers: CopyAnswers) -> bool {
+    answers.made.contains(group.key) && (group.maker_json.is_empty() || group.maker_json == std.json.encode(DUPLICATE_HIDER_ID))
+}
+
+priv struct DuplicatePlan {
+    review: DuplicateReview = DuplicateReview {}, wanted: Vec<playcaddy.db.DuplicateProposal> = [],
+}
+
+priv fn plan_copies(games: Vec<playcaddy.db.DuplicateGame>, groups: Vec<playcaddy.db.CopyGroup>, answers: CopyAnswers) -> DuplicatePlan {
+    let plan = DuplicatePlan {}
+    plan.review.scanned = games.len()
+    let reserved: Set<str> = []
+    let manual: Set<i64> = []
+    for group in groups {
+        if managed(group, answers) { continue }
+        let _ = reserved.insert(group.key.clone())
+        for id in group.ids { let _ = manual.insert(id) }
+        plan.review.grouped += 1
+    }
+    let titles: Map<str, ExactTitle> = []
+    let similar: Map<str, SimilarTitles> = []
+    let ranges: Map<str, (i64, i64)> = []
+    for g in games {
+        let name = copy_spelling(g.name)
+        if name.is_empty() { continue }
+        let title = numbered_title(name)
+        let copy = edition_copy(g)
+        if !manual.contains(g.id) {
+            let i = titles.ensure(title.clone(), ExactTitle { name: g.name.clone() })
+            titles.with_value_mut(i, { mut list => list.members.push(copy) })
+        }
+        let apart = false
+        if copy.year > 0 {
+            let (lo, hi) = ranges.lookup(title) ?? (copy.year, copy.year)
+            let span = (std.num.min(lo, copy.year), std.num.max(hi, copy.year))
+            ranges.insert(title, span)
+            apart = span.1 - span.0 >= 2
+        }
+        let (base, edition) = edition_parts(name)
+        let key = numbered_title(base)
+        let index = similar.ensure(key, SimilarTitles { name: g.name.clone(), base: base.clone(), edition: edition.clone() })
+        similar.with_value_mut(index, { mut group =>
+            group.ids.push(g.id)
+            group.editions = group.editions || group.edition != edition
+            group.numerals = group.numerals || group.base != base
+            group.apart = group.apart || apart
+            let _ = group.spellings.insert(name.clone())
+        })
+    }
+    similar.for_each({ _, group =>
+        if group.ids.len() > 1 { plan.review.clusters.push(review_cluster(group)) }
+    })
+    titles.for_each({ title, exact =>
+        if exact.members.len() < 2 { return }
+        let sets = split_copies(exact.members.clone(), answers)
+        if sets.len() > 1 { review_years(mut plan.review, exact.name, sets, answers) }
+        for s in sets {
+            if s.members.len() < 2 || s.members.len() > 256 { continue }
+            let .Some(best) = shown_copy(s.members, answers.choices) else { continue }
+            let key = "$title#${s.members[0].id}"
+            if reserved.contains(key) { continue }
+            plan.wanted.push(playcaddy.db.DuplicateProposal { group_key: key, primary_game_id: best.id, member_game_ids: [g.id for g in s.members] })
+        }
+    })
+    plan.review.grouped += plan.wanted.len()
+    plan
+}
+
+@derive(Copy, Eq)
+priv enum CopyEdit { Scan, Regroup, Primary(i64, i64), Split(i64), Merge(i64, i64), Auto }
+
+priv fn remember_pairs(mut answers: CopyAnswers, left: [i64], right: [i64], same: bool) {
+    for a in left {
+        for b in right {
+            if a == b { continue }
+            let pair = copy_pair(a, b)
+            if same {
+                let _ = answers.other.remove(pair)
+                let _ = answers.same.insert(pair)
+            } else {
+                let _ = answers.same.remove(pair)
+                let _ = answers.other.insert(pair)
+            }
+        }
+    }
+}
+
+priv fn merge_answers(mut answers: CopyAnswers, games: Vec<playcaddy.db.DuplicateGame>, groups: Vec<playcaddy.db.CopyGroup>, a: i64, b: i64) fails { AppError } {
+    let .Some(game) = games.find({ g => g.id == a }) else { fail AppError.InvalidAction }
+    let key = numbered_title(copy_spelling(game.name))
+    if key.is_empty() || a == b { fail AppError.InvalidAction }
+    let manual: Set<i64> = []
+    for group in groups {
+        if !managed(group, answers) { for id in group.ids { let _ = manual.insert(id) } }
+    }
+    let members = [edition_copy(g) for g in games if !manual.contains(g.id) && numbered_title(copy_spelling(g.name)) == key]
+    let sets = split_copies(move members, answers)
+    let .Some(left) = sets.find({ s => s.members.any({ g => g.id == a }) }) else { fail AppError.InvalidAction }
+    let .Some(right) = sets.find({ s => s.members.any({ g => g.id == b }) }) else { fail AppError.InvalidAction }
+    if left.members.any({ g => g.id == b }) {
+        remember_pairs(mut answers, [a], [b], true)
+    } else {
+        remember_pairs(mut answers, [g.id for g in left.members], [g.id for g in right.members], true)
+    }
+}
+
+priv fn edit_answers(mut db: playcaddy.db.Database, edit: CopyEdit, games: Vec<playcaddy.db.DuplicateGame>, groups: Vec<playcaddy.db.CopyGroup>, mut answers: CopyAnswers)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    match edit {
+        .Primary(id, target) => {
+            let .Some(group) = groups.find({ s => s.ids.contains(id) && s.ids.contains(target) }) else { fail AppError.InvalidAction }
+            if !games.any({ g => g.id == target && !g.hidden }) { fail AppError.InvalidAction }
+            if !managed(group, answers) { playcaddy.db.set_primary_duplicate_member(mut db, group.id, target)? }
+            for member in group.ids { let _ = answers.choices.remove(member) }
+            let _ = answers.choices.insert(target)
+            let choices = [choice for choice in answers.choices.items_view()]
+            choices.sort()
+            let _ = playcaddy.db.set_plugin_kv(mut db, DUPLICATE_HIDER_ID, "choices", std.json.encode(choices))?
+            return
+        },
+        .Split(id) => {
+            let .Some(group) = groups.find({ s => s.ids.contains(id) }) else { fail AppError.InvalidAction }
+            if !managed(group, answers) { playcaddy.db.delete_duplicate_member(mut db, group.id, id)? }
+            remember_pairs(mut answers, [id], group.ids, false)
+        },
+        .Merge(a, b) => merge_answers(mut answers, games, groups, a, b)?,
+        _ => return,
+    }
+    let said: Map<str, str> = []
+    said.insert("same", pairs_text(answers.same))
+    said.insert("other", pairs_text(answers.other))
+    let _ = playcaddy.db.set_plugin_kv(mut db, DUPLICATE_HIDER_ID, "said", std.json.encode(said))?
+}
+
+priv fn apply_copies(mut db: playcaddy.db.Database, groups: Vec<playcaddy.db.CopyGroup>, answers: CopyAnswers, plan: DuplicatePlan)
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let existing: Map<str, u64> = []
+    let keep: Set<str> = []
+    for p in plan.wanted { let _ = keep.insert(p.group_key.clone()) }
+    for i in 0..groups.len() {
+        let group = groups[i]
+        if !managed(group, answers) { continue }
+        if keep.contains(group.key) { existing.insert(group.key.clone(), i) }
+        else { playcaddy.db.delete_duplicate_group(mut db, group.id)? }
+    }
+    let writer = playcaddy.db.PluginWriter { plugin: DUPLICATE_HIDER_ID.clone() }
+    for p in plan.wanted {
+        if existing.lookup(p.group_key) is .Some(i) && groups[i].ids == p.member_game_ids && groups[i].primary == p.primary_game_id { continue }
+        playcaddy.db.replace_duplicate_group(mut db, writer, p)?
+    }
+    let made = std.text.join([p.group_key.clone() for p in plan.wanted], "|")
+    let _ = playcaddy.db.set_plugin_kv(mut db, DUPLICATE_HIDER_ID, "made", std.json.encode(made))?
+}
+
+/// The auto checkpoint and the preferences describe exactly the snapshot that
+/// committed. A failed write (including a bad answer) leaves both untouched.
+priv fn duplicate_transaction(mut db: playcaddy.db.Database, edit: CopyEdit) -> DuplicateReview
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError, AppError } {
+    if edit == .Auto && (!auto_group_enabled(mut db)? || explicitly_disabled(mut db, DUPLICATE_HIDER_ID)?) { return DuplicateReview {} }
+    let games = playcaddy.db.duplicate_games(mut db)?
+    if edit == .Auto {
+        if games.len() < 2 { return DuplicateReview {} }
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(games))))
+        let fp = std.json.encode("native:$digest")
+        let owner = "$DUPLICATE_HIDER_ID/app"
+        if playcaddy.db.get_plugin_kv(mut db, owner, DUPLICATE_FP_KEY)? is .Some(row) && row.value_json == fp { return DuplicateReview {} }
+        let _ = playcaddy.db.set_plugin_kv(mut db, owner, DUPLICATE_FP_KEY, fp)?
+    }
+    let answers = copy_answers(mut db)?
+    let groups = playcaddy.db.copy_groups(mut db)?
+    edit_answers(mut db, edit, games, groups, mut answers)?
+    if edit is .Split(_) | .Primary(_, _) { groups = playcaddy.db.copy_groups(mut db)? }
+    let plan = plan_copies(games, groups, answers)
+    if edit is .Merge(a, b) && !plan.wanted.any({ p => p.member_game_ids.contains(a) && p.member_game_ids.contains(b) }) { fail AppError.InvalidAction }
+    if edit is .Primary(id, target) {
+        let preserved = groups.any({ g => !managed(g, answers) && g.ids.contains(id) && g.primary == target })
+        if !preserved && !plan.wanted.any({ p => p.member_game_ids.contains(id) && p.primary_game_id == target }) { fail AppError.InvalidAction }
+    }
+    if edit != .Scan { apply_copies(mut db, groups, answers, plan)? }
+    plan.review
+}
+
+priv fn run_duplicates(app: AppRuntime, edit: CopyEdit) -> DuplicateReview needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only && edit != .Scan { fail AppError.InvalidAction }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    db.with_transaction({ mut tx => duplicate_transaction(mut tx, edit)? }) catch {
+        AppError.InvalidAction => fail AppError.InvalidAction,
+        _ => fail AppError.Database,
+    }
+}
+
+priv fn update_duplicates(mut app: AppRuntime, edit: CopyEdit) -> DuplicateReview needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let review = run_duplicates(app, edit)?
+    if edit != .Auto || review.scanned > 0 { app.reload_games() }
+    review
+}
+
+pub fn AppRuntime.scan_duplicates(app: AppRuntime) -> DuplicateReview needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    run_duplicates(app, .Scan)?
+}
+
+pub fn AppRuntime.regroup_duplicates(mut app: AppRuntime) -> DuplicateReview needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    update_duplicates(mut app, .Regroup)?
+}
+
+pub fn AppRuntime.duplicate_set_primary(mut app: AppRuntime, game_id: i64, target_copy_id: i64) -> DuplicateReview needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    update_duplicates(mut app, .Primary(game_id, target_copy_id))?
+}
+
+pub fn AppRuntime.duplicate_split(mut app: AppRuntime, game_id: i64) -> DuplicateReview needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    update_duplicates(mut app, .Split(game_id))?
+}
+
+pub fn AppRuntime.duplicate_merge(mut app: AppRuntime, game_id: i64, other_id: i64) -> DuplicateReview needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    update_duplicates(mut app, .Merge(game_id, other_id))?
+}
+
+/// A secondary isn't necessarily in app.games. Validate it against the current
+/// database, then close that handle before entering the normal launch path.
+pub fn AppRuntime.launch_game(mut app: AppRuntime, target_copy_id: i64) needs { std.sys.Fs, std.sys.Clock, GameHost, Programs } fails { AppError } {
+    if app.read_only { fail AppError.InvalidAction }
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let game = playcaddy.db.get_game(mut db, target_copy_id) catch { _ => fail AppError.InvalidAction }
+        if !game.is_installed { fail AppError.InvalidAction }
+    }
+    begin_game(mut app, target_copy_id)?
+}
+
+/// The Dossier needs ungrouped siblings too. Index the library on the service
+/// worker once per revision, not on every selection or scroll.
+pub fn AppRuntime.duplicate_siblings(mut app: AppRuntime, game_id: i64) -> Vec<i64> {
+    if app.copy_revision != .Some(app.revision) {
+        let titles: Map<str, Vec<i64>> = []
+        for g in app.games {
+            let key = numbered_title(copy_spelling(g.name))
+            if key.is_empty() { continue }
+            let i = titles.ensure(key, [])
+            titles.with_value_mut(i, { mut ids => ids.push(g.id) })
+        }
+        app.copy_index = []
+        app.copy_sets = []
+        for ids in titles.values_view() {
+            if ids.len() < 2 { continue }
+            for id in ids { app.copy_index.insert(id, app.copy_sets.len()) }
+            app.copy_sets.push(ids.clone())
+        }
+        app.copy_revision = .Some(app.revision)
+    }
+    let .Some(index) = app.copy_index.lookup(game_id) else { return [] }
+    [id for id in app.copy_sets[index] if id != game_id]
+}

@@ -11,5 +11,5 @@ High-level product milestones beyond the current active wave. Operational state 
 
 ## Post-v1 Launch & Showcase
 - **PlayCaddy Showcase Video (Blood-inspired replacement film):**
-  - Produce a crisp, high-impact launch/showcase video inspired by the **Blood** language & native-replacement showcase videos (such as the Spotify replacement demos): contrasting legacy bloated WPF/Electron/Chromium launchers against PlayCaddy's native **~13 MB Blood binary**, **~105 MB RAM**, **< 1 ms median frame pacing @ 144 Hz**, **1.6 ms local recommendation engine**, **30 plugins (27 sandboxed Lua and 3 trusted workers)**, **zero focus theft**, and **35 ms Flux Launcher integration**.
+  - Produce a crisp, high-impact launch/showcase video inspired by the **Blood** language & native-replacement showcase videos (such as the Spotify replacement demos): contrasting legacy bloated WPF/Electron/Chromium launchers against PlayCaddy's native **~13 MB Blood binary**, **~105 MB RAM**, **< 1 ms median frame pacing @ 144 Hz**, **1.6 ms local recommendation engine**, **28 plugins (25 sandboxed Lua and 3 trusted workers)**, **zero focus theft**, and **35 ms Flux Launcher integration**.
   - Execute only once all v1 features, brand styles, and Windows 144 Hz E2E acceptance are verified green end-to-end.

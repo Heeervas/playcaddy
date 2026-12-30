@@ -7,7 +7,7 @@ PlayCaddy is a local-first game library and launcher for Windows x64. Browse a c
 ## How it works
 
 - **One UI and library.** Blood powers a native D3D12 renderer with DirectWrite. Desktop and fullscreen share SQLite (`bsqlite`), search, jobs and [declarative TOML themes](docs/contracts/theme-v1.md).
-- **30 independent plugin packages.** Each lives in `plugins/<slug>/`. The 27 Lua packages run in a restricted child process. Three external workers require explicit trust and are **not sandboxed**. Both use JSON-RPC 2.0 over stdio. Background work reports to the Activity Drawer instead of opening dialogs.
+- **28 independent plugin packages.** Each lives in `plugins/<slug>/`. The 25 Lua packages run in a restricted child process. Three external workers require explicit trust and are **not sandboxed**. Both use JSON-RPC 2.0 over stdio. Background work reports to the Activity Drawer instead of opening dialogs.
 - **Optional Playnite migration.** The [.NET importer](importer/) reads a closed-library snapshot. It copies mutable extension data and can reuse immutable media via NTFS hardlinks. See the [migration contract](docs/contracts/import-v1.md) before importing.
 - **Flow Launcher.** The [C# integration](flow-launcher-plugin/README.md) searches a local index using `pc`, `!fav` and `!installed`, and opens games via deep links. It doesn't write to the database. Live IPC is not required for index search.
 
@@ -15,6 +15,7 @@ PlayCaddy is a local-first game library and launcher for Windows x64. Browse a c
 
 **Mi partida** shows how you got each game, how it felt and its place in ordered lists. Existing LootLog, MindGame and Listicles data stays in the same profile. In **Biblioteca y fuentes**, search for duplicate genre, company and series names before choosing which to unify.
 
+- **Duplicate games:** In **Biblioteca y fuentes**, review similar editions and confirm same-title games released years apart. **Agrupar copias ahora** applies the groups. Under **Detalles → Otras copias**, choose the primary, open an installed copy or separate a game. Existing Duplicate Hider decisions carry over.
 - **OBS:** In **Ajustes → Datos y privacidad → Integraciones**, enable **Archivo de juego en curso (OBS)**. Point a text source at `<data_dir>/plugin-files/now-playing/now-playing.txt` (the same path used by the archived plugin). The file is empty for hidden games and after play. Profiles that enabled the old plugin and already have this file keep the output automatically unless they opted out or kept a local `now-playing` plugin package.
 - **Links:** **F3 → Enlaces → Ordenar enlaces** previews repairs in the draft. Choose **Guardar** or **Descartar**.
 - **Hub → Resumen del año:** See your most played genres and stores. First plays appear only when earlier history exists.
@@ -59,7 +60,7 @@ scripts/win-ui.sh shot scenes.txt scratch/shots
 
 ## Write a plugin
 
-1. Create `plugins/<slug>/` with `plugin.toml`, `src/main.lua`, `tests/`, `README.md` and a license. See [Duplicate Hider](plugins/duplicate-hider/) for an example without network access.
+1. Create `plugins/<slug>/` with `plugin.toml`, `src/main.lua`, `tests/`, `README.md` and a license. See [Simple Game Import](plugins/simple-game-import/) for an example without network access.
 2. Declare `protocol = 1`, `runtime = "lua"`, the entry point, minimal permissions, actions and UI slots. Manifests are discovered automatically; there is no central registration file.
 3. Implement only the handlers you need with the host-provided `caddy` kit. The [plugin contract](docs/contracts/plugin-v1.md) includes complete Lua examples and the broker's error responses. Add tests and run `scripts/test.sh --plugins` on Linux.
 

@@ -1,0 +1,89 @@
+namespace playcaddy.gui
+
+priv struct CopySearch {
+    revision: u64 = 0, busy: bool = false, first: u64 = 0, status: str = "",
+    review: playcaddy.app.DuplicateReview = playcaddy.app.DuplicateReview {},
+}
+
+/// The renderer gets one short page; actions carry stable game ids, not indices.
+priv fn copy_card(search: CopySearch) -> playcaddy.renderer.DuplicateCard {
+    let review = search.review
+    let total = review.undecided.len() + review.clusters.len()
+    let card = playcaddy.renderer.DuplicateCard { revision: search.revision, busy: search.busy, status: search.status.clone(), first: search.first, total }
+    for i in search.first..std.num.min(total, search.first + playcaddy.renderer.COPY_PAGE) {
+        if review.undecided.get_view(i) is .Some(pair) {
+            card.rows.push(("${pair.name} · ${pair.year_from} y ${pair.year_to}", .Some(.Merge(pair.id_a, pair.id_b))))
+        } else {
+            let group = review.clusters[i - review.undecided.len()]
+            let reason = std.text.join(group.reasons, ", ")
+            card.rows.push(("${group.name} · ${group.ids.len()} copias: $reason", .None))
+        }
+    }
+    card
+}
+
+priv fn copy_click(mut live: Live, id: i64, revision: u64, action: playcaddy.renderer.DuplicateAction) {
+    let copies = live.state.chrome.copies
+    if live.fetching || live.state.chrome.tab != 0 || copies.game != id || live.state.nav.selected_id != .Some(id) || live.state.metadata.game_id != id || copies.revision != revision { return }
+    let valid = copies.rows.any({ row => match action {
+        .Split(target) => row.grouped && (row.id == target || id == target),
+        .Primary(game, target) => game == id && row.grouped && ((target == row.id && !row.hidden && !row.primary) || (target == id && row.primary)),
+        .Merge(game, target) => game == id && target == row.id && !row.grouped,
+        .Open(target) => target == row.id && row.installed,
+        _ => false,
+    } })
+    if valid { duplicate_request(mut live, revision, action) }
+}
+
+priv fn duplicate_request(mut live: Live, revision: u64, action: playcaddy.renderer.DuplicateAction) {
+    let search = live.quiet.duplicates
+    if live.offscreen || search.busy || revision != search.revision { return }
+    if action is .Page(first) {
+        if first < search.review.undecided.len() + search.review.clusters.len() { live.quiet.duplicates.first = first }
+        return
+    }
+    if action is .Open(id) {
+        if !another_runs(mut live, id) { live.pending.push(.Duplicates(revision, action)) }
+        return
+    }
+    live.quiet.duplicates = CopySearch { revision: revision + 1, busy: true, status: if action == .Scan { "Revisando…" } else { "Agrupando…" } }
+    live.pending.push(.Duplicates(revision + 1, action))
+}
+
+priv fn duplicate_work(mut app: playcaddy.app.AppRuntime, action: playcaddy.renderer.DuplicateAction) -> playcaddy.app.DuplicateReview
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
+    match action {
+        .Scan => app.scan_duplicates()?,
+        .Regroup => app.regroup_duplicates()?,
+        .Primary(id, target) => app.duplicate_set_primary(id, target)?,
+        .Split(id) => app.duplicate_split(id)?,
+        .Merge(id, other) => app.duplicate_merge(id, other)?,
+        _ => fail playcaddy.app.AppError.InvalidAction,
+    }
+}
+
+priv fn copies_changed(mut live: Live) {
+    read_again(mut live)
+    live.requested = .None
+    live.state.metadata.copies = 0
+    live.state.chrome.copies = playcaddy.renderer.CopiesView {}
+    live.copies_asked = .None
+    if !live.quiet.duplicates.busy { live.quiet.duplicates = CopySearch { revision: live.quiet.duplicates.revision + 1 } }
+    project(mut live)
+}
+
+priv fn duplicate_answer(mut live: Live, revision: u64, writing: bool, result: Option<playcaddy.app.DuplicateReview>) {
+    if !live.quiet.duplicates.busy || live.quiet.duplicates.revision != revision { return }
+    let search = CopySearch { revision }
+    if result is .Some(review) {
+        if writing { copies_changed(mut live) }
+        search.status = "${review.scanned} juegos · ${review.grouped} grupos · ${review.undecided.len()} pares con años distintos sin juntar · ${review.clusters.len()} grupos de copias parecidas"
+        search.review = review.clone()
+    } else {
+        search.status = "No se pudieron revisar las copias. No se guardaron cambios."
+        live.message = search.status.clone()
+    }
+    live.state.chrome.copies.revision = revision
+    live.quiet.duplicates = move search
+    project(mut live)
+}
