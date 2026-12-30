@@ -1,0 +1,218 @@
+namespace playcaddy.gui
+
+priv const THUMB_W: u32 = 200
+priv const THUMB_H: u32 = 300
+priv const MICRO_W: u32 = 24
+priv const MICRO_H: u32 = 36
+priv const MICRO_BYTES: u64 = 24 * 36 * 4
+priv const MAX_MICRO_BYTES: u64 = 12 * 1024 * 1024
+
+/// AppRuntime opens captures read-only. Only a wired interactive profile
+/// may populate the cache; fixture shells and the benchmark never write.
+priv fn can_cache_art(live: Live) -> bool { live.host.wired && !live.offscreen }
+
+/// Only library covers use the JPEG tier. A draft can have the same size
+/// but its picture_id is outside the game-id range and its path is external.
+priv fn cover_game(key: i64) -> Option<i64> {
+    let stride = playcaddy.renderer.thumb_key(0)
+    let id = key % stride
+    if id <= 0 || id >= 4_294_967_296 { return .None }
+    for size in [playcaddy.renderer.ArtSize.Cover, .Thumb, .Poster, .Tall, .Sheet] {
+        if playcaddy.renderer.art_key(size, id) == key { return .Some(id) }
+    }
+    .None
+}
+
+/// The runtime resolves library rows below the profile's media/library.
+/// Never put a cache next to an arbitrary input, nor descend through a link.
+priv fn thumb_file(path: str, writable: bool) -> Option<str> needs { std.sys.Fs } {
+    let source = path.replace("\\", "/")
+    let at = (try source.find("/media/library/")).ok()?
+    // A nested marker is ambiguous: skip caching rather than picking a
+    // parent outside the profile. The source remains readable as before.
+    if at == 0 || (try source.find_from("/media/library/", at + 1)).is_ok() { return .None }
+    let root = source[..at].clone()
+    let media = std.path.join(root, "media")
+    let dir = std.path.join(media, ".thumbs")
+    if (try std.sys.Fs.lstat(root)).ok()?.kind != .Dir || (try std.sys.Fs.lstat(media)).ok()?.kind != .Dir { return .None }
+    let info = (try std.sys.Fs.lstat(path)).ok()?
+    if info.kind != .File || info.len == 0 || info.len > 32 * 1024 * 1024 { return .None }
+    if (try std.sys.Fs.lstat(dir)) is .Ok(existing) {
+        if existing.kind != .Dir { return .None }
+    } else {
+        if !writable { return .None }
+        // Another worker may have won creation. Confirm its directory.
+        if (try std.sys.Fs.create_dir(dir)).is_err() && (try std.sys.Fs.lstat(dir)).ok()?.kind != .Dir { return .None }
+    }
+    let hash = std.enc.hex_32(std.crypto.sha256("$source:${info.modified.ns}:${info.len}"))
+    .Some(std.path.join(dir, "${hash}_200x300.jpg"))
+}
+
+priv fn cached_thumb(file: str, w: u32, h: u32) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(file, 256 * 1024)).ok()?
+    let header = image.probe(bytes, image.Caps { max_pixels: 200 * 300 })?
+    if header.format != .Jpeg || header.w != THUMB_W || header.h != THUMB_H { return .None }
+    (try playcaddy.renderer.decode_near(bytes, w, h)).ok()
+}
+
+/// Workers only. A cache failure is never a missing cover. write_atomic
+/// creates an exclusive sibling and renames it; no linked file is edited.
+priv fn thumb_source(path: str, w: u32, h: u32, writable: bool) -> image.Image
+    needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let .Some(file) = thumb_file(path, writable) else { return art_source(path, w, h)? }
+    if cached_thumb(file, w, h) is .Some(hit) { return hit }
+    if !writable { return art_source(path, w, h)? }
+    let picture = playcaddy.renderer.cover_fit(art_source(path, THUMB_W, THUMB_H)?, THUMB_W, THUMB_H)?
+    let thumb = image.Image { w: THUMB_W, h: THUMB_H, pixels: move picture.rgba }
+    if (try image.jpeg_encode_420(thumb, 72)) is .Ok(bytes) && thumb_file(path, false) is .Some(current) && current == file {
+        std.sys.Fs.write_atomic(file, bytes) catch { std.sys.IoError { .. } => return thumb }
+    }
+    thumb
+}
+
+/// One small batch shares the existing pixel reply channel. Each record
+/// starts with a success byte; missing/corrupt originals consume no slot.
+priv const MICRO_BATCH: u64 = 12
+priv struct MicroBatch { ids: Vec<i64>, revision: u64 }
+
+priv fn micro_pixels(paths: Vec<str>, writable: bool) -> Vec<u8> needs { std.sys.Fs } {
+    let pixels = Vec.with_capacity<u8>(paths.len() * (MICRO_BYTES + 1))
+    for path in paths {
+        let result: Option<playcaddy.renderer.Picture> = try {
+            let src = thumb_source(path, MICRO_W, MICRO_H, writable)?
+            playcaddy.renderer.cover_fit(move src, MICRO_W, MICRO_H)?
+        }
+        if result is .Some(pic) {
+            pixels.push(1)
+            pixels.append_copy(pic.rgba)
+        } else { pixels.push(0) }
+    }
+    pixels
+}
+
+// A CPU copy for every cover, but GPU handles only for cards on screen.
+// Reserve space for both copies even when the viewport is maximally dense.
+priv const MICRO_LIMIT: u64 = MAX_MICRO_BYTES / MICRO_BYTES - WINDOW_SLOTS
+
+/// Low priority: at most two short batches, leaving two workers for a
+/// sudden selection. Negative tokens cannot collide with real art keys.
+priv fn warm_micros(mut live: Live, work: std.sync.Channel<ArtJob>) {
+    if live.offscreen || live.art.visible_only || live.art.large_game.is_some() || live.art.in_flight.len() > live.art.micro_batches.len() { return }
+    let revision = live.state.cover_textures.revision
+    if revision != live.art.micro_revision {
+        live.art.micro_revision = revision
+        live.art.micro_cursor = 0
+    }
+    let rows = live.rows.keys_view()
+    if live.art.micro_cursor >= rows.len() || live.state.cover_textures.micro.len() >= MICRO_LIMIT { return }
+    for token in [-1i64, -2i64] {
+        if live.art.in_flight.contains(token) { continue }
+        let ids: Vec<i64> = []
+        let paths: Vec<str> = []
+        let start = live.art.micro_cursor
+        // Bound scans too, including a library with many missing covers.
+        for i in start..std.num.min(rows.len(), start + 128) {
+            live.art.micro_cursor += 1
+            let id = rows[i]
+            let .Some(row) = live.rows.get_view(id) else { continue }
+            if row.cover_path.is_empty() || live.state.cover_textures.micro.contains(id) { continue }
+            ids.push(id)
+            paths.push(row.cover_path.clone())
+            if ids.len() == MICRO_BATCH { break }
+        }
+        if ids.is_empty() { continue }
+        if !work.try_send(.Micros { token, paths, read_only: !can_cache_art(live) }).is_ok() {
+            live.art.micro_cursor = start
+            return
+        }
+        live.art.micro_batches.insert(token, MicroBatch { ids, revision })
+        let _ = live.art.in_flight.insert(token)
+    }
+}
+
+priv fn accept_micros(mut covers: playcaddy.renderer.CoverTextures, mut art: ArtState, token: i64, pixels: Vec<u8>) {
+    let .Some(batch) = art.micro_batches.remove(token) else { return }
+    if covers.revision != batch.revision { return }
+    let at = 0u64
+    for id in batch.ids {
+        if covers.micro.len() >= MICRO_LIMIT || at >= pixels.len() { return }
+        at += 1
+        if pixels[at - 1] == 0 { continue }
+        if pixels.len() - at < MICRO_BYTES { return }
+        covers.micro.insert(id, pixels.slice(at, at + MICRO_BYTES))
+        at += MICRO_BYTES
+        if art.micro_visible.contains(id) { art.micro_dirty = true }
+    }
+}
+
+priv fn sharp_slots(state: playcaddy.renderer.RendererState) -> u64 {
+    let slots = if std.os.windows() { WINDOW_SLOTS } else { COVER_LIMIT }
+    slots.saturating_sub(state.cover_textures.micro_textures.len())
+}
+
+/// The table and title list use Thumb. On the wall an older zoom or a
+/// resident Thumb already fills the slot, so don't upload a second fallback.
+priv fn visible_micros(mut live: Live, wants: [ArtWant], visible: u64) {
+    live.art.micro_dirty = true
+    live.art.micro_visible.clear()
+    let covers = live.state.cover_textures
+    for i in 0..std.num.min(visible, wants.len()) {
+        let key = wants[i].key
+        if wants[i].path.is_empty() || covers.contains(key) { continue }
+        let .Some(id) = cover_game(key) else { continue }
+        if covers.contains(playcaddy.renderer.thumb_key(id)) { continue }
+        if key != playcaddy.renderer.thumb_key(id) {
+            if key != id && key != playcaddy.renderer.art_key(.Sheet, id) { continue }
+            if covers.contains(id) || covers.contains(playcaddy.renderer.art_key(.Sheet, id)) { continue }
+        }
+        let _ = live.art.micro_visible.insert(id)
+    }
+}
+
+/// Reuse outgoing handles rather than releasing and uploading separately:
+/// each release synchronizes the D3D queue. Never wake a static page for a
+/// background batch or spend an unbounded turn filling a jumped viewport.
+priv fn show_micros(mut live: Live, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !std.mem.take(mut live.art.micro_dirty) { return }
+    let old = [id for id in live.state.cover_textures.micro_textures.keys_view() if !live.art.micro_visible.contains(id)]
+    let start = std.perf.now_ns()
+    for id in live.art.micro_visible.items_view() {
+        if live.state.cover_textures.micro_textures.contains(id) { continue }
+        let .Some(pixels) = live.state.cover_textures.micro.get_view(id) else { continue }
+        let reuse = old.pop() ?? 0
+        let previous = live.state.cover_textures.micro_textures.lookup(reuse) ?? ui.ImageId.none()
+        let victim: Option<i64> = .None
+        if previous.is_none() {
+            if live.state.cover_textures.micro_textures.len() >= WINDOW_SLOTS { break }
+            if live.state.cover_textures.len() >= sharp_slots(live.state) {
+                // A full cache must still be able to show the entering row.
+                let .Some(key) = oldest_cover(live.art, live.art.turn) else { break }
+                victim = .Some(key)
+                previous = live.state.cover_textures.sharp.lookup(key) ?? ui.ImageId.none()
+            }
+        }
+        let texture = sh.replace_image(previous, pixels.view_of(), MICRO_W.to_u64(), MICRO_H.to_u64())
+        if !texture.is_none() {
+            if victim is .Some(key) {
+                let _ = live.state.cover_textures.sharp.remove(key)
+                let _ = live.art.last_used.remove(key)
+                live.art.demand = .None
+            }
+            let _ = live.state.cover_textures.micro_textures.remove(reuse)
+            live.state.cover_textures.micro_textures.insert(id, texture)
+            live.state.frame.mark_dirty()
+        }
+        if std.perf.now_ns() - start >= 900_000 {
+            live.art.micro_dirty = true
+            return
+        }
+    }
+    while live.art.retired < REST_STEP && (try old.pop()).ok() is .Some(id) {
+        if live.state.cover_textures.micro_textures.remove(id) is .Some(image) {
+            sh.release_image(image)
+            live.art.demand = .None
+            live.art.retired += 1
+        }
+    }
+    live.art.micro_dirty = !old.is_empty()
+}

@@ -31,12 +31,15 @@ test "each turn tries one picture, and one that cannot be read is not tried agai
 }
 
 @tag("gui_native")
-test "the open game's big picture is asked for only once the cursor rests on it" {
+test "cover_thumbs: rapid navigation waits for rest, but thumbnails do not" {
     let live = shell_fixture()?
     dispatch_click(mut live, .View(.Details), 1)
     live.state.last_viewport = playcaddy.theme_engine.Viewport { width: 1280.0, height: 720.0 }
     let work = std.sync.Channel.new<ArtJob>(8)
     defer std.sync.Channel.release(move work)
+    live.art.selection = .Some(3)
+    live.art.selected_at = SETTLE_NS - 1
+    live.state.game_logos.insert(1, "logo.png")
     // Moving on starts the wait again; the thumbnails do not wait.
     for (id, now) in [(1i64, SETTLE_NS), (3, 2 * SETTLE_NS - 1), (1, 3 * SETTLE_NS - 2)] {
         assert live.state.nav.select_id(id)
@@ -46,6 +49,7 @@ test "the open game's big picture is asked for only once the cursor rests on it"
     }
     submit_art(mut live, work, 4 * SETTLE_NS)
     assert work.try_recv() is .Ok(.Logo { id: 1, .. })
+    assert work.try_recv() is .Ok(.Hero { id: 1, .. })
 }
 
 @tag("gui_native")
@@ -258,4 +262,73 @@ test "art diagnostics: a manual rest holds overscan back even as uploads complet
     assert !rest_due(mut live.art, true, 11)
     assert !prefetch(mut live.art, (1, 3), 12)
     assert prefetch(mut live.art, (2, 4), 13)
+}
+
+test "cover_thumbs: explicit selection submits both foreground jobs and charges both replies" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Details), 1)
+    live.state.game_backdrops.insert(1, "hero.jpg")
+    live.state.game_logos.insert(1, "logo.png")
+    live.art.selection = .Some(3)
+    live.art.selected_at = MILLISECOND
+    dispatch_click(mut live, .SelectGame(1), 2)
+    let jobs: Vec<ArtJob> = []
+    collect_art(mut live, mut jobs, 2 * MILLISECOND)
+    assert jobs.len() == 2 && jobs[0] is .Logo { id: 1, .. } && jobs[1] is .Hero { id: 1, soft: false, .. }
+    let held = live.art.reserve
+    assert flight_count(live.art) == 2 && held > 640 * 320 * 4
+    assert large_arrived(mut live.art) && flight_count(live.art) == 1 && live.art.reserve == held
+    collect_art(mut live, mut jobs, 3 * MILLISECOND)
+    assert jobs.len() == 2
+    picture_changed(mut live, 1, "background", "changed.jpg")
+    assert !large_arrived(mut live.art) && !art_busy(live.art) && live.art.reserve == 0
+}
+
+test "cover_thumbs: isolated selection needs no timer and a full queue charges only accepted jobs" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Details), 1)
+    live.state.game_logos.insert(3, "logo.png")
+    request_art(mut live, 1, { move job => job is .Logo { .. } })
+    assert flight_count(live.art) == 1 && large_arrived(mut live.art) && !art_busy(live.art)
+    live.state.art.logo_game = 3
+    let jobs: Vec<ArtJob> = []
+    collect_art(mut live, mut jobs, 2)
+    assert jobs.len() == 1 && jobs[0] is .Hero { id: 3, .. }
+}
+
+test "cover_thumbs: eight distinct visible covers and no eviction on a short pause" {
+    let live = bootstrap(art_fixture_with(40)?, .EnUs, playcaddy.locales.LocaleCatalog.parse("", "")?)?
+    navigate(mut live, .Desktop, .Some(1), false, 0)
+    dispatch_click(mut live, .View(.Grid), 1)
+    let jobs: Vec<ArtJob> = []
+    collect_art(mut live, mut jobs, 1)
+    assert jobs.len() == 8 && live.art.in_flight.len() == 8
+    let .Cover { id, .. } = jobs[0] else { fail NotFound {} }
+    let .Some(game) = cover_game(id) else { fail NotFound {} }
+    picture_changed(mut live, game, "cover", "new.png")
+    assert !cover_arrived(mut live.art, id) && flight_count(live.art) == 7
+    collect_art(mut live, mut jobs, 2)
+    assert jobs[8] is .Cover { id: fresh, path: "new.png", .. } && fresh == id
+    assert cover_arrived(mut live.art, id) && !cover_arrived(mut live.art, id)
+    assert !rest_due(mut live.art, false, 59_999_999_999)
+    assert rest_due(mut live.art, false, 60_000_000_001)
+}
+
+test "cover_thumbs: foreground reservation retires offscreen art at the 32 MiB ceiling" {
+    let live = shell_fixture()?
+    dispatch_click(mut live, .View(.Details), 1)
+    live.state.game_logos.insert(3, "logo.png")
+    live.state.game_backdrops.insert(3, "backdrop.jpg")
+    let sheet = playcaddy.renderer.art_key(.Sheet, 100)
+    let budget = 32u64 * 1024 * 1024
+    assert art_budget(live.state) == budget
+    for i in 0..budget / texture_bytes(sheet) {
+        resident(mut live, ArtWant { key: sheet + i.to_i64(), path: "" })
+    }
+    live.art.turn = 2
+    live.art.last_interaction_ns = 3
+    let jobs: Vec<ArtJob> = []
+    collect_art(mut live, mut jobs, 3)
+    assert jobs.is_empty() && live.art.reserve_foreground && may_release(live.art, 3)
+    assert live.art.reserve + art_bytes(live.state) > budget
 }
