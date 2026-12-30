@@ -48,7 +48,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 - Several fields with the same `provider` are all added by its one handle.
 
 ## 2. Execution & Trust Classes
-- **`lua` (31 bundled plugins):** Runs out-of-process via `playcaddy.exe --plugin-host`, spawned on demand and terminated after idle timeout (`0` idle processes). Restricted Lua environment (no raw `io`, `os`, FFI, sockets, or shell) + host-enforced capability broker + Windows Job Object + headless/hidden desktop containment.
+- **`lua` (27 bundled plugins):** Runs out-of-process via `playcaddy.exe --plugin-host`, spawned on demand and terminated after idle timeout (`0` idle processes). Restricted Lua environment (no raw `io`, `os`, FFI, sockets, or shell) + host-enforced capability broker + Windows Job Object + headless/hidden desktop containment.
 - **`trusted-worker` (3 explicit external workers: `xbox-library`, `ludusavi`, `sunshine`):** Same JSON-RPC 2.0/stdio contract, explicitly labeled **"full access / trusted"** (Job Object provides cleanup/resource bounds, never mislabeled as a security sandbox).
 
 ## 3. Wire Protocol (JSON-RPC 2.0 over stdio)

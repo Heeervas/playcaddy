@@ -61,7 +61,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
  └──────────────────────────┴───────────────────┬──────────────────┘
                                                 │ JSON-RPC 2.0 / stdio (v1)
                                   ┌─────────────┴──────────────┐
-                                  │ Sandboxed Lua Hosts (31)   │ (playcaddy.exe --plugin-host,
+                                  │ Sandboxed Lua Hosts (27)   │ (playcaddy.exe --plugin-host,
                                   │ Trusted Ext Workers (3)    │  spawned on demand, 0 idle)
                                   └────────────────────────────┘
   Playnite Snapshot ──(one-time C# importer)──► PlayCaddy
@@ -71,7 +71,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
 ### Key Architectural Contracts (Frozen After W3 Five-Pilot Dogfood)
 1. **Plugin Protocol v1 (`docs/contracts/plugin-v1.md`)**:
    - **One wire protocol (JSON-RPC 2.0 over stdio), two trust classes**:
-     - `lua` (31 plugins): sandboxed `pkg/lua` running **out-of-process** via `playcaddy.exe --plugin-host` (spawned on demand, terminated when idle → `0` idle processes). No raw `io`/`os`/FFI/sockets; host broker enforces every declared capability (`games.read/propose`, `hltb.write`, `achievements.write`, `media.import`, `net:https:<host>`, `fs.read/write:<scope>`, `auth:<provider>`, `run:<tool>`, `ui.contribute`).
+     - `lua` (27 plugins): sandboxed `pkg/lua` running **out-of-process** via `playcaddy.exe --plugin-host` (spawned on demand, terminated when idle → `0` idle processes). No raw `io`/`os`/FFI/sockets; host broker enforces every declared capability (`games.read/propose`, `hltb.write`, `achievements.write`, `media.import`, `net:https:<host>`, `fs.read/write:<scope>`, `auth:<provider>`, `run:<tool>`, `ui.contribute`).
      - `trusted-worker` (3 plugins: `ludusavi`, `sunshine`, `xbox-library`): external executables over the same JSON-RPC protocol, explicitly labeled **"full access / trusted"** (Job Objects provide resource/cleanup containment, never mislabeled as a security sandbox).
    - **Declarative UI only**: Plugins contribute typed data & action IDs into named slots (`details.<section>`, `home.sections`, `sidebar.items`, `game.badges`, `game.context_actions`, `fullscreen.home`, `fullscreen.game`, `settings.<plugin>`). **No modal dialogs, no plugin windows, no HTML injection, no private APIs for first-party plugins.**
 2. **Theme Spec v1 (`docs/contracts/theme-v1.md`)**:
