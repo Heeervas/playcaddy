@@ -87,12 +87,20 @@ priv layer Peer.Batch(ids: view Vec<i64>): Peer needs { Peer } {
 }
 
 priv struct Host {
+    manifest: playcaddy.model.PluginManifest,
+    source: str,
+    max_steps: u64,
     vm: lua.Vm,
     initialized: bool = false,
     stopped: bool = false,
 }
 
 priv fn open_host(manifest: playcaddy.model.PluginManifest, source: str, max_steps: u64) -> Host fails { lua.Error } {
+    let vm = open_vm(manifest, source, max_steps)?
+    Host { manifest: manifest.clone(), source: source.clone(), max_steps, vm }
+}
+
+priv fn open_vm(manifest: playcaddy.model.PluginManifest, source: str, max_steps: u64) -> lua.Vm fails { lua.Error } {
     if manifest.runtime != .Lua || manifest.protocol != 1 || max_steps == 0 || source.len() > MAX_LINE {
         fail lua.Error.host("invalid Lua host configuration")
     }
@@ -102,7 +110,7 @@ priv fn open_host(manifest: playcaddy.model.PluginManifest, source: str, max_ste
     let _ = vm.eval(KIT)?
     vm.set_limits(lua.Limits { max_steps, max_mem_bytes: 16_777_216, max_depth: 64 })
     let _ = vm.eval(source)?
-    Host { vm }
+    vm
 }
 
 priv fn invoke(mut h: Host, name: str, params: str) -> str needs { Peer } fails { jsonrpc.RpcError } {
@@ -143,11 +151,22 @@ priv fn dispatch(mut h: Host, method: str, params: str, now_ms: i64) -> str need
         if due <= now_ms { fail jsonrpc.RpcError.new(-32002, "Deadline exceeded") }
     }
     if method == "initialize" {
-        if h.initialized { fail jsonrpc.RpcError.invalid_request() }
         if obj.get_view("protocol") is .Some(v) && v.as_u64() != .Some(1) {
             fail jsonrpc.RpcError.invalid_params("expected protocol 1")
         }
-        lifecycle(mut h, method, params)?
+        // Only the source and sandbox configuration live across jobs. A failed
+        // reset must never allow dispatch back into the previous job's VM.
+        if h.initialized {
+            h.initialized = false
+            h.vm = open_vm(h.manifest, h.source, h.max_steps) catch { _ => {
+                h.stopped = true
+                fail jsonrpc.RpcError.internal_error("Lua reset failed")
+            } }
+        }
+        lifecycle(mut h, method, params) catch { e => {
+            h.stopped = true
+            fail e
+        } }
         h.initialized = true
         return r#"{"protocol":1,"runtime":"lua","sandboxed":true}"#
     }

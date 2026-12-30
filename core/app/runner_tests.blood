@@ -929,3 +929,230 @@ test "the activity list shows the sentence of a plugin, and its one word only wh
         }
     }
 }
+
+@tag("db_native")
+test "runner refresh cancels through the finished drawer step after its key moved" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1")])?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let .Some(first) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+        let previous = first.job.id
+        let copy = first.job.payload_json.clone()
+        finish_claim(mut app, 0, .Some((first.plugin_id, first.job, .Success)))?
+        assert app.waiting == 1 && newest_id(app)? != previous
+        // An ordinary queued plugin job cannot impersonate a Core lane.
+        app.queue_work(playcaddy.jobs.Request { plugin_id: "steam-metadata", kind: "scan", payload_json: copy })?
+        app.change_job(newest_id(app)?, false)?
+        assert app.waiting == 1 && !app.refresh_batch_status(batch.batch_id)?.cancelled
+        app.change_job(previous, false)?
+        assert app.waiting == 0 && app.drawer.header().queued == 0
+        assert app.refresh_batch_status(batch.batch_id)?.cancelled
+        assert (try app.change_job(previous, false)) is .Err(.InvalidAction)
+    }
+}
+
+priv const LUA_READY: str = "{\"jsonrpc\":\"2.0\",\"id\":\"start\",\"result\":{\"protocol\":1,\"runtime\":\"lua\",\"sandboxed\":true}}\n"
+
+@tag("db_native")
+test "runner refresh reuses one Lua child with a fresh job, then shuts down at batch end" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1")])?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let script = Mutex.new(Script { says: [LUA_READY, WORKED, LUA_READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner.new()
+        provide { Scripted(script) } { turns(mut app, mut runner, 12)? }
+        assert app.refresh_batch_status(batch.batch_id)?.completed == 2
+        assert script.with({ s => s.started == 1 && s.open.is_empty() })
+        let lines = script.with { s => s.told.clone() }
+        assert lines[0].contains("initialize") && lines[2].contains("initialize")
+        assert lines[1].contains(r#""game_id":7"#) && lines[3].contains(r#""game_id":8"#)
+        assert lines[4].contains("shutdown") && !runner.busy() && app.waiting == 0
+    }
+}
+
+@tag("db_native")
+test "runner refresh passes two chunks through one sandbox and applies each result to its own targets" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = batch_profile()?
+        app.save_settings([("metadata.concurrency", "1")])?
+        let values = ["($id,'Game $id')" for id in 9..33]
+        fixture_sql(app, "INSERT INTO games(id,name) VALUES ${std.text.join(values, ",")}")?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let child = Mutex.new(KitChild { source: r#"
+function metadata_resolve_batch(raw)
+    assert(_G.previous == nil)
+    _G.previous = true
+    return caddy.metadata_batch(raw, function(p, h)
+        for _, game in ipairs(p.games) do
+            h.game(game, function() return { description = 'Chunk ' .. #p.games } end)
+        end
+    end)
+end
+"# })
+        defer { let _ = Mutex.into_inner(move child) }
+        let plugin = manifest_at("/plugins/steam-metadata")?
+        let runner = PluginRunner.new()
+        provide { KitChildren(child, plugin) } { turns(mut app, mut runner, 14)? }
+        assert app.refresh_batch_status(batch.batch_id)?.updated == 26 && !runner.busy()
+        assert app.metadata(7)?.game.description == "Chunk 25" && app.metadata(32)?.game.description == "Chunk 1"
+        assert child.with({ c => c.started == 1 && c.told.contains("shutdown") })
+    }
+}
+
+@tag("db_native")
+test "runner refresh closes idle Lua on invalidation, timeout, cancellation, gameplay and stop" {
+    for reason in ["keys", "settings", "disabled", "entry", "permissions", "timeout", "cancel", "game", "stop"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+            let app = refresh_profile()?
+            app.save_settings([("metadata.concurrency", "1")])?
+            let path = "/plugins/steam-metadata/plugin.toml"
+            let manifest = std.sys.Fs.read_text(path)?
+            std.sys.write_text(path, "$manifest\n[[settings]]\nkey = \"username\"\nkind = \"text\"\nlabel = \"User\"\n")?
+            let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+            let script = Mutex.new(Script { says: [LUA_READY, WORKED] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let runner = PluginRunner.new()
+            provide { Scripted(script) } {
+                turns(mut app, mut runner, 3)?
+                assert runner.warm_children.len() == 1 && script.with({ s => s.open.clone() }) == [1u64]
+                match reason {
+                    "keys" => app.keys_changed += 1,
+                    "settings" => {
+                        // Change the persisted non-secret value independently of the key epoch.
+                        let db = app.database()?
+                        defer playcaddy.db.Database.close(move db)
+                        let _ = playcaddy.db.set_plugin_kv(mut db, "steam-metadata/settings", "username", "\"changed\"")?
+                    },
+                    "disabled" => app.save_settings([("plugins.enabled_plugins", "[]")])?,
+                    "entry" => std.sys.write_text("/plugins/steam-metadata/src/main.lua", "x = 1234")?,
+                    "permissions" => std.sys.write_text(path, manifest.replace("kv.own", "jobs.schedule"))?,
+                    "timeout" => std.sys.Clock.sleep(std.time.Duration { ns: WARM_IDLE.to_i64() }),
+                    "cancel" => app.cancel_refresh_batch(batch.batch_id)?,
+                    "game" => app.active = .Some(playcaddy.sessions.ActiveSession { game_id: 7, started_at: "", started_mono_ns: 0 }),
+                    _ => app.stop_plugins(mut runner),
+                }
+                if reason != "stop" { turns(mut app, mut runner, 1)? }
+                assert runner.warm_children.is_empty() && script.with({ s => !s.open.contains(1) && s.most == 1 })
+                if reason is "disabled" | "stop" | "game" | "cancel" {
+                    assert script.with({ s => s.open.is_empty() && s.told[2].contains("shutdown") })
+                } else {
+                    assert script.with({ s => s.started }) == 2
+                    turns(mut app, mut runner, 4)?
+                    if reason == "settings" { assert script.with({ s => s.told[0].contains("changed") }) }
+                }
+            }
+        }
+    }
+}
+
+@tag("db_native")
+test "runner refresh never reassigns across providers or after a failed job or broken stream" {
+    for reason in ["provider", "failure", "protocol"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+            let app = refresh_profile()?
+            app.save_settings([("metadata.concurrency", "1"), ("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
+            let request = if reason == "provider" {
+                RefreshKind.Metadata { scope: .Game(7), mode: .RefreshEligible, fields: ["description"], providers: ["steam-metadata", "gog-metadata"] }
+            } else { facts_request(.AllLibrary, .RefreshEligible) }
+            let batch = app.enqueue_refresh_batch(request)?
+            let reply = match reason {
+                "failure" => WORKED.replace("true", "false"), "protocol" => "${WORKED}garbage", _ => WORKED.clone(),
+            }
+            let script = Mutex.new(Script { says: [LUA_READY, reply] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let runner = PluginRunner.new()
+            provide { Scripted(script) } { turns(mut app, mut runner, 12)? }
+            let status = app.refresh_batch_status(batch.batch_id)?
+            assert status.completed == status.total && status.errors.is_empty() == (reason == "provider")
+            assert script.with({ s => s.started == 2 && s.open.is_empty() && s.most == 1 })
+        }
+    }
+}
+
+@tag("db_native")
+test "runner refresh rearmed child loses previous handles and is released on pause or cancelled in flight" {
+    for pause in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+            let app = refresh_profile()?
+            app.save_settings([("metadata.concurrency", "1")])?
+            let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+            let script = Mutex.new(Script { says: [LUA_READY, WORKED, LUA_READY] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let runner = PluginRunner.new()
+            provide { Scripted(script) } {
+                turns(mut app, mut runner, 1)?
+                let deadline = runner.runs[0].deadline
+                runner.runs[0].handles.push("shop")
+                turns(mut app, mut runner, 5)?
+                assert script.with({ s => s.started == 1 && s.told.len() == 4 })
+                assert runner.runs[0].handles.is_empty() && runner.runs[0].deadline > deadline
+                if pause { app.queue.pause_background_for_game() }
+                else { app.cancel_refresh_batch(batch.batch_id)? }
+                turns(mut app, mut runner, 1)?
+                assert script.with({ s => s.open.is_empty() }) && !runner.busy()
+                if pause {
+                    assert app.waiting == 1
+                    app.queue.resume_background_after_game()
+                    turns(mut app, mut runner, 6)?
+                    assert app.refresh_batch_status(batch.batch_id)?.completed == 2 && script.with({ s => s.started }) == 2
+                } else { assert app.waiting == 0 && app.refresh_batch_status(batch.batch_id)?.cancelled }
+            }
+        }
+    }
+}
+
+@tag("db_native")
+test "runner refresh caps the lifetime of a busy Lua process even without idle time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1")])?
+        let values = ["($id,'Game $id')" for id in 9..58]
+        fixture_sql(app, "INSERT INTO games(id,name) VALUES ${std.text.join(values, ",")}")?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let answers: Vec<str> = []
+        for _ in 0..50 {
+            answers.push(LUA_READY.clone())
+            answers.push(WORKED.clone())
+        }
+        let script = Mutex.new(Script { says: answers, dies_after: 200, held_at: 200 })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner.new()
+        provide { Scripted(script) } { turns(mut app, mut runner, 180)? }
+        assert app.refresh_batch_status(batch.batch_id)?.completed == 51
+        assert script.with({ s => s.started == 2 && s.most == 1 && s.open.is_empty() && s.told.len() == 3 })
+    }
+}
+
+@tag("db_native")
+test "runner refresh: cancelling a manual retry keeps the live batch intact and plugin toggles keep store auth handles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1"), ("plugins.enabled_plugins", r#"["steam-metadata","steam-library"]"#)])?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let .Some(first) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+        let first_id = first.job.id
+        finish_claim(mut app, 0, .Some((first.plugin_id, first.job, .Failure("temporary"))))?
+        // Retry the failed step (clears idempotency_key), then cancel that manual retry while the batch lane is still live.
+        app.change_job(first_id, true)?
+        app.change_job(first_id, false)?
+        assert !app.refresh_batch_status(batch.batch_id)?.cancelled
+        assert app.waiting == 1
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        let row = db.query_params("SELECT status FROM jobs WHERE id=?", [.Int(first_id)])?
+        assert row.rows[0].vals[0].as_str() == .Some("Cancelled")
+        // Toggling an unrelated plugin recycles warm authority without invalidating active store auth_session handles.
+        let store_manifest = manifest_at("/plugins/gog-library")?
+        store_manifest.capabilities.push("auth:gog")
+        let handle = "auth_session:gog:${app.keys_changed}"
+        assert session_for_slot(store_manifest, handle, app.keys_changed).is_some()
+        let auth_before = app.plugin_authority_changed
+        let keys_before = app.keys_changed
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","steam-library","gog-metadata"]"#)])?
+        assert app.plugin_authority_changed == auth_before + 1 && app.keys_changed == keys_before
+        assert session_for_slot(store_manifest, handle, app.keys_changed).is_some()
+    }
+}
