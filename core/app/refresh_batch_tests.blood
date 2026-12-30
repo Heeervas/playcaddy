@@ -1,0 +1,407 @@
+namespace playcaddy.app
+
+priv fn batch_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, bsqlite.Error, std.sys.IoError, std.Malformed } {
+    let app = refresh_profile()?
+    let path = "/plugins/steam-metadata/plugin.toml"
+    std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("events = []", "events = [\"metadata.resolve_batch_requested\"]"))?
+    app
+}
+
+priv fn reply_for_batch(handle: RefreshBatchHandle, items: str) -> str {
+    let result = "{\"ok\":true,\"batch_id\":\"${handle.batch_id}\",\"generation\":${handle.batch_id[8..]},\"results\":[$items]}"
+    WORKED.replace(r#"{"ok":true}"#, result)
+}
+
+@tag("db_native")
+test "refresh_batch groups wins, isolates misses, rejects extra games and fetches only authorized cache misses" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
+        let app = batch_profile()?
+        fixture_sql(app, "INSERT INTO games(id,name) VALUES(9,'Tres'),(10,'Other')")?
+        let req = RefreshKind.Metadata { scope: .Games([7,8,9]), mode: .RefreshEligible, fields: ["description","cover","logo"], providers: ["steam-metadata"] }
+        let web = Mutex.new(WebScript { replies: [.Answer { status: 200, headers: [], body: refresh_png() }] })
+        defer { let _ = Mutex.into_inner(move web) }
+        let items = r#"{"game_id":10,"status":"ok","facts":{"description":"Injected"}},{"game_id":9,"status":"error","error":"Bad row"},{"game_id":8,"status":"ok","facts":{"description":"Second"}},{"game_id":7,"status":"ok","external_ids":{"steam":"7"},"facts":{"description":"First","genres":["Extra"]},"pictures":{"cover":"https://one.example/image.png","logo":"https://bad.example/x.png"}}"#
+        for attempt in 0..2 {
+            let handle = app.enqueue_refresh_batch(req)?
+            assert app.waiting == 1
+            let script = Mutex.new(Script { says: [READY, call("games.query", r#"{"game_id":10}"#),
+                call("games.propose", r#"{"game_id":10,"idempotency_key":"bad","metadata":{"description":"out"}}"#), reply_for_batch(handle, items)] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let runner = PluginRunner.new()
+            provide { Scripted(script), Served(web) } { turns(mut app, mut runner, 18)? }
+            let told = script.with { s => s.told.clone() }
+            assert told[1].contains("metadata.resolve_batch") && told[1].contains("idempotency_key")
+            assert told[2].contains("not_now") && told[3].contains("not_now")
+            if attempt == 1 { assert told[1].contains(r#""steam":"7""#) }
+            let status = app.refresh_batch_status(handle.batch_id)?
+            assert status.completed == 3 && status.failed == 1 && status.errors[0].game_id == 9
+            assert status.updated == (if attempt == 0 { 2u64 } else { 0u64 })
+            assert app.metadata(7)?.game.description == "First" && app.metadata(8)?.game.description == "Second"
+            assert app.metadata(10)?.game.description.is_empty() && app.metadata(7)?.game.cover_path.ends_with(".png")
+        }
+        assert web.with({ w => w.sent.clone() }) == ["https://one.example/image.png"]
+    }
+}
+
+@tag("db_native")
+test "refresh_batch unsupported and individual misses run v1 before the lower provider" {
+    for unsupported in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+            let app = batch_profile()?
+            app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
+            let req = RefreshKind.Metadata { scope: .AllLibrary, mode: .RefreshEligible, fields: ["description"], providers: ["steam-metadata", "gog-metadata"] }
+            let batch = app.enqueue_refresh_batch(req)?
+            let source = if unsupported { "" } else { r#"
+function metadata_resolve_batch(raw)
+    return caddy.metadata_batch(raw, function(p, h)
+        h.game(p.games[1], function() caddy.skip('needs_individual') end)
+        h.game(p.games[2], function() return { description = 'batch' } end)
+    end)
+end
+"# }
+            source.push(r#"
+function metadata_resolve(raw)
+    local p = caddy.decode(raw)
+    assert(caddy.write('games.propose', { game_id = p.game_id, metadata = { description = 'single' } }))
+    return '{"ok":true}'
+end
+"#)
+            let child = Mutex.new(KitChild { source })
+            defer { let _ = Mutex.into_inner(move child) }
+            let plugin = manifest_at("/plugins/steam-metadata")?
+            let runner = PluginRunner.new()
+            provide { KitChildren(child, plugin) } { turns(mut app, mut runner, 36)? }
+            assert app.refresh_batch_status(batch.batch_id)?.updated == 2
+            assert app.metadata(7)?.game.description == "single"
+            assert app.metadata(8)?.game.description == (if unsupported { "single" } else { "batch" })
+            assert child.with({ c => c.started }) == (if unsupported { 3u64 } else { 2u64 })
+        }
+    }
+}
+
+// SP-16: use the shipped manifest, source, Lua VM, RPC, broker and database.
+// Only the network and process pipes are scripted.
+@tag("db_native")
+test "refresh_batch real IGDB, Wiki and StoreBrowse candidates and retry reach Core" {
+    for id in ["igdb-metadata", "pcgamingwiki-metadata", "steam-metadata"] {
+        let (text, source) = provide { std.sys.SystemFs } {
+            (std.sys.Fs.read_text("plugins/$id/plugin.toml")?, std.sys.Fs.read_text("plugins/$id/src/main.lua")?)
+        }
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
+            let app = runner_profile()?
+            std.sys.Fs.make_dir_all("/plugins/$id/src")?
+            std.sys.write_text("/plugins/$id/plugin.toml", text)?
+            std.sys.write_text("/plugins/$id/src/main.lua", source)?
+            let manifest = manifest_at("/plugins/$id")?
+            app.save_settings([("plugins.enabled_plugins", "[\"$id\"]")])?
+            let replies: Vec<WebReply> = []
+            let field = "description"
+            if id == "igdb-metadata" {
+                assert app.set_plugin_field(id, "client_id", std.Redacted.new("app1"), false)? == .Stored
+                assert app.set_plugin_field(id, "client_secret", std.Redacted.new("hush"), true)? == .Stored
+                fixture_sql(app, "UPDATE games SET links_json='[{\"Name\":\"IGDB\",\"Url\":\"https://www.igdb.com/games/nova\"}]' WHERE id=7")?
+                replies.push(a_token("token1"))
+                replies.push(page(200, [], r#"[{"id":42,"name":"Nova","slug":"nova","summary":"First"}]"#))
+                replies.push(page(200, [], "[]"))
+            } else if id == "steam-metadata" {
+                fixture_sql(app, "UPDATE games SET links_json='[{\"Name\":\"Steam\",\"Url\":\"https://store.steampowered.com/app/' || id || '\"}]'")?
+                replies.push(page(429, [("retry-after", "25")], ""))
+                replies.push(page(200, [], r#"{"response":{"store_items":[{"appid":7,"name":"Nova","basic_info":{"short_description":"First"}}]}}"#))
+                replies.push(page(200, [], r#"{"7":{"success":true,"data":{"steam_appid":7,"name":"Nova","about_the_game":"Lower","genres":[{"description":"Puzzle"}]}}}"#))
+            } else {
+                field = "features"
+                replies.push(page(200, [], r#"{"query":{"pages":{"123":{"title":"Nova","revisions":[{"slots":{"main":{"*":"{{Infobox game\n|hdr = true\n}}"}}}]},"124":{"title":"Otra","revisions":[{"slots":{"main":{}}}]}}}}"#))
+            }
+            let web = Mutex.new(WebScript { replies })
+            defer { let _ = Mutex.into_inner(move web) }
+            let child = Mutex.new(KitChild { source: source.clone() })
+            defer { let _ = Mutex.into_inner(move child) }
+            let runner = PluginRunner.new()
+            let fields: Vec<str> = if id == "steam-metadata" { [field, "genres"] } else { [field] }
+            let req = RefreshKind.Metadata { scope: .AllLibrary, mode: .RefreshEligible, fields, providers: [id.clone()] }
+            let handle = app.enqueue_refresh_batch(req)?
+            provide { KitChildren(child, manifest), Served(web) } {
+                turns(mut app, mut runner, 24)?
+                if id == "steam-metadata" {
+                    assert newest(app)?.0 == "Queued" && app.refresh_batch_status(handle.batch_id)?.completed == 0
+                    std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000_000 })
+                    turns(mut app, mut runner, 15)?
+                }
+            }
+            let status = app.refresh_batch_status(handle.batch_id)?
+            if status.updated != 1 { std.r#test.fail_msg("$id ${std.json.encode(status)}") }
+            assert status.completed == 2
+            if id == "pcgamingwiki-metadata" {
+                assert status.failed == 1 && status.errors[0].game_id == 8
+                let db = app.database()?
+                defer playcaddy.db.Database.close(move db)
+                assert playcaddy.db.load_game_form(mut db, 7)?.names("feature") == ["HDR"]
+            } else {
+                assert app.metadata(7)?.game.description == "First" && status.skipped == 1
+                if id == "steam-metadata" {
+                    assert app.metadata(7)?.rich.genres == ["Puzzle"] && web.with({ w => w.asked[2].contains("appdetails") })
+                }
+                if id == "igdb-metadata" { assert child.with({ c => c.started }) == 2 }
+            }
+        }
+    }
+}
+
+@tag("db_native")
+test "refresh_batch legacy cursor resumes after the provider upgrades without redispatch or data loss" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        let old = r#"{"status":{"batch_id":"old","kind_label":"Metadata","total":2,"completed":1,"updated":1},"providers":["steam-metadata"],"at":0,"job":4,"first_job":3}"#
+        let step = r#"{"refresh_batch":"old","game_id":8,"images_only":false,"missing_only":true,"fields":["description"],"roles":[],"sync_web_api":false,"refresh_eligible":false,"label":"old","completed":1,"total":2}"#
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE games SET description='Kept' WHERE id=7")?
+            put_refresh(mut db, "old", "cursor", old)?
+            assert playcaddy.jobs.enqueue(mut db, playcaddy.jobs.Request { plugin_id: "steam-metadata", kind: "metadata.resolve", priority: .Background, payload_json: step, idempotency_key: ":refresh/old" }, 0)? == 4
+        }
+        let path = "/plugins/steam-metadata/plugin.toml"
+        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("events = []", "events = [\"metadata.resolve_batch_requested\"]"))?
+        let reopened = AppRuntime.open("/profile", Startup {}, "locales")?
+        reopened.plugins_dir = "/plugins"
+        let script = Mutex.new(Script { says: [READY, call("games.propose", r#"{"game_id":8,"metadata":{"description":"Resumed"},"idempotency_key":"last"}"#), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner.new()
+        provide { Scripted(script) } { turns(mut reopened, mut runner, 12)? }
+        assert script.with({ s => s.told[1].contains(r#""method":"metadata.resolve""#) })
+        assert reopened.metadata(7)?.game.description == "Kept" && reopened.metadata(8)?.game.description == "Resumed"
+        assert reopened.refresh_batch_status("old")?.updated == 2 && reopened.waiting == 0
+    }
+}
+
+@tag("db_native")
+test "refresh_batch Wiki three requests for 25 full pages stay within one host instruction budget" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let manifest = manifest_at("plugins/pcgamingwiki-metadata")?
+        let source = std.sys.Fs.read_text("plugins/pcgamingwiki-metadata/src/main.lua")?
+        let games = ["{\"id\":$i,\"name\":\"Harbor $i\"}" for i in 1..26]
+        let text = "{{Infobox game\n|hdr = true\n}}\n==Video==\n"
+        for _ in 0..400 { text.push("|notes = {{Refurl|url=https://example.org/article|title=A page on the web with a quoted title and text}}\n") }
+        let told = """
+            {"jsonrpc":"2.0","id":"start","method":"initialize","params":{"protocol":1}}
+            {"jsonrpc":"2.0","id":"work-0","method":"metadata.resolve_batch","params":{"generation":1,"batch_id":"b","fields":["features"],"roles":[],"games":[${std.text.join(games, ",")}]}}
+
+            """
+        for batch in 0..3 {
+            let start = 1 + batch * 10
+            let pages = ["\"$i\":{\"title\":\"Harbor $i\",\"revisions\":[{\"slots\":{\"main\":{\"*\":${std.json.encode(text)}}}}]}" for i in start..std.num.min(26, start + 10)]
+            let body = "{\"query\":{\"pages\":{${std.text.join(pages, ",")}}}}"
+            told.push("{\"jsonrpc\":\"2.0\",\"id\":\"plugin:${batch + 1}\",\"result\":{\"status_code\":200,\"body\":${std.json.encode(body)}}}\n")
+        }
+        let reply = child_says(manifest, source, told, 5)
+        assert reply.contains("Harbor 25") && reply.contains("HDR")
+    }
+}
+
+@tag("db_native")
+test "refresh_batch cancellation, stale replies and transactional rollback leave no fields or receipts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = batch_profile()?
+        let handle = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let runner = PluginRunner.new()
+        let script = Mutex.new(Script { says: [READY], held_at: 2 })
+        defer { let _ = Mutex.into_inner(move script) }
+        provide { Scripted(script) } {
+            turns(mut app, mut runner, 3)?
+            let run = runner.runs[0].clone()
+            let .Job(job) = run.purpose else { fail NotFound {} }
+            let .Some(step) = run.refresh else { fail NotFound {} }
+            let items = r#"{"game_id":7,"status":"ok","facts":{"description":"first"},"external_ids":{"steam":"7"}},{"game_id":8,"status":"ok","facts":{"description":"second"}}"#
+            let reply = json_field(std.json.Cursor.new(reply_for_batch(handle, items)), "result")
+            let stale = reply.replace("\"generation\":${step.generation}", "\"generation\":0")
+            assert collect_batch(step, run.manifest, run.chunk, stale).is_none()
+            let .Some(writes) = collect_batch(step, run.manifest, run.chunk, reply) else { fail NotFound {} }
+            fixture_sql(app, "CREATE TRIGGER blocked BEFORE UPDATE ON games WHEN OLD.id=8 BEGIN SELECT RAISE(ABORT,'full'); END")?
+            let broken: Option<BatchReceipt> = try commit_chunk(app, run, job, step, writes.clone())
+            assert broken.is_none() && app.metadata(7)?.game.description.is_empty()
+            fixture_sql(app, "DROP TRIGGER blocked")?
+            app.cancel_refresh_batch(handle.batch_id)?
+            let cancelled: Option<BatchReceipt> = try commit_chunk(app, run, job, step, move writes)
+            assert cancelled.is_none() && app.metadata(7)?.game.description.is_empty() && app.metadata(8)?.game.description.is_empty()
+            turns(mut app, mut runner, 2)?
+            assert !runner.busy() && app.waiting == 0
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_plugin_kv(mut db, FETCH_NAMESPACE, match_key(job.plugin, 7))?.is_none()
+            assert playcaddy.db.get_plugin_kv(mut db, "refresh/${handle.batch_id}", receipt_key(step, job.id))?.is_none()
+        }
+    }
+}
+
+@tag("db_native")
+test "refresh_batch restart after grouped commit resumes the receipt without overwriting newer edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = batch_profile()?
+        let handle = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let items = r#"{"game_id":7,"status":"ok","facts":{"description":"first"}},{"game_id":8,"status":"skip","reason":"no_match"}"#
+        let script = Mutex.new(Script { says: [READY, reply_for_batch(handle, items)] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner.new()
+        provide { Scripted(script) } {
+            turns(mut app, mut runner, 3)?
+            assert app.metadata(7)?.game.description == "first" && newest(app)?.0 == "Running"
+            app.stop_plugins(mut runner)
+            fixture_sql(app, "UPDATE games SET description='newer' WHERE id=7")?
+            let reopened = AppRuntime.open("/profile", Startup {}, "locales")?
+            reopened.plugins_dir = "/plugins"
+            let fresh = PluginRunner.new()
+            turns(mut reopened, mut fresh, 10)?
+            assert script.with({ s => s.started }) == 1 && reopened.metadata(7)?.game.description == "newer"
+            let status = reopened.refresh_batch_status(handle.batch_id)?
+            assert status.completed == 2 && status.updated == 1 && status.skipped == 1
+        }
+    }
+}
+
+// Exercise the real v1 write broker and the candidate consumer on identical
+// input. Opposite orders force a second visit without widening its field mask.
+priv fn waterfall_result(mode: RefreshMode, batched: bool) -> Vec<str>
+    fails { AppError, bsqlite.Error, playcaddy.db.DbError, std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        let providers: Vec<str> = ["steam-metadata", "gog-metadata"]
+        app.save_settings([("plugins.enabled_plugins", std.json.encode(providers)), ("metadata.concurrency", "1")])?
+        if batched {
+            for provider in providers {
+                let path = "/plugins/$provider/plugin.toml"
+                std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("events = []", "events = [\"metadata.resolve_batch_requested\"]"))?
+            }
+        }
+        fixture_sql(app, "UPDATE games SET description='Original',release_date='2020' WHERE id=7")?
+        let prefs = default_refresh_prefs()
+        toggle_field_lock(mut prefs, "genres")
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let before = playcaddy.db.load_game_form(mut db, 7)?
+            let after = before.clone()
+            after.release_date = ""
+            playcaddy.db.save_game_form(mut db, before, after, [])?
+        }
+        let priority: Vec<RefreshFieldPref> = [RefreshFieldPref { field_key: "description", sources: providers.clone() },
+            RefreshFieldPref { field_key: "release_date", sources: providers.clone() },
+            RefreshFieldPref { field_key: "genres", sources: ["gog-metadata", "steam-metadata"] }]
+        let req = RefreshKind.Metadata { scope: .AllLibrary, mode, fields: ["description", "genres", "release_date"], providers, priority }
+        let script = Mutex.new(Script { says: [READY] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner.new()
+        let out: Vec<str> = []
+        for _ in 0..2 {
+            app.save_settings([(REFRESH_DEFAULTS_KEY.clone(), std.json.encode(prefs))])?
+            let batch = app.enqueue_refresh_batch(req)?
+            provide { Scripted(script) } {
+                for _ in 0..64 {
+                    turns(mut app, mut runner, 1)?
+                    if !runner.busy() && app.waiting == 0 { break }
+                    for run in runner.runs {
+                        if run.refresh is .Some(step) && !run.ended {
+                            let source = run.manifest.id
+                            let facts = "{\"description\":\"$source\",\"genres\":[\"$source\"],\"release_date\":\"2024\"}"
+                            let items = ["{\"game_id\":$id,\"status\":\"ok\",\"facts\":$facts}" for id in [8i64,7]]
+                            let answer = if batched { reply_for_batch(batch, std.text.join(items, ",")) }
+                                else { call("games.propose", "{\"game_id\":${step.game_id},\"metadata\":$facts,\"idempotency_key\":\"proposal\"}") }
+                            script.with { s => s.says = [READY, answer.clone(), WORKED] }
+                        }
+                    }
+                }
+            }
+            let status = app.refresh_batch_status(batch.batch_id)?
+            assert status.completed == 2 && status.errors.is_empty()
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            for id in [7i64, 8] {
+                out.push(playcaddy.db.plugin_game(mut db, id)?)
+                out.push(playcaddy.db.get_setting(mut db, "game/$id/owners")? ?? "")
+            }
+            toggle_field_lock(mut prefs, "genres")
+        }
+        out
+    }
+}
+
+@tag("db_native")
+test "refresh_batch equals the live sequential waterfall including deliberate blanks and reversible locks" {
+    for mode in [RefreshMode.MissingOnly, .RefreshEligible] {
+        let sequential = waterfall_result(mode, false)?
+        let grouped = waterfall_result(mode, true)?
+        assert grouped == sequential
+        let after = std.json.Cursor.new(grouped[4])
+        assert json_field(after, "release_date") == "null"
+        assert after.str_or("description", "")? == (if mode == .MissingOnly { "Original" } else { "steam-metadata" })
+        assert !grouped[0].contains("gog-metadata") && json_field(after, "genres") == r#"["gog-metadata"]"#
+    }
+}
+
+@tag("db_native")
+test "refresh_batch negotiates without a slug or write grants and fences every id in concurrent chunks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = web_profile()?
+        let path = "/plugins/lootlog/plugin.toml"
+        let text = std.sys.Fs.read_text(path)?.replace("events = []", "events = [\"metadata.resolve_batch_requested\"]")
+        let minimal = text.replace("\"games.propose\", \"media.import\", ", "")
+        let req = RefreshKind.Metadata { scope: .AllLibrary, fields: ["description"], providers: ["lootlog"], mode: .MissingOnly }
+        for cap in ["games.read", "net:https"] {
+            std.sys.write_text(path, minimal.replace(cap, "jobs.schedule"))?
+            assert app.plan_refresh_batch(req)?.total == 0
+        }
+        std.sys.write_text(path, minimal)?
+        let values = ["($id,'Game $id')" for id in 9..34]
+        fixture_sql(app, "INSERT INTO games(id,name) VALUES ${std.text.join(values, ",")}")?
+        let batch = app.enqueue_refresh_batch(req)?
+        let .Some(first) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+        let .Some(step) = refresh_step(first.job) else { fail NotFound {} }
+        assert step.batch_ids.len() == 25 && step.batch_ids[24] == 31
+        let .Some(second) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+        assert refresh_step(second.job) is .Some(tail) && tail.batch_ids == [32,33]
+        let other = app.enqueue_refresh_batch(.Metadata { scope: .Game(31), fields: ["genres"], providers: ["lootlog"], mode: .MissingOnly })?
+        assert next_claim(mut app, false, 0)?.is_none()
+        let manifest = manifest_at("/plugins/lootlog")?
+        let writer = playcaddy.db.PluginWriter { plugin: "lootlog", job: first.job.id, attempt: first.job.attempts }
+        assert answer_job(mut app, manifest, writer, first.job, "jobs.enqueue", r#"{"kind":"metadata.resolve_batch","idempotency_key":"spawn"}"#)? is .Refuse(.InvalidParams)
+        app.cancel_refresh_batch(batch.batch_id)?
+        app.cancel_refresh_batch(other.batch_id)?
+        let _ = app.clear_finished_jobs()?
+        let _ = app.enqueue_refresh_batch(.Metadata { scope: .Game(7), fields: ["description"], providers: ["lootlog"], mode: .MissingOnly })?
+        let .Some(next) = next_claim(mut app, false, SECOND)? else { fail NotFound {} }
+        assert refresh_step(next.job) is .Some(newer) && newer.generation > step.generation
+    }
+}
+
+@tag("db_native")
+test "refresh_batch deferred provider yields to v1 and retries only its remaining gaps after the hold" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = batch_profile()?
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
+        let batch = app.enqueue_refresh_batch(.Metadata { scope: .AllLibrary, fields: ["description"], mode: .RefreshEligible, providers: ["steam-metadata", "gog-metadata"] })?
+        let child = Mutex.new(KitChild { source: r#"
+function metadata_resolve_batch(raw)
+    local p = caddy.decode(raw)
+    if #p.games == 2 then return '{"ok":false,"retry_after_s":60}' end
+    assert(#p.games == 1 and p.games[1].id == 8)
+    return caddy.metadata_batch(raw, function(request, h)
+        h.game(request.games[1], function() return { description = 'After' } end)
+    end)
+end
+function metadata_resolve(raw)
+    if caddy.decode(raw).game_id == 7 then assert(caddy.write('games.propose', { game_id=7, metadata={description='Now'} })) end
+    return '{"ok":true}'
+end
+"# })
+        defer { let _ = Mutex.into_inner(move child) }
+        let manifest = manifest_at("/plugins/steam-metadata")?
+        let runner = PluginRunner.new()
+        provide { KitChildren(child, manifest) } {
+            turns(mut app, mut runner, 32)?
+            assert app.metadata(7)?.game.description == "Now" && app.metadata(8)?.game.description.is_empty()
+            assert newest(app)?.0 == "Queued" && child.with({ c => c.started }) == 3
+            std.sys.Clock.sleep(std.time.Duration { ns: 60_000_000_000 })
+            turns(mut app, mut runner, 12)?
+            assert app.metadata(8)?.game.description == "After" && app.refresh_batch_status(batch.batch_id)?.updated == 2
+        }
+    }
+}

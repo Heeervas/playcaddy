@@ -1,0 +1,328 @@
+namespace playcaddy.app
+
+/// Keep metadata.resolve as the persisted job family (drawer, cancellation,
+/// retries). Only new cursors explicitly opt visits into the read-only RPC.
+priv fn offers_batch(m: playcaddy.model.PluginManifest) -> bool {
+    m.activation_events.contains("metadata.resolve_batch_requested") && m.capabilities.contains("games.read") && m.capabilities.contains("net:https")
+}
+
+priv fn live_generation(mut db: playcaddy.db.Database, writer: playcaddy.db.PluginWriter) -> bool
+    needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    if writer.generation == 0 { return true }
+    let batch = "refresh-${writer.generation}"
+    let .Some(row) = playcaddy.db.get_plugin_kv(mut db, "refresh/$batch", "cursor")? else { return false }
+    let .Ok(cursor) = (try std.json.decode<RefreshCursor>(row.value_json)) else { return false }
+    cursor.status.batch_id == batch && !cursor.status.cancelled && cursor.generation == writer.generation &&
+        cursor.lanes.any({ lane => lane.job == writer.job && cursor.providers.get_view(lane.at) is .Some(id) && id == writer.plugin })
+}
+
+@derive(std.Json)
+priv struct WinningImage { game_id: i64, role: str, url: str }
+
+/// The receipt survives interruption between the grouped commit, fetching
+/// winning images and advancing the job. Cancellation removes it with targets.
+@derive(std.Json)
+priv struct BatchReceipt {
+    updated: Vec<i64> = [], errors: Vec<RefreshError> = [], fallback: Vec<i64> = [], images: Vec<WinningImage> = [],
+}
+
+priv fn record_chunk(mut cursor: RefreshCursor, mut lane: RefreshLane, done: BatchReceipt) {
+    lane.updated.append_copy(done.updated)
+    lane.singles = done.fallback.clone()
+    lane.singles.reverse()
+    for err in done.errors {
+        lane.failed.push(err.game_id)
+        cursor.status.errors.push(err.clone())
+    }
+    let count = cursor.status.errors.len()
+    if count > 64 { cursor.status.errors = cursor.status.errors.slice(count - 64, count) }
+}
+
+priv fn receipt_key(step: RefreshStep, job: i64) -> str { "receipt/${step.generation}/$job" }
+
+priv struct BatchTarget { existing: RefreshExisting, media: Vec<str>, fingerprint: str }
+priv struct BatchDispatch {
+    oversized: Vec<i64> = [], ids: Vec<i64> = [], targets: Map<i64, BatchTarget> = [], games: Vec<str> = [],
+    resume: Option<BatchReceipt> = .None,
+}
+
+// A resolver can remember its own matches, never seed another resolver's IDs.
+priv fn match_key(provider: str, game: i64) -> str { "identity/$provider/$game" }
+
+priv fn batch_game(mut cache: FetchCache, mut db: playcaddy.db.Database, provider: str, id: i64, game: std.json.Cursor, fingerprint: str)
+    -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ids = known_ids(game)
+    if cached_fetch(mut cache, mut db, match_key(provider, id), fingerprint, std.time.wall_ns() / 1_000_000_000) is .Some(hit) {
+        for key in hit.ids.keys_view() {
+            if !ids.contains(key) { ids.insert(key.clone(), hit.ids.lookup(key) ?? "") }
+        }
+    }
+    let row = "{\"id\":$id,\"external_ids\":${std.json.encode(ids)}"
+    for key in ["name", "platforms", "sources", "links", "release_date", "critic_score"] {
+        let value = json_field(game, key)
+        if value != "null" { row.push(",\"$key\":$value") }
+    }
+    "$row}"
+}
+
+priv fn chunk_has_gaps(app: AppRuntime, step: RefreshStep, provider: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let single = step.clone()
+    let locks = refresh_locks(mut db)?
+    for id in step.batch_ids {
+        single.game_id = id
+        if refresh_snapshot(mut db, single, provider, locks)?.is_some() { return true }
+    }
+    false
+}
+
+priv fn prepare_chunk(app: AppRuntime, mut cache: FetchCache, manifest: playcaddy.model.PluginManifest, job: playcaddy.model.JobRecord, step: RefreshStep)
+    -> BatchDispatch needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    let out = BatchDispatch {}
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    if playcaddy.db.get_plugin_kv(mut db, "refresh/${step.refresh_batch}", receipt_key(step, job.id))? is .Some(row) {
+        out.resume = .Some(std.json.decode<BatchReceipt>(row.value_json) catch { _ => fail AppError.Jobs })
+        return out
+    }
+    if !offers_batch(manifest) { return BatchDispatch { resume: .Some(BatchReceipt { fallback: step.batch_ids.clone() }) } }
+    let single = step.clone()
+    let locks = refresh_locks(mut db)?
+    let fallback: Vec<i64> = []
+    for id in step.batch_ids {
+        single.game_id = id
+        let .Some(snapshot) = refresh_snapshot(mut db, single, manifest.id, locks)? else { continue }
+        let game = std.json.Cursor.new(snapshot.game)
+        let fingerprint = match_fingerprint(game)
+        let row = batch_game(mut cache, mut db, manifest.id, id, game, fingerprint)
+        // Bound both the line and aggregate Lua parsing cost. Never truncate a match input.
+        if row.len() > 16_384 || id > 9007199254740991 {
+            fallback.push(id)
+            continue
+        }
+        out.games.push(row)
+        out.ids.push(id)
+        out.targets.insert(id, BatchTarget { existing: snapshot.existing, media: snapshot.media, fingerprint })
+    }
+    if out.ids.is_empty() { out.resume = .Some(BatchReceipt { fallback }) }
+    else { out.oversized = fallback }
+    out
+}
+
+priv fn batch_work(job: playcaddy.model.JobRecord, step: RefreshStep, chunk: BatchDispatch) -> playcaddy.plugins.PluginWork needs { std.sys.Clock } {
+    let key = "${step.refresh_batch}/${step.generation}/${job.plugin}/${job.id}"
+    let now = std.time.wall_ns()
+    let params = "{\"job_id\":${job.id},\"request_id\":\"batch-${job.id}\",\"host_paced\":true,\"now_s\":${now / 1_000_000_000},\"kind\":\"metadata.resolve_batch\""
+    params.push(",\"batch_id\":${std.json.encode(step.refresh_batch)},\"generation\":${step.generation},\"idempotency_key\":${std.json.encode(key)}")
+    params.push(",\"generated_at\":\"${std.time.format_rfc3339(std.time.Timestamp { ns: now })}\",\"refresh_eligible\":${step.refresh_eligible}")
+    params.push(",\"fields\":${std.json.encode(step.fields)},\"roles\":${std.json.encode(step.roles)},\"games\":[${std.text.join(chunk.games, ",")}]}")
+    playcaddy.plugins.PluginWork { method: "metadata.resolve_batch", params }
+}
+
+priv struct BatchUpdate {
+    id: i64, patch: Option<playcaddy.db.BatchPatch>, ids: Map<str, str>, fingerprint: str,
+}
+
+priv struct BatchWrites { updates: Vec<BatchUpdate> = [], receipt: BatchReceipt = BatchReceipt {} }
+
+priv fn batch_match_ids(item: std.json.Cursor) -> Map<str, str> {
+    let ids: Map<str, str> = []
+    let .Some(fields) = field_of(item, "external_ids") else { return ids }
+    while (fields.next_field() ?? .None) is .Some(field) {
+        let key = field.key_str() ?? ""
+        let value = field.value.as_str() ?? ""
+        if ids.len() >= 16 { break }
+        if artwork_id(key) && !value.is_empty() && value.len() <= 256 { ids.insert(key, value) }
+    }
+    ids
+}
+
+/// Each visit is an ordered priority barrier. Higher visits (including v1)
+/// have finished; their claims and existing fields are absent from this mask.
+/// No lower visit can start until this one has placed or declined its images.
+priv fn batch_winners(ledger: ArbitrationLedger, planner: RefreshPlanner, manifest: playcaddy.model.PluginManifest,
+    target: BatchTarget, id: i64, item: std.json.Cursor) -> RefreshWinners {
+    let visit = planner.visits[0]
+    let facts = json_field(item, "facts")
+    let more = json_field(std.json.Cursor.new(facts), "more_features")
+    if more.starts_with("[") && more != "[]" {
+        let parts = ["\"$key\":${json_field(std.json.Cursor.new(facts), key)}" for key in visit.fields if key != "features"]
+        parts.push("\"features\":$more")
+        facts = "{${std.text.join(parts, ",")}}"
+    }
+    let candidate = MetadataCandidate { batch_id: ledger.batch_id.clone(), generation: ledger.generation, provider: manifest.id.clone(), game_id: id, status: .Ok, facts }
+    if field_of(item, "pictures") is .Some(pictures) {
+        for role in visit.roles {
+            if !picker_role(role) { continue }
+            let url = pictures.str_or(role, "") ?? ""
+            if artwork_url(url).is_some() && playcaddy.plugins.authorize_https(manifest, url).is_some() { candidate.pictures.insert(role.clone(), url) }
+        }
+    }
+    let winners = arbitrate_game_candidates(ledger, planner, id, target.existing, target.media, [candidate])
+    if winners.facts.contains("features") && more.starts_with("[") && more != "[]" { winners.facts.insert("additive_features", "true") }
+    winners
+}
+
+priv fn collect_batch(step: RefreshStep, manifest: playcaddy.model.PluginManifest, chunk: BatchDispatch, result: str)
+    -> Option<BatchWrites> {
+    if result.len() > playcaddy.plugins.MAX_BATCH_REPLY { return .None }
+    let root = std.json.Cursor.new(result)
+    let ledger = ArbitrationLedger { batch_id: root.str_or("batch_id", "") ?? "", generation: (try { root.field("generation")?.as_u64()? }).ok()? }
+    if !(root.bool_or("ok", false) ?? false) || ledger.batch_id != step.refresh_batch || ledger.generation != step.generation { return .None }
+    let rows = field_of(root, "results")?
+    let items: Map<i64, std.json.Cursor> = []
+    let duplicates: Set<i64> = []
+    while (try rows.next_elem()).ok()? is .Some(item) {
+        let id = item.i64_or("game_id", 0) ?? 0
+        if !chunk.targets.contains(id) { continue }
+        if items.contains(id) { duplicates.insert(id) }
+        items.insert(id, item)
+    }
+    let writes = BatchWrites {}
+    writes.receipt.fallback = chunk.oversized.clone()
+    let mode: RefreshMode = if step.missing_only { .MissingOnly } else { .RefreshEligible }
+    let visit = RefreshVisit { provider: manifest.id.clone(), fields: if step.images_only { [] } else { step.fields.clone() }, roles: step.roles.clone() }
+    let planner = RefreshPlanner { visits: [visit], ids: chunk.ids.clone(), mode }
+    for id in chunk.ids {
+        let target = chunk.targets.get_view(id)?
+        let .Some(item) = items.get_view(id) else {
+            writes.receipt.fallback.push(id)
+            continue
+        }
+        let status = item.str_or("status", "") ?? ""
+        if duplicates.contains(id) || !(status is "ok" | "skip") {
+            let error = plain_line(item.str_or("error", "Error del proveedor") ?? "Error del proveedor")
+            writes.receipt.errors.push(RefreshError { game_id: id, provider: manifest.id.clone(), detail: error })
+            continue
+        }
+        if (item.str_or("reason", "") ?? "") == "needs_individual" { writes.receipt.fallback.push(id) }
+        if status == "skip" { continue }
+        let winners = batch_winners(ledger, planner, manifest, target, id, item)
+        let parts = ["\"$key\":${winners.facts.lookup(key) ?? "null"}" for key in winners.facts.keys_view()]
+        let patch: Option<playcaddy.db.BatchPatch> = if parts.is_empty() { .None } else { .Some(playcaddy.db.batch_patch("{${std.text.join(parts, ",")}}")) }
+        writes.updates.push(BatchUpdate { id, patch, ids: batch_match_ids(item), fingerprint: target.fingerprint.clone() })
+        for role in winners.pictures.keys_view() {
+            writes.receipt.images.push(WinningImage { game_id: id, role: role.clone(), url: winners.pictures.lookup(role)? })
+        }
+    }
+    writes.receipt.images.reverse()
+    .Some(writes)
+}
+
+/// The only durable boundary for the chunk's text, identities and receipt.
+/// Keep the in-memory cache out of this transaction: rollback cannot publish it.
+priv fn commit_chunk(app: AppRuntime, run: PluginRun, job: playcaddy.model.JobRecord, step: RefreshStep, move writes: BatchWrites)
+    -> BatchReceipt needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    let writer = job_writer(app, run, job)
+    let owner = "refresh/${step.refresh_batch}"
+    let key = receipt_key(step, job.id)
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    db.with_transaction({ mut tx: playcaddy.db.Database =>
+        last_look(mut tx, run.manifest, writer)?
+        if playcaddy.db.get_plugin_kv(mut tx, owner, key)? is .Some(row) {
+            return std.json.decode<BatchReceipt>(row.value_json) catch { _ => fail AppError.Jobs }
+        }
+        let locks = refresh_locks(mut tx)?
+        for update in writes.updates {
+            let before = playcaddy.db.plugin_game(mut tx, update.id) catch {
+                playcaddy.db.DbError.NotFound { .. } => continue,
+                _ => ?,
+            }
+            // A rename or relink while the provider was working invalidates the match.
+            if match_fingerprint(std.json.Cursor.new(before)) != update.fingerprint {
+                writes.receipt.images.retain { image => image.game_id != update.id }
+                continue
+            }
+            let after = before.clone()
+            if update.patch is .Some(patch) {
+                playcaddy.db.apply_batch_patch(mut tx, writer, update.id, patch, locks)?
+                after = playcaddy.db.plugin_game(mut tx, update.id)?
+                if after != before { writes.receipt.updated.push(update.id) }
+            }
+            if !update.ids.is_empty() {
+                let entry = FetchEntry { fingerprint: match_fingerprint(std.json.Cursor.new(after)), verified_at: std.time.wall_ns() / 1_000_000_000, ids: update.ids.clone() }
+                let _ = playcaddy.db.set_plugin_kv(mut tx, FETCH_NAMESPACE, match_key(writer.plugin, update.id), std.json.encode(entry))?
+            }
+        }
+        let _ = playcaddy.db.set_plugin_kv(mut tx, owner, key, std.json.encode(writes.receipt))?
+        writes.receipt.clone()
+    })?
+}
+
+priv fn start_chunk(app: AppRuntime, mut cache: FetchCache, manifest: playcaddy.model.PluginManifest, job: playcaddy.model.JobRecord, step: RefreshStep, now: u64)
+    -> StartResult needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
+    let ready: Option<BatchDispatch> = try prepare_chunk(app, mut cache, manifest, job, step)
+    let .Some(chunk) = move ready else { return .Impossible("No se pudo leer el lote") }
+    let purpose = Purpose.Job(job.clone())
+    if chunk.resume.is_some() {
+        return .Started(PluginRun { purpose, manifest: manifest.clone(), child: 0, talk: playcaddy.plugins.Conversation.open(manifest, []),
+            deadline: now + JOB_TIME, seen: now, batch: chunk.resume })
+    }
+    let work = batch_work(job, step, chunk)
+    chunk.games = []
+    match move start_child(app, manifest, purpose, [work], now + JOB_TIME) {
+        .Started(run) => {
+            run.chunk = move chunk
+            .Started(run)
+        },
+        .Impossible(reason) => .Impossible(reason.clone()),
+    }
+}
+
+priv fn accept_chunk(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, job: playcaddy.model.JobRecord,
+    step: RefreshStep, result: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if result.len() > playcaddy.plugins.MAX_BATCH_REPLY { return close_job(mut app, run, job, .Failure("Respuesta demasiado grande"))? }
+    let reply = std.json.Cursor.new(result)
+    if !(reply.bool_or("ok", false) ?? false) && ((reply.str_or("error", "") ?? "") == "unsupported" || (reply.str_or("detail", "") ?? "") == "unsupported") {
+        run.batch = .Some(BatchReceipt { fallback: step.batch_ids.clone() })
+        return
+    }
+    let outcome = outcome_of(result, run)
+    if !(outcome is .Success) { return close_job(mut app, run, job, outcome)? }
+    let .Some(writes) = move collect_batch(step, run.manifest, run.chunk, result) else {
+        return close_job(mut app, run, job, .Failure("Respuesta de lote no válida"))?
+    }
+    let receipt = commit_chunk(app, run, job, step, move writes) catch {
+        _ => return close_job(mut app, run, job, .Retry("No se pudo guardar el lote"))?,
+    }
+    for id in receipt.updated {
+        runner.stale = true
+        runner.about = .None
+        if !runner.changed.contains(id) { runner.changed.push(id) }
+    }
+    for id in run.chunk.ids { let _ = runner.fetch.recent.shift_remove(match_key(job.plugin, id)) }
+    run.batch = .Some(receipt)
+}
+
+/// Once the Lua process is gone, drive one selected transfer at a time through
+/// the same cache, limiter, decoder and guarded atomic placement as v1.
+priv fn next_batch_image(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, pictures: u64)
+    -> bool needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let .Job(job) = run.purpose else { fail AppError.Jobs }
+    let .Some(receipt) = move std.mem.take(mut run.batch) else { fail AppError.Jobs }
+    if runner.pictures.len() > pictures { receipt.updated.push(runner.pictures[pictures].0) }
+    let image: Option<WinningImage> = if run.web.is_none() && run.optimizing.is_none() { (try receipt.images.pop()).ok() } else { .None }
+    run.batch = .Some(receipt)
+    if run.web.is_some() || run.optimizing.is_some() { return true }
+    let .Some(ask) = image else {
+        close_job(mut app, run, job, .Success)?
+        return false
+    }
+    if !offers_batch(run.manifest) || playcaddy.plugins.authorize_https(run.manifest, ask.url).is_none() || media_locked(app, ask.game_id, ask.role)? { return true }
+    let key = "batch/${job.id}/${ask.game_id}/${ask.role}"
+    let params = "{\"game_id\":${ask.game_id},\"role\":\"${ask.role}\",\"url\":${std.json.encode(ask.url)},\"idempotency_key\":\"$key\"}"
+    let writer = job_writer(app, run, job)
+    if import_media(app, mut run, mut runner, writer, .Null, params)? is .Some(.Refuse(why)) {
+        batch_image_error(mut run, ask.game_id, ask.role, why)
+    }
+    true
+}
+
+priv fn batch_image_error(mut run: PluginRun, id: i64, role: str, reason: playcaddy.plugins.Refusal) {
+    let .Some(receipt) = move std.mem.take(mut run.batch) else { return }
+    receipt.errors.push(RefreshError { game_id: id, provider: run.manifest.id.clone(), detail: "$role: ${reason.word()}" })
+    run.batch = .Some(receipt)
+}

@@ -41,6 +41,9 @@ priv struct PluginRun {
     paused: bool = false,
     refresh: Option<RefreshStep> = .None,
     refreshed: bool = false,
+    chunk: BatchDispatch = BatchDispatch {},
+    // Present only after the child has been released, including receipt recovery.
+    batch: Option<BatchReceipt> = .None,
     /// The last call it was refused, to explain a failure.
     refused: str = "",
     /// Why it cannot work here, in the app's own words: something he has not filled in, or a way in that does not exist yet.
@@ -243,7 +246,7 @@ priv fn start_views(app: AppRuntime, mut runner: PluginRunner, most: u64, now: u
 }
 
 priv fn end_child(run: PluginRun) needs { PluginChildren, PluginWeb } {
-    PluginChildren.close(run.child)
+    if run.batch.is_none() { PluginChildren.close(run.child) }
     if run.web is .Some(wait) && wait.submitted { PluginWeb.forget(wait.ticket) }
     if run.trailer is .Some(wait) && wait.submitted { PluginWeb.forget(wait.ticket) }
 }
@@ -317,6 +320,13 @@ priv fn start_claim(mut app: AppRuntime, mut runner: PluginRunner, move claim: p
     if refresh is .Some(step) && step.game_id > 0 && step.fields.is_empty() && step.roles.is_empty() {
         return finish_claim(mut app, now, .Some((claim.plugin_id, claim.job, .Success)))?
     }
+    if refresh is .Some(step) && step.wait_until > 0 {
+        let remaining = step.wait_until - std.time.wall_ns()
+        if remaining > 0 {
+            let wait = playcaddy.jobs.Outcome.Later(1 + (remaining - 1) / SECOND.to_i64(), claim.plugin_id.clone())
+            return finish_claim(mut app, now, .Some((claim.plugin_id, claim.job, wait)))?
+        }
+    }
     match move start_job(mut app, mut runner.fetch, claim, refresh, now) {
         .Started(run) => {
             run.started = now
@@ -366,6 +376,9 @@ priv fn start_job(mut app: AppRuntime, mut cache: FetchCache, claim: playcaddy.j
                 return .Impossible("No se repetirá la copia de la sesión.")
             }
         }
+    }
+    if refresh is .Some(step) && !step.batch_ids.is_empty() {
+        return start_chunk(app, mut cache, manifest, claim.job, step, now)
     }
     // Send only the post-filter selection. The original claim must remain
     // intact for continuation, retries and final ownership checks.
@@ -484,7 +497,7 @@ priv fn work_for(app: AppRuntime, mut cache: FetchCache, manifest: playcaddy.mod
     let taken: Vec<str> = ["job_id", "request_id", "host_paced", "now_s", "kind", "payload"]
     if own && field_of(body, "refresh_batch").is_some() {
         // Coordinator and Activity data are private to the host.
-        for name in ["refresh_batch", "label", "completed", "total"] { taken.push(name.clone()) }
+        for name in ["refresh_batch", "label", "completed", "total", "batch_ids", "generation", "supplement", "wait_until"] { taken.push(name.clone()) }
     }
     if own {
         let game_id = body.i64_or("game_id", 0) ?? 0
@@ -539,6 +552,7 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
     if run.trailer.is_some() { poll_trailer(app, mut run, mut runner) }
     take_web(app, mut run, mut runner)?
     poll_optimization(app, mut run, mut runner)
+    if run.batch.is_some() { return next_batch_image(mut app, mut run, mut runner, pictures)? }
     if runner.pictures.len() > pictures { run.refreshed = true }
     // Read first whether it has ended, so that its last words are never lost.
     let ended = PluginChildren.ended(run.child)
@@ -563,10 +577,19 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
                 .Broken { reason } => return fail_run(mut app, mut run, mut runner, "${run.manifest.name} $reason")?,
                 .Failed { at, code, message } => {
                     diag(app.root, "rpc", "plugin_id=${run.manifest.id} work=$at code=$code error=${job_error(message.expose().to_owned())}", true)
+                    if (code == -32601 || message.expose() == "unsupported") && run.refresh is .Some(step) && !step.batch_ids.is_empty() {
+                        run.batch = .Some(BatchReceipt { fallback: step.batch_ids.clone() })
+                        continue
+                    }
                     if !(run.purpose is .View(_)) { return fail_run(mut app, mut run, mut runner, "${run.manifest.name} falló mientras trabajaba")? }
                 },
                 .Answer { at, result } => take_answer(mut app, mut run, mut runner, at, result)?,
             }
+        }
+        if run.batch.is_some() {
+            send_ready(mut run)
+            PluginChildren.close(run.child)
+            return true
         }
         if run.talk.finished() {
             if run.purpose is .View(ask) { runner.views.push(PluginView { plugin: ask.plugin.clone(), game_id: ask.game_id, parts: run.parts.clone() }) }
@@ -614,6 +637,7 @@ priv fn job_writer(app: AppRuntime, run: PluginRun, job: playcaddy.model.JobReco
         interactive: job.priority == .Interactive && !tells_of_game(job.kind), closed: [app.root.clone(), app.plugins_dir.clone()] }
     if run.refresh is .Some(step) {
         writer.missing_only = step.missing_only
+        if !job.idempotency_key.is_empty() { writer.generation = step.generation }
         // A detached drawer retry has released its key and no longer owns a batch step.
         if step.game_id > 0 && step.refresh_eligible && !step.missing_only && !job.idempotency_key.is_empty() {
             writer.refresh_batch = step.refresh_batch.clone()
@@ -635,6 +659,9 @@ priv fn take_call(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRun
         }
         let viewer = playcaddy.db.PluginWriter { plugin: run.manifest.id.clone() }
         return match answer_call(app, run.manifest, viewer, method, raw)? { .Reply(result) => run.talk.reply(id, result), .Refuse(reason) => run.talk.refuse(id, reason) }
+    }
+    if run.refresh is .Some(step) && !step.batch_ids.is_empty() && !playcaddy.plugins.batch_call(run.chunk.ids, method, raw) {
+        return run.talk.refuse(id, .NotNow)
     }
     let writer = job_writer(app, run, job)
     let before = ""
@@ -731,6 +758,9 @@ priv fn take_answer(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginR
     read_errors(mut run)
     match run.purpose {
         .Job(job) => {
+            if run.refresh is .Some(step) && !step.batch_ids.is_empty() {
+                return accept_chunk(mut app, mut run, mut runner, job, step, result)?
+            }
             let outcome = outcome_of(result, run)
             if outcome is .Later(_, _) || !run.refused.is_empty() || !run.excuse.is_empty() {
                 let error = std.json.Cursor.new(result).str_or("error", "") ?? ""
@@ -815,7 +845,7 @@ priv fn close_job(mut app: AppRuntime, run: PluginRun, job: playcaddy.model.JobR
     if job.kind == "action.invoke" && outcome is .Failure(why) { app.said = .Some(said_by(run.manifest.name, why)) }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
-    let force = end_job(mut db, run.manifest.id, job, run.refreshed, outcome, app.refresh_concurrency(), note)?
+    let force = end_job(mut db, run.manifest.id, job, run.refreshed, outcome, app.refresh_concurrency(), note, run.batch)?
     job_done(app.root, run.manifest.id, job, run.started, outcome)
     maybe_refresh_activity(mut app, mut db, force)?
 }
@@ -824,11 +854,11 @@ priv fn close_job(mut app: AppRuntime, run: PluginRun, job: playcaddy.model.JobR
 priv fn said_by(name: str, text: str) -> str { if text.contains(name) { text.clone() } else { "$name: $text" } }
 
 /// Return whether to publish now, even with other batches still running.
-priv fn end_job(mut db: bsqlite.Database, plugin: str, job: playcaddy.model.JobRecord, refreshed: bool, outcome: playcaddy.jobs.Outcome, limit: u64, note: str = "") -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+priv fn end_job(mut db: bsqlite.Database, plugin: str, job: playcaddy.model.JobRecord, refreshed: bool, outcome: playcaddy.jobs.Outcome, limit: u64, note: str = "", receipt: Option<BatchReceipt> = .None) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     // A stale attempt is a job that he cancelled: there is nothing left to end.
     let batch_finished = {
         if !note.is_empty() { playcaddy.jobs.report_progress(mut db, job, 1, 1, note, std.time.wall_ns())? }
-        if refresh_step(job) is .Some(step) { finish_refresh(mut db, job, outcome, step, refreshed, limit)? }
+        if refresh_step(job) is .Some(step) { finish_refresh(mut db, job, outcome, step, refreshed, limit, receipt)? }
         else {
             playcaddy.jobs.finish(mut db, job, outcome, std.time.wall_ns())?
             false

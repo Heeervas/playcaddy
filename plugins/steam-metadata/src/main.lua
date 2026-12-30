@@ -142,6 +142,70 @@ local function owned_id(game)
     if id and valid_app(id) then return id end
 end
 
+local function companies(rows)
+    local out = {}
+    for _, row in ipairs(rows or {}) do out[#out + 1] = row.name end
+    return out
+end
+
+local function batch(p, helpers)
+    -- StoreBrowse has no v1 Metacritic score, genre or feature list. Ask
+    -- Core to run the individual visit for any remaining requested gaps.
+    local supplement = false
+    for _, field in ipairs(p.fields) do
+        if field == 'critic_score' or field == 'genres' or field == 'features' then supplement = true end
+    end
+    local ids, apps, found, seen = caddy.list(), {}, {}, {}
+    for i, game in ipairs(p.games) do
+        local known = game.external_ids or {}
+        local link = caddy.linked(game, '^https?://store%.steampowered%.com/app/(%d+)[/?#]')
+            or caddy.linked(game, '^https?://store%.steampowered%.com/app/(%d+)$')
+        local app = owned_id(game) or link or known.steam or known.steam_appid
+        if type(app) == 'string' and valid_app(app) then
+            apps[i] = app
+            if not seen[app] then
+                ids[#ids + 1] = { appid = tonumber(app) }
+                seen[app] = true
+            end
+        end
+    end
+    if #ids > 0 then
+        local request = { ids = ids, context = { language = 'english', country_code = 'US' },
+            data_request = { include_basic_info = true, include_release = true } }
+        local body = caddy.fetch({ url = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json='
+            .. caddy.url_encode(caddy.encode(request)) }, { response = true, store_items = true, appid = true, id = true,
+            success = true, name = true, basic_info = true, short_description = true, developers = true, publishers = true,
+            release = true, steam_release_date = true, coming_soon = true })
+        local items = body and body.response and body.response.store_items
+        if not caddy.is_list(items) then caddy.stop('Steam ha contestado algo que no se entiende') end
+        for _, item in ipairs(items) do
+            if caddy.is_object(item) and (item.success == nil or item.success == 1 or item.success == true) and type(item.appid or item.id) == 'number' then
+                found[string.format('%d', item.appid or item.id)] = item
+            end
+        end
+    end
+    for i, game in ipairs(p.games) do
+        helpers.game(game, function()
+            local app = apps[i] or caddy.skip('needs_individual')
+            local item = found[app] or caddy.skip('no_match')
+            local basic, release = item.basic_info or {}, item.release or {}
+            local stamp = tonumber(release.steam_release_date)
+            local date
+            if stamp and stamp > 0 and not release.coming_soon then
+                local d, m, y = caddy.day(stamp):match('^(%d+)/(%d+)/(%d+)$')
+                date = string.format('%s-%02d-%02d', y, tonumber(m), tonumber(d))
+            end
+            if not owned_id(game) then caddy.metadata.check_title(game, { name = item.name, dates = { date } }) end
+            return { description = basic.short_description, release_date = date,
+                developers = companies(basic.developers), publishers = companies(basic.publishers),
+                links = { { name = 'Steam', url = 'https://store.steampowered.com/app/' .. app } }, pictures = pictures(app) },
+                { steam = app }, nil, supplement
+        end)
+    end
+end
+
+function metadata_resolve_batch(raw) return caddy.metadata_batch(raw, batch) end
+
 local REVIEW_FIELDS = {
     response = true, query_summary = true, review_score_desc = true, total_positive = true, total_negative = true,
     reviews = true, review = true, votes_up = true, voted_up = true,

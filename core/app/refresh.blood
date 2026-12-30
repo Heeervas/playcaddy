@@ -1,5 +1,5 @@
-/// A batch has one live claim per game or store in flight, never one per provider.
-/// Only the current game's id goes to a child; SQLite stays on the library worker.
+/// One live claim per lane: a store, an individual game, or a bounded
+/// chunk walking the same field-priority visits. SQLite stays on the worker.
 namespace playcaddy.app
 
 @derive(Copy, Eq)
@@ -27,8 +27,9 @@ pub struct RefreshBatchStatus {
     pub errors: Vec<RefreshError> = [],
 }
 
-pub struct RefreshProviders { pub eligible: Vec<str> = [], pub skipped: Vec<RefreshError> = [] }
+pub struct RefreshProviders { priv batching: Vec<str> = [], pub eligible: Vec<str> = [], pub skipped: Vec<RefreshError> = [] }
 pub struct RefreshBatchPlan {
+    priv batching: Vec<str> = [],
     pub game_ids: Vec<i64>, pub providers: Vec<str>, pub skipped: Vec<RefreshError>, pub total: u64,
 }
 
@@ -86,7 +87,7 @@ priv fn requested(kind: RefreshKind) -> RefreshProposal {
 priv fn store_refresh(kind: RefreshKind) -> bool { kind is .InstalledScan | .LibrarySync }
 
 priv fn selected_source(kind: RefreshKind, id: str, key: str) -> bool {
-    if !refresh_supplies(id, key) { return false }
+    if !visit_supplies(id, key) { return false }
     if kind is .Metadata { priority, .. } | .ImagesOnly { priority, .. } {
         return priority.is_empty() || priority.any({ f => f.enabled && f.sources.contains(id) &&
             (f.field_key == key || (f.field_key == "trailer" && key == "microtrailer")) })
@@ -96,7 +97,10 @@ priv fn selected_source(kind: RefreshKind, id: str, key: str) -> bool {
 
 priv fn refresh_provider(m: playcaddy.model.PluginManifest, kind: RefreshKind, wanted: RefreshProposal) -> bool {
     if store_refresh(kind) { return m.activation_events.contains("library.sync_requested") }
-    let metadata = m.id.ends_with("-metadata") && m.activation_actions.contains("${m.id}.refresh")
+    if offers_batch(m) && (wanted.fields.any({ key => selected_source(kind, m.id, key) }) ||
+        wanted.roles.any({ role => picker_role(role) && selected_source(kind, m.id, role) })) { return true }
+    let selected = kind is .Metadata { providers, .. } | .ImagesOnly { providers, .. } && providers.contains(m.id)
+    let metadata = m.activation_actions.contains("${m.id}.refresh") && (m.id.ends_with("-metadata") || selected)
     if metadata && m.capabilities.contains("games.propose") && wanted.fields.any({ key => selected_source(kind, m.id, key) }) { return true }
     let media = metadata || m.id is "steamgriddb" | "steam-trailers" | "extra-metadata"
     media && m.capabilities.contains("media.import") && wanted.roles.any({ role => selected_source(kind, m.id, role) && (role != "icon" || offers_search(m, role)) })
@@ -142,7 +146,10 @@ pub fn eligible_refresh_providers(app: AppRuntime, kind: RefreshKind) -> Refresh
                         }
                     }
                 }
-                if reason.is_empty() || store_refresh(kind) { out.eligible.push(id.clone()) }
+                if reason.is_empty() || store_refresh(kind) {
+                    out.eligible.push(id.clone())
+                    if !store_refresh(kind) && offers_batch(m) { out.batching.push(id.clone()) }
+                }
                 if !reason.is_empty() && store_refresh(kind) { reason.push("; solo se buscará en este PC") }
             }
         }
@@ -228,13 +235,14 @@ pub fn AppRuntime.plan_refresh_batch(app: AppRuntime, req: RefreshKind) -> Refre
         game_ids = refresh_targets(mut db, scope, wanted.roles) catch { _ => fail AppError.Database }
     }
     let total = if store_refresh(req) { providers.eligible.len() } else { game_ids.len() }
-    RefreshBatchPlan { game_ids, providers: providers.eligible, skipped: providers.skipped, total }
+    RefreshBatchPlan { game_ids, batching: providers.batching, providers: providers.eligible, skipped: providers.skipped, total }
 }
 
 // Only the app can enqueue library.sync and metadata.resolve. In particular a
 // plugin's own job payload cannot opt into the batch lifecycle or its authority.
 @derive(std.Json)
 priv struct RefreshStep {
+    generation: u64 = 0, batch_ids: Vec<i64> = [], supplement: bool = false, wait_until: i64 = 0,
     refresh_batch: str, game_id: i64 = 0, images_only: bool, missing_only: bool,
     fields: Vec<str>, roles: Vec<str>, sync_web_api: bool, scan_local: bool = true,
     refresh_eligible: bool, label: str, completed: u64, total: u64,
@@ -245,14 +253,20 @@ priv fn refresh_step(job: playcaddy.model.JobRecord) -> Option<RefreshStep> {
     (try std.json.decode<RefreshStep>(job.payload_json)).ok()
 }
 
+@derive(Copy, std.Json)
+priv struct DeferredVisit { at: u64, until: i64 }
+
 @derive(std.Json)
 priv struct RefreshLane {
+    deferred: Vec<DeferredVisit> = [], resumed: u64 = 0,
+    chunk: Vec<i64> = [], singles: Vec<i64> = [], updated: Vec<i64> = [], failed: Vec<i64> = [],
     slot: u64 = 0, index: u64 = 0, game_id: i64 = 0, game_name: str = "",
     at: u64 = 0, job: i64 = 0, changed: bool = false, trouble: bool = false,
 }
 
 @derive(std.Json)
 priv struct RefreshCursor {
+    generation: u64 = 0, batching: Vec<str> = [],
     status: RefreshBatchStatus, providers: Vec<str>, visits: Vec<RefreshVisit> = [],
     first_roles: Vec<str> = [], first_job: i64 = 0,
     lanes: Vec<RefreshLane> = [], next_index: u64 = 0, auth_failed: Vec<str> = [],
@@ -329,10 +343,36 @@ priv fn refresh_key(req: RefreshKind) -> str {
     ":refresh/${std.enc.hex_32(std.crypto.sha256(key))}"
 }
 
+priv fn refresh_name(mut db: bsqlite.Database, id: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names = db.query_params("SELECT name FROM games WHERE id=?", [.Int(id)])?
+    if names.get(0) is .Some(row) { plain_line(row.vals[0].as_str() ?? "") } else { "Juego eliminado" }
+}
+
 priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, move lane: RefreshLane, template: RefreshStep, key: str)
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let provider = cursor.providers.get(lane.at) catch { _ => fail AppError.Jobs }
     let step = template.clone()
+    step.generation = cursor.generation
+    step.batch_ids = []
+    step.supplement = false
+    step.wait_until = 0
+    if !lane.chunk.is_empty() {
+        if cursor.batching.contains(provider) && lane.singles.is_empty() {
+            step.batch_ids = lane.chunk.clone()
+            if lane.resumed > 0 { step.wait_until = lane.deferred[lane.resumed - 1].until }
+            if lane.game_id != lane.chunk[0] { lane.game_name = refresh_name(mut db, lane.chunk[0]) catch { _ => fail AppError.Database } }
+            lane.game_id = lane.chunk[0]
+        } else {
+            step.supplement = cursor.batching.contains(provider)
+            if lane.singles.is_empty() {
+                lane.singles = lane.chunk.clone()
+                lane.singles.reverse()
+            }
+            let id = lane.singles.pop() catch { _ => fail AppError.Jobs }
+            if id != lane.game_id { lane.game_name = refresh_name(mut db, id) catch { _ => fail AppError.Database } }
+            lane.game_id = id
+        }
+    }
     step.game_id = lane.game_id
     if !cursor.visits.is_empty() {
         let .Some(visit) = cursor.visits.get_view(lane.at) else { fail AppError.Jobs }
@@ -358,7 +398,7 @@ priv fn next_provider(cursor: RefreshCursor, start: u64) -> u64 {
     at
 }
 
-/// Assign each target once. A slot stays with its game across visits and retries.
+/// Assign each target once. A slot stays with its chunk across visits and retries.
 priv fn fill_refresh(mut db: bsqlite.Database, mut cursor: RefreshCursor, step: RefreshStep, key: str, limit: u64)
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError } {
     let first = next_provider(cursor, 0)
@@ -385,8 +425,13 @@ priv fn fill_refresh(mut db: bsqlite.Database, mut cursor: RefreshCursor, step: 
             let raw = get_refresh(mut db, step.refresh_batch, "${index / PAGE_SIZE}")?
             let ids = std.json.decode<Vec<i64>>(raw) catch { _ => fail AppError.Jobs }
             lane.game_id = ids.get(index % PAGE_SIZE) catch { _ => fail AppError.Jobs }
-            let names = db.query_params("SELECT name FROM games WHERE id=?", [.Int(lane.game_id)])?
-            lane.game_name = if names.get(0) is .Some(row) { plain_line(row.vals[0].as_str() ?? "") } else { "Juego eliminado" }
+            if cursor.generation != 0 {
+                let offset = index % PAGE_SIZE
+                let count = if index == 0 && !cursor.first_roles.is_empty() { 1 } else { std.num.min(25, ids.len() - offset) }
+                lane.chunk = ids.slice(offset, offset + count)
+                cursor.next_index = index + count
+            }
+            lane.game_name = refresh_name(mut db, lane.game_id)?
         }
         queue_refresh_step(mut db, mut cursor, move lane, step, key)?
     }
@@ -408,6 +453,21 @@ priv fn store_covered(mut db: bsqlite.Database, plugin: str, first_job: i64) -> 
     if first_job == 0 { return false }
     !db.query_params("SELECT 1 FROM jobs WHERE id>? AND kind=? AND status IN ('Succeeded','Failed') AND json_extract(payload_json, '$.plugin')=? LIMIT 1",
         [.Int(first_job), sql_text(playcaddy.jobs.LIBRARY_SYNC), sql_text(plugin)])?.rows.is_empty()
+}
+
+/// Clearing finished Activity rows can recycle SQLite job IDs. Allocate the
+/// refresh generation separately, in the same transaction as the first claim.
+priv fn next_refresh_generation(mut db: bsqlite.Database, first: i64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError } {
+    let rows = db.query("SELECT value_json FROM plugin_kv WHERE plugin_id='refresh/core' AND key='generation'")?
+    let generation = first.to_u64()
+    if rows.get(0) is .Some(row) {
+        let last = std.num.parse_u64(row.vals[0].as_str() ?? "") catch { _ => fail AppError.Jobs }
+        if last >= 9007199254740991 { fail AppError.Jobs }
+        generation = std.num.max(generation, last + 1)
+    }
+    if generation > 9007199254740991 { fail AppError.Jobs }
+    put_refresh(mut db, "core", "generation", "$generation")?
+    generation
 }
 
 priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshBatchPlan, limit: u64, first_roles: Vec<str> = []) -> RefreshBatchHandle
@@ -433,7 +493,8 @@ priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshB
     }
     if providers.is_empty() || plan.total == 0 { return RefreshBatchHandle { batch_id: "", duplicate: false, skipped } }
     let next = db.query("SELECT COALESCE(MAX(id),0)+1 FROM jobs")?.rows[0].vals[0].as_i64() ?? { fail AppError.Jobs }
-    let batch = "refresh-$next"
+    let generation = next_refresh_generation(mut db, next)?
+    let batch = "refresh-$generation"
     let total = if store_refresh(req) { providers.len() } else { plan.total }
     let cursor = RefreshCursor { status: RefreshBatchStatus { batch_id: batch.clone(), kind_label: refresh_label(req), total }, providers, first_job: next, first_roles: first_roles.clone() }
     let planner = refresh_planner(req, cursor.providers)?
@@ -443,8 +504,13 @@ priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshB
         start += planner.ids.len()
     }
     let wanted = requested(req)
-    // Keep the compact legacy step shape when the whole selection is shared.
-    if req is .Metadata { priority, .. } | .ImagesOnly { priority, .. } && !priority.is_empty() {
+    // A missing generation is the durable v1 discriminator. Never infer it
+    // from today's manifests when resuming an existing cursor.
+    if !plan.batching.is_empty() {
+        cursor.batching = plan.batching.clone()
+        cursor.generation = generation
+    }
+    if req is .Metadata { priority, .. } | .ImagesOnly { priority, .. } && (!priority.is_empty() || cursor.generation != 0) {
         cursor.visits = move planner.visits
         cursor.providers = [v.provider.clone() for v in cursor.visits]
     }
@@ -523,6 +589,30 @@ priv fn auth_rejected(error: str) -> bool {
 
 priv fn advance_lane(mut db: bsqlite.Database, mut cursor: RefreshCursor, move lane: RefreshLane, step: RefreshStep, key: str)
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError } {
+    if !lane.chunk.is_empty() {
+        if !lane.singles.is_empty() && !cursor.auth_failed.contains(cursor.providers[lane.at]) {
+            return queue_refresh_step(mut db, mut cursor, move lane, step, key)?
+        }
+        lane.singles.clear()
+        lane.at = if lane.resumed == 0 { next_provider(cursor, lane.at + 1) } else { cursor.providers.len() }
+        while lane.at == cursor.providers.len() && lane.resumed < lane.deferred.len() {
+            let at = lane.deferred[lane.resumed].at
+            lane.resumed += 1
+            if !cursor.auth_failed.contains(cursor.providers[at]) { lane.at = at }
+        }
+        if lane.at < cursor.providers.len() { return queue_refresh_step(mut db, mut cursor, move lane, step, key)? }
+        for id in lane.chunk {
+            cursor.status.completed += 1
+            if lane.updated.contains(id) { cursor.status.updated += 1 }
+            else if lane.failed.contains(id) { cursor.status.failed += 1 }
+            else { cursor.status.skipped += 1 }
+            if step.refresh_eligible {
+                let _ = db.exec_params("DELETE FROM plugin_kv WHERE plugin_id=? AND key=?",
+                    [sql_text("refresh/${step.refresh_batch}"), sql_text("claims/$id")])?
+            }
+        }
+        return
+    }
     if lane.game_id != 0 {
         lane.at = next_provider(cursor, lane.at + 1)
         if lane.at < cursor.providers.len() { return queue_refresh_step(mut db, mut cursor, move lane, step, key)? }
@@ -552,24 +642,43 @@ priv fn reject_provider(mut db: bsqlite.Database, mut cursor: RefreshCursor, plu
 }
 
 /// Claim and successor change together. Delayed claims keep their lane and key.
-priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome, step: RefreshStep, changed: bool, limit: u64) -> bool
+priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome, step: RefreshStep, changed: bool, limit: u64, receipt: Option<BatchReceipt> = .None) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError, playcaddy.jobs.Error, std.Overflow } {
     let _ = db.exec("BEGIN")?
     errdefer { let _ = try db.exec("ROLLBACK") }
-    playcaddy.jobs.finish(mut db, job, outcome, std.time.wall_ns())?
+    // A provider hold must not freeze unrelated visits. Walk the remaining
+    // providers first, then retry only gaps, never before the original deadline.
+    let until: i64 = 0
+    if outcome is .Later(seconds, _) && !step.batch_ids.is_empty() && !job.idempotency_key.is_empty() {
+        let current = cursor_for(mut db, step.refresh_batch)?
+        if current.lanes.any({ l => l.job == job.id && l.resumed == 0 && next_provider(current, l.at + 1) < current.providers.len() }) {
+            until = std.time.wall_ns() + std.num.clamp(seconds, 1, 3600) * SECOND.to_i64()
+        }
+    }
+    playcaddy.jobs.finish(mut db, job, if until > 0 { .Success } else { outcome.clone() }, std.time.wall_ns())?
     let finished = false
     // A manual retry of a terminal step has no key; it cannot rewind the batch.
     if !job.idempotency_key.is_empty() {
         let cursor = cursor_for(mut db, step.refresh_batch)?
+        if cursor.status.cancelled || cursor.generation != step.generation { fail playcaddy.jobs.Error.StaleAttempt }
         let .Some(i) = cursor.lanes.find_index({ lane => lane.job == job.id }) else { fail AppError.Jobs }
         let lane = cursor.lanes.remove(i) catch { _ => fail AppError.Jobs }
         lane.changed = lane.changed || changed
+        if until > 0 { lane.deferred.push(DeferredVisit { at: lane.at, until }) }
         let key = job.idempotency_key.split("#")[0].clone()
         let rows = db.query_params("SELECT status,last_error FROM jobs WHERE id=?", [.Int(job.id)])?
         let row = rows.rows[0].vals
         if row[0].as_str() == .Some("Queued") {
             cursor.lanes.push(move lane)
         } else {
+            if !lane.chunk.is_empty() {
+                if step.batch_ids.is_empty() {
+                    if changed { lane.updated.push(step.game_id) }
+                    if row[0].as_str() == .Some("Failed") { lane.failed.push(step.game_id) }
+                } else if receipt is .Some(done) {
+                    record_chunk(mut cursor, mut lane, done)
+                } else if row[0].as_str() == .Some("Failed") { lane.failed.append_copy(step.batch_ids) }
+            }
             if row[0].as_str() == .Some("Failed") {
                 lane.trouble = true
                 let detail = plain_line(row[1].as_str() ?? "Error del plugin")
@@ -641,12 +750,20 @@ priv fn prepare_refresh(app: AppRuntime, job: playcaddy.model.JobRecord) -> Opti
         return .Some(step)
     }
     if step.game_id <= 0 { fail AppError.Jobs }
+    if !step.batch_ids.is_empty() {
+        if step.generation == 0 || step.batch_ids.len() > 25 || job.idempotency_key.is_empty() { fail AppError.Jobs }
+        if step.wait_until > std.time.wall_ns() && !chunk_has_gaps(app, step, job.plugin)? {
+            step.fields.clear()
+            step.roles.clear()
+        }
+        return .Some(step)
+    }
     // Unprioritized and already-queued batches can still carry the whole selection.
     let visit = provider_visit(job.plugin, step.fields, step.roles)
     step.fields = move visit.fields
     step.roles = move visit.roles
     // Older versions supply the other three roles but have no icon support.
-    if step.roles.contains("icon") {
+    if step.roles.contains("icon") && REFRESH_SOURCES.any({ id => id == job.plugin }) {
         let capable = installed(app, job.plugin) is .Ready(m) && offers_search(m, "icon")
         if !capable { step.roles.retain { role => role != "icon" } }
     }
@@ -662,22 +779,33 @@ priv fn available_refresh(app: AppRuntime, step: RefreshStep, provider: str) -> 
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
+    let locks = refresh_locks(mut db)?
+    let .Some(snapshot) = refresh_snapshot(mut db, step, provider, locks)? else { return RefreshProposal {} }
+    snapshot.allowed
+}
+
+priv struct RefreshSnapshot { game: str, existing: RefreshExisting, media: Vec<str>, allowed: RefreshProposal }
+
+priv fn refresh_snapshot(mut db: playcaddy.db.Database, step: RefreshStep, provider: str, locks: Vec<str>) -> Option<RefreshSnapshot>
+    needs { std.sys.Fs } fails { AppError } {
     let game = playcaddy.db.plugin_game(mut db, step.game_id) catch {
-        playcaddy.db.DbError.NotFound { .. } => return RefreshProposal {},
+        playcaddy.db.DbError.NotFound { .. } => return .None,
         _ => fail AppError.Database,
     }
     let c = std.json.Cursor.new(game)
-    let existing = RefreshExisting {}
+    let manual = playcaddy.db.manual_fields(mut db, step.game_id) catch { _ => fail AppError.Database }
+    manual.append_cloned(locks)
+    // Claims exclude earlier winners just for this visit. A supplementary
+    // individual lookup may not overwrite its own batch's successful fields.
+    if step.refresh_eligible {
+        let claims = playcaddy.db.refresh_claims(mut db, step.refresh_batch, step.game_id) catch { _ => fail AppError.Database }
+        for key in claims.keys_view() {
+            if step.supplement || claims.get_view(key) is .Some(owner) && owner != provider { manual.push(key.clone()) }
+        }
+    }
+    let existing = RefreshExisting { manual }
     for key in step.fields {
         if !(json_field(c, key) is "null" | "[]" | "\"\"") { existing.nonempty.push(key.clone()) }
-    }
-    let locks = refresh_locks(mut db)?
-    for key in step.fields {
-        let owner = owner_field(key)
-        if refresh_locked(mut db, step.game_id, owner, locks)? { existing.manual.push(move owner) }
-    }
-    for role in step.roles {
-        if refresh_locked(mut db, step.game_id, "media/$role", locks)? { existing.manual.push("media/$role") }
     }
     let roles: Vec<str> = []
     if !step.roles.is_empty() {
@@ -689,12 +817,8 @@ priv fn available_refresh(app: AppRuntime, step: RefreshStep, provider: str) -> 
     }
     let mode: RefreshMode = if step.missing_only { .MissingOnly } else { .RefreshEligible }
     let allowed = filter_proposal_for_refresh(existing, roles, mode, step.images_only, step.roles, RefreshProposal { fields: step.fields.clone(), roles: step.roles.clone() })
-    if step.refresh_eligible {
-        let claims = playcaddy.db.refresh_claims(mut db, step.refresh_batch, step.game_id) catch { _ => fail AppError.Database }
-        allowed.fields.retain { key => (claims.lookup(owner_field(key)) ?? provider) == provider }
-        allowed.roles.retain { role => (claims.lookup("media/$role") ?? provider) == provider }
-    }
-    allowed
+    if allowed.fields.is_empty() && allowed.roles.is_empty() { return .None }
+    .Some(RefreshSnapshot { game, existing, media: roles, allowed })
 }
 
 // Use the permanent editor keys at both boundaries. Never manufacture hand

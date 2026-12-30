@@ -97,15 +97,7 @@ local function check(game, title, box, by_link)
     caddy.metadata.check_title(game, { name = title, dates = { windows_date(box) } }, not by_link)
 end
 
-local function refresh(p)
-    local game = caddy.game(p)
-    if not caddy.metadata.on_pc(game) then
-        caddy.skip('not_applicable', 'PCGamingWiki solo tiene juegos de PC, y este es de otra plataforma')
-    end
-    local link = caddy.linked(game, '^https?://www%.pcgamingwiki%.com/wiki/([^?#]+)$')
-    local title, text = page_text(link and caddy.url_encode((link:gsub('%%(%x%x)', function(hex)
-        return string.char(tonumber(hex, 16))
-    end))) or caddy.url_encode(caddy.metadata.choose(game, search).name))
+local function facts(game, title, text, link)
     -- Everything about the game itself comes before the first heading.
     local box = string.sub(text, 1, (string.find(text, '\n==', 1, true) or #text + 1) - 1)
     check(game, title, box, link ~= nil)
@@ -118,17 +110,80 @@ local function refresh(p)
             badges[#badges + 1] = fact.badge
         end
     end
-    local done = caddy.metadata.complete(game, {
+    return {
         release_date = not game.release_date and windows_date(box) or nil,
         critic_score = not game.critic_score and metacritic(box) or nil,
         developers = rows_of(box, 'developer'), publishers = rows_of(box, 'publisher'),
         genres = split(rows_of(box, 'taxonomy/genres')), series = split(rows_of(box, 'taxonomy/series')),
         more_features = features,
         links = { { name = 'PCGamingWiki', url = 'https://www.pcgamingwiki.com/wiki/' .. caddy.url_encode((title:gsub(' ', '_'))) } },
-    })
-    caddy.remember(game, 'page', { badges = badges, engine = rows_of(box, 'engine')[1] })
+    }, { badges = badges, engine = rows_of(box, 'engine')[1] }
+end
+
+local function refresh(p)
+    local game = caddy.game(p)
+    if not caddy.metadata.on_pc(game) then
+        caddy.skip('not_applicable', 'PCGamingWiki solo tiene juegos de PC, y este es de otra plataforma')
+    end
+    local link = caddy.linked(game, '^https?://www%.pcgamingwiki%.com/wiki/([^?#]+)$')
+    local title, text = page_text(link and caddy.url_encode((link:gsub('%%(%x%x)', function(hex)
+        return string.char(tonumber(hex, 16))
+    end))) or caddy.url_encode(caddy.metadata.choose(game, search).name))
+    local fields, page = facts(game, title, text, link)
+    local done = caddy.metadata.complete(game, fields)
+    caddy.remember(game, 'page', page)
     return done
 end
+
+local function title_for(game)
+    if not caddy.metadata.on_pc(game) then return end
+    local link = caddy.linked(game, '^https?://www%.pcgamingwiki%.com/wiki/([^?#]+)$')
+    local title = link or (game.external_ids or {}).pcgw_page or game.name
+    if type(title) ~= 'string' then return end
+    title = title:gsub('%%(%x%x)', function(hex) return string.char(tonumber(hex, 16)) end):gsub('_', ' ')
+    if #title > 0 and #title <= 240 and not title:find('[%c|]') then return title end
+end
+
+local function batch(p, helpers)
+    for start = 1, #p.games, 10 do
+        local titles, wanted, pages, aliases = {}, {}, {}, {}
+        local last = math.min(start + 9, #p.games)
+        for i = start, last do
+            local title = title_for(p.games[i])
+            wanted[i] = title
+            if title then titles[#titles + 1] = caddy.url_encode(title) end
+        end
+        if #titles > 0 then
+            local url = API .. 'query&prop=revisions&rvprop=content&rvslots=main&redirects=1&titles=' .. table.concat(titles, '%7C')
+            local body = caddy.decode(caddy.fetch({ url = url }))
+            local query = body and body.query
+            if not query or not query.pages then caddy.stop('PCGamingWiki ha contestado algo que no se entiende') end
+            for _, list in ipairs({ query.normalized or {}, query.redirects or {} }) do
+                for _, alias in ipairs(list) do aliases[alias.from] = alias.to end
+            end
+            for _, page in pairs(query.pages) do
+                if caddy.is_object(page) and page.title then pages[page.title] = page end
+            end
+        end
+        for i = start, last do
+            helpers.game(p.games[i], function(game)
+                if not caddy.metadata.on_pc(game) then caddy.skip('not_applicable') end
+                local title = wanted[i] or caddy.skip('needs_individual')
+                for _ = 1, 5 do title = aliases[title] or title end
+                local page = pages[title]
+                local revision = page and page.revisions and page.revisions[1]
+                if not revision then caddy.skip('needs_individual') end
+                local main = revision.slots and revision.slots.main
+                local text = main and (main['*'] or main.content)
+                if type(text) ~= 'string' then caddy.stop('No se pudo leer la página') end
+                local fields = facts(game, page.title, text, nil)
+                return fields, { pcgw_page = page.title }
+            end)
+        end
+    end
+end
+
+function metadata_resolve_batch(raw) return caddy.metadata_batch(raw, batch) end
 
 function metadata_resolve(raw)
     return caddy.answer(raw, refresh)

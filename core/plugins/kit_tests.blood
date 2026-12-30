@@ -201,3 +201,58 @@ test "kit: host pacing forwards milliseconds, no normal KV or duplicate write on
         assert reply.contains("\"retry_after_s\":3")
     }
 }
+
+test "kit host refresh_batch fences raw calls and isolates skip and stop" {
+    let source = r#"
+function metadata_resolve_batch(raw)
+    return caddy.metadata_batch(raw, function(p, h)
+        for _, name in ipairs({'games.propose','media.import','kv.set','jobs.enqueue','launch.request','fs.write','sessions.query'}) do
+            local ok, word = pcall(host_call, name, '{}')
+            assert(not ok and word == 'not_now')
+        end
+        for _, query in ipairs({'{}','{"game_id":8}','{"game_id":1,"game_ids":[8]}','{"game_ids":[]}'}) do
+            local ok, word = pcall(host_call, 'games.query', query)
+            assert(not ok and word == 'not_now')
+        end
+        assert(select(2, pcall(host_call, 'auth.request', '{"interactive":false,"flow":"x"}')) == 'not_now')
+        assert(caddy.load('foo').n == 7)
+        for _, g in ipairs(p.games) do
+            h.game(g, function()
+                if g.id == 1 then caddy.skip('no_match') end
+                if g.id == 2 then caddy.stop('bad') end
+                return { description = 'ok' }
+            end)
+        end
+    end)
+end
+"#
+    let host = open_host(parse_manifest(VALID)?, source, MAX_CALL_STEPS)?
+    provide { Peer.Kit } {
+        let _ = dispatch(mut host, "initialize", "{}", 0)?
+        let params = r#"{"batch_id":"b","generation":2,"games":[{"id":1},{"id":2},{"id":3}],"fields":["description"],"roles":[]}"#
+        let answer = dispatch(mut host, "metadata.resolve_batch", params, 0)?
+        let rows = std.json.Cursor.new(answer).field("results")?
+        assert rows.index(0)?.str_or("reason", "")? == "no_match"
+        assert rows.index(1)?.str_or("error", "")? == "bad"
+        assert rows.index(2)?.field("facts")?.str_or("description", "")? == "ok"
+    }
+}
+
+test "kit host refresh_batch enforces reply bytes and exact game query scope" {
+    assert batch_call([1, 2], "games.query", r#"{"game_ids":[2,1]}"#)
+    assert !batch_call([1, 2], "games.query", r#"{"game_ids":[1,3]}"#)
+    assert !batch_call([1, 2], "games.query", r#"{"game_id":1,"include_duplicates":true}"#)
+    assert batch_call([1], "auth.request", r#"{"interactive":false}"#)
+    assert !batch_call([1], "auth.request", r#"{"interactive":true}"#)
+    let host = open_host(parse_manifest(VALID)?, r#"
+function metadata_resolve_batch(raw)
+    return '"' .. string.rep('a', caddy.decode(raw).length) .. '"'
+end
+"#, MAX_CALL_STEPS)?
+    provide { Peer.Kit } {
+        let _ = dispatch(mut host, "initialize", "{}", 0)?
+        let params = r#"{"games":[{"id":1}],"length":524286}"#
+        assert dispatch(mut host, "metadata.resolve_batch", params, 0)?.len() == 524_288
+        assert (try dispatch(mut host, "metadata.resolve_batch", params.replace("524286", "524287"), 0)) is .Err(e) && e.message == "result too large"
+    }
+}

@@ -7,6 +7,7 @@ local FIELDS = 'fields name,slug,url,videos.video_id,summary,first_release_date,
     .. 'involved_companies.developer,involved_companies.publisher,involved_companies.company.name;'
 
 local KEEP = {
+    id = true,
     name = true, slug = true, url = true, videos = true, video_id = true, summary = true, first_release_date = true, aggregated_rating = true, rating = true,
     width = true, height = true, cover = true, artworks = true, image_id = true, genres = true, franchises = true, platforms = true,
     release_dates = true, y = true, involved_companies = true, developer = true, publisher = true, company = true,
@@ -117,9 +118,7 @@ function media_search(raw)
     end)
 end
 
-local function refresh(p)
-    local game = caddy.game(p)
-    local found = lookup(game)
+local function facts(game, found)
     local released = tonumber(found.first_release_date)
     local day, month, year = string.match(released and caddy.day(released) or '', '^(%d+)/(%d+)/(%d+)$')
     local links = found.url and { { name = 'IGDB', url = found.url } } or {}
@@ -133,7 +132,7 @@ local function refresh(p)
         end
         if not known then links[#links + 1] = { name = 'YouTube', url = url } end
     end
-    return caddy.metadata.complete(game, {
+    return {
         description = found.summary,
         release_date = year and string.format('%s-%02d-%02d', year, tonumber(month), tonumber(day)) or nil,
         critic_score = found.aggregated_rating and math.floor(found.aggregated_rating + 0.5) or nil,
@@ -145,8 +144,56 @@ local function refresh(p)
             cover = image(found.cover, 't_cover_big_2x'),
             background = background(found.artworks),
         },
-    })
+    }
 end
+
+local function refresh(p)
+    local game = caddy.game(p)
+    return caddy.metadata.complete(game, facts(game, lookup(game)))
+end
+
+local function batch(p, helpers)
+    local selectors, records, handle = {}, {}, nil
+    for start = 1, #p.games, 20 do
+        local slugs, ids = {}, {}
+        for i = start, math.min(start + 19, #p.games) do
+            local game = p.games[i]
+            local known = game.external_ids or {}
+            local slug = caddy.linked(game, '^https?://www%.igdb%.com/games/([%w-]+)/?$') or known.igdb_slug
+            local id = tostring(known.igdb or known.igdb_id or '')
+            if type(slug) == 'string' and #slug <= 256 and slug:match('^[%w-]+$') then
+                slugs[#slugs + 1] = '"' .. slug .. '"'
+                selectors[i] = 'slug:' .. slug
+            elseif #id <= 10 and id:match('^[1-9]%d*$') then
+                ids[#ids + 1] = id
+                selectors[i] = 'id:' .. id
+            end
+        end
+        local filters = {}
+        if #slugs > 0 then filters[1] = 'slug = (' .. table.concat(slugs, ',') .. ')' end
+        if #ids > 0 then filters[#filters + 1] = 'id = (' .. table.concat(ids, ',') .. ')' end
+        if #filters > 0 then
+            handle = handle or caddy.key('twitch')
+            local where = ' where ' .. table.concat(filters, ' | ') .. '; limit ' .. (#ids + #slugs) .. ';'
+            for _, item in ipairs(query(handle, where)) do
+                if caddy.is_object(item) and type(item.id) == 'number' and type(item.slug) == 'string' then
+                    records['slug:' .. item.slug] = item
+                    records['id:' .. string.format('%d', item.id)] = item
+                end
+            end
+        end
+    end
+    for i, game in ipairs(p.games) do
+        helpers.game(game, function()
+            if not selectors[i] then caddy.skip('needs_individual') end
+            local item = records[selectors[i]] or caddy.skip('no_match')
+            caddy.metadata.check_title(game, row_of(item))
+            return facts(game, item), { igdb = string.format('%d', item.id), igdb_slug = item.slug }
+        end)
+    end
+end
+
+function metadata_resolve_batch(raw) return caddy.metadata_batch(raw, batch) end
 
 function metadata_resolve(raw)
     return caddy.answer(raw, refresh)

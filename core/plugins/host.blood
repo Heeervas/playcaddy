@@ -1,4 +1,4 @@
-/// Child-only Lua runtime. Entry defines library_sync, metadata_resolve, media_search,
+/// Child-only Lua runtime. Entry defines library_sync, metadata_resolve, metadata_resolve_batch, media_search,
 /// action_invoke, job_run and ui_resolve, plus optional initialize, cancel
 /// and shutdown. Arguments and results are JSON strings, never Lua source.
 namespace playcaddy.plugins
@@ -56,6 +56,36 @@ priv layer Peer.Search(request: view std.json.Value): Peer needs { Peer } {
     }
 }
 
+pub const MAX_BATCH_REPLY: u64 = 524_288
+
+/// Shared with the parent: a trusted worker need not use the Lua kit at all.
+pub fn batch_call(ids: Vec<i64>, method: str, params: str) -> bool {
+    if method is "http.request" | "kv.get" | "jobs.progress" { return true }
+    if !(method is "games.query" | "auth.request") { return false }
+    let .Ok(obj) = (try std.json.decode<std.json.Value>(params)) else { return false }
+    if !valid_params(obj) { return false }
+    if method == "auth.request" {
+        return obj.get_view("interactive") is .Some(.Bool(false)) && obj.get_view("flow").is_none()
+    }
+    if obj.get_view("include_duplicates") is .Some(flag) && !(flag is .Bool(false)) { return false }
+    if obj.get_view("game_id") is .Some(id) {
+        return obj.get_view("game_ids").is_none() && id.as_i64() is .Some(n) && ids.contains(n)
+    }
+    // Decode the original spelling, like GameQuery.parse. Re-encoding numbers
+    // first can authorize a list that the consumer reads as an empty filter.
+    let raw: Option<str> = try { std.json.Cursor.new(params).field("game_ids")?.raw()?.to_str()? }
+    let .Some(list) = raw else { return false }
+    let .Ok(games) = (try std.json.decode<Vec<i64>>(list)) else { return false }
+    !games.is_empty() && games.len() <= 25 && games.all({ n => ids.contains(n) })
+}
+
+priv layer Peer.Batch(ids: view Vec<i64>): Peer needs { Peer } {
+    fn exchange(method: str, params: str) -> str fails { lua.Error } {
+        if !batch_call(ids, method, params) { fail lua.Error.host("not_now") }
+        Peer.exchange(method, params)?
+    }
+}
+
 priv struct Host {
     vm: lua.Vm,
     initialized: bool = false,
@@ -86,10 +116,12 @@ priv fn invoke(mut h: Host, name: str, params: str) -> str needs { Peer } fails 
     } catch { _ => fail jsonrpc.RpcError.new(-32001, "Lua execution failed") }
     if value is .Nil { return "null" }
     let .Some(raw) = value.to_str() else { fail jsonrpc.RpcError.internal_error("expected JSON result") }
-    let limit: u64 = if name == "media_search" { 131_072 } else { MAX_LINE }
+    let limit = match name { "media_search" => 131_072, "metadata_resolve_batch" => MAX_BATCH_REPLY, _ => MAX_LINE }
     if raw.len() > limit { fail jsonrpc.RpcError.internal_error("result too large") }
     let result = std.json.decode<std.json.Value>(raw) catch { _ => fail jsonrpc.RpcError.internal_error("invalid JSON result") }
-    std.json.encode(result)
+    let encoded = std.json.encode(result)
+    if encoded.len() > limit { fail jsonrpc.RpcError.internal_error("result too large") }
+    encoded
 }
 
 priv fn lifecycle(mut h: Host, name: str, params: str) needs { Peer } fails { jsonrpc.RpcError } {
@@ -127,6 +159,18 @@ priv fn dispatch(mut h: Host, method: str, params: str, now_ms: i64) -> str need
     let name = match method {
         "library.sync" => "library_sync",
         "metadata.resolve" => "metadata_resolve",
+        "metadata.resolve_batch" => {
+            if !((try h.vm.get_global("metadata_resolve_batch")) is .Ok(.Function { .. })) { fail jsonrpc.RpcError.method_not_found() }
+            let games = std.json.Cursor.new(params).field("games") catch { _ => fail jsonrpc.RpcError.invalid_params("games") }
+            let ids: Vec<i64> = []
+            while (games.next_elem() ?? .None) is .Some(game) {
+                let id = game.i64_or("id", 0) ?? 0
+                if id < 1 || id > 9007199254740991 || ids.contains(id) || ids.len() >= 25 { fail jsonrpc.RpcError.invalid_params("game id") }
+                ids.push(id)
+            }
+            if ids.is_empty() { fail jsonrpc.RpcError.invalid_params("empty batch") }
+            provide { Peer.Batch(ids) } { return invoke(mut h, "metadata_resolve_batch", params)? }
+        },
         "media.search" => provide { Peer.Search(obj) } { return invoke(mut h, "media_search", params)? },
         "action.invoke" => "action_invoke",
         "job.run" => "job_run",

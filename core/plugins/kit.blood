@@ -337,7 +337,7 @@ local service, every = 'este plugin', 0
 -- it is worth trying again when all it takes is to wait.
 local said, cause, later, skipped
 -- When the next request may leave, once this one has looked.
-local turn, host_paced
+local turn, host_paced, auth_failed
 
 local function stop(sentence, reason)
     said, cause, skipped = sentence, reason, nil
@@ -442,6 +442,7 @@ local function key(provider)
     if reply and reply.ok == true and type(reply.handle) == 'string' then
         return reply.handle
     end
+    auth_failed = true
     stop(explain(reason, 'falta la clave de ' .. service .. '; se pone en los ajustes de este plugin'), reason)
 end
 
@@ -521,6 +522,7 @@ local function fetch(request, keep)
         end
         wait(at - now, ' ha pedido una pausa')
     elseif status == 401 or status == 403 then
+        auth_failed = true
         stop(request.auth_handle and service .. ' no ha aceptado la clave que hay en los ajustes'
             or service .. ' no deja que PlayCaddy le pregunte en este momento')
     elseif status == 404 then
@@ -1226,6 +1228,53 @@ local function is_object(value)
     return type(value) == 'table' and getmetatable(value) == nil
 end
 
+-- Do shared I/O outside game(). A failed match or parser belongs to one
+-- game, but an expired credential or quota belongs to the whole request.
+local function metadata_batch(raw, work)
+    return answer(raw, function(p)
+        host_paced, auth_failed = true, false
+        if type(p.batch_id) ~= 'string' or p.batch_id == '' or type(p.generation) ~= 'number'
+            or p.generation < 0 or p.generation % 1 ~= 0 or not is_list(p.fields) or not is_list(p.roles)
+            or not is_list(p.games) or #p.games < 1 or #p.games > 25 then
+            stop(explain('invalid_params'), 'invalid_params')
+        end
+        local results, seen = json_array(), {}
+        for _, game in ipairs(p.games) do
+            if not is_object(game) or type(game.id) ~= 'number' or game.id < 1 or game.id > 9007199254740991
+                or game.id % 1 ~= 0 or seen[game.id] then stop(explain('invalid_params'), 'invalid_params') end
+            seen[game.id] = game
+        end
+        local function one(game, resolve)
+            if seen[game.id] ~= game then stop(explain('invalid_params'), 'invalid_params') end
+            seen[game.id] = nil
+            local item = { game_id = game.id }
+            local ok, facts, ids, pictures, supplement = pcall(resolve, game)
+            if not ok then
+                if later or auth_failed then error(facts, 0) end
+                if skipped then
+                    item.status, item.reason = 'skip', skipped.reason
+                else
+                    item.status, item.error = 'error', said or 'No se pudo leer el juego'
+                end
+                said, skipped, cause = nil, nil, nil
+            else
+                facts = facts or {}
+                item.status, item.external_ids, item.pictures = 'ok', ids, pictures or facts.pictures
+                if supplement then item.reason = 'needs_individual' end
+                facts.pictures = nil
+                if facts.description then facts.description = first_readable(facts.description) end
+                for name, value in pairs(facts) do
+                    if type(value) == 'table' and #value == 0 then facts[name] = nil end
+                end
+                item.facts = facts
+            end
+            results[#results + 1] = item
+        end
+        work(p, { game = one })
+        return { ok = true, batch_id = p.batch_id, generation = p.generation, results = results }
+    end)
+end
+
 -- Providers resolve the game once, then emit originals in preference order. Only
 -- the requested slots have a budget; a duplicate never consumes another place.
 local function media_search(raw, work)
@@ -1747,7 +1796,7 @@ local caddy = frozen({
     now = function()
         return now
     end,
-    media_search = media_search,
+    media_search = media_search, metadata_batch = metadata_batch,
     stop = stop, skip = skip, answer = answer, show = show, button = button, finish = finish, totals = totals,
     game = game_of, find_game = find_game, remember = remember, recall = recall, store_id = store_id, linked = linked,
     url_encode = url_encode, utf8 = utf8, unaccent = unaccent, thousands = thousands, day = day,
