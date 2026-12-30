@@ -13,6 +13,13 @@ Sole authority for executable validation commands, smoke checks, and performance
 ### `G-HYGIENE` (Landing queue hygiene — status: `active` via `wheelsdown.toml`)
 - `wheelsdown land <branch> --check --json`: verifies ancestry, `git diff --check`, forbids `.db/.sqlite/.exe/.dll/.pdb`, and validates `plugins/*/plugin.toml` and `themes/*/theme.toml` schemas.
 
+### `G-QUALITY-POLICY` (Changed-code deterministic quality policy — status: `active`)
+- Policy & vendored schema: `.agents/quality.yaml` + `.agents/schemas/quality-policy-v1.schema.json` (`core_source_v1` across all changed files, `python_ast_v1` on Python TrustedWorkers/scripts, `file_size` report on `core/**`, `ui/**`, `plugins/**`).
+- Validate policy (from `builder-assurance` skill directory):
+  `python3 "$BUILDER_ASSURANCE_DIR/scripts/validate_quality_policy.py" .agents/quality.yaml`
+- Measure changed code against `main`:
+  `python3 "$BUILDER_ASSURANCE_DIR/scripts/quality_gate.py" --repo . --base "$(git merge-base main HEAD)" --scope all --policy-from worktree`
+
 ### `G-BLOOD-CHECK` (Blood compile, typecheck & test — status: `verified`)
 - Windows: `blood check` && `blood test`
 - Linux, every commit: `scripts/test.sh` (check, lint, the whole program for Linux and for Windows without its C, compiled-in themes match the shipped ones, whole VM suite in parallel groups). It skips tests tagged `db_native`, `gui_native`, `plugin_native` and `lua_native`, which need a native build.
