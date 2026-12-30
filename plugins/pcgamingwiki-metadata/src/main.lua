@@ -97,10 +97,10 @@ local function check(game, title, box, by_link)
     caddy.metadata.check_title(game, { name = title, dates = { windows_date(box) } }, not by_link)
 end
 
-local function facts(game, title, text, link)
+local function facts(game, title, text, linked)
     -- Everything about the game itself comes before the first heading.
     local box = string.sub(text, 1, (string.find(text, '\n==', 1, true) or #text + 1) - 1)
-    check(game, title, box, link ~= nil)
+    check(game, title, box, linked)
     local fields, features, badges, added = parameters(text), {}, caddy.list(), {}
     for _, fact in ipairs(FACTS) do
         local value = (fields[fact.field] or ''):lower()
@@ -129,7 +129,7 @@ local function refresh(p)
     local title, text = page_text(link and caddy.url_encode((link:gsub('%%(%x%x)', function(hex)
         return string.char(tonumber(hex, 16))
     end))) or caddy.url_encode(caddy.metadata.choose(game, search).name))
-    local fields, page = facts(game, title, text, link)
+    local fields, page = facts(game, title, text, link ~= nil)
     local done = caddy.metadata.complete(game, fields)
     caddy.remember(game, 'page', page)
     return done
@@ -141,17 +141,16 @@ local function title_for(game)
     local title = link or (game.external_ids or {}).pcgw_page or game.name
     if type(title) ~= 'string' then return end
     title = title:gsub('%%(%x%x)', function(hex) return string.char(tonumber(hex, 16)) end):gsub('_', ' ')
-    if #title > 0 and #title <= 240 and not title:find('[%c|]') then return title end
+    if #title > 0 and #title <= 240 and not title:find('[%c|]') then return title, link ~= nil end
 end
 
 local function batch(p, helpers)
     for start = 1, #p.games, 10 do
-        local titles, wanted, pages, aliases = {}, {}, {}, {}
+        local titles, wanted, linked, pages, aliases = {}, {}, {}, {}, {}
         local last = math.min(start + 9, #p.games)
         for i = start, last do
-            local title = title_for(p.games[i])
-            wanted[i] = title
-            if title then titles[#titles + 1] = caddy.url_encode(title) end
+            wanted[i], linked[i] = title_for(p.games[i])
+            if wanted[i] then titles[#titles + 1] = caddy.url_encode(wanted[i]) end
         end
         if #titles > 0 then
             local url = API .. 'query&prop=revisions&rvprop=content&rvslots=main&redirects=1&titles=' .. table.concat(titles, '%7C')
@@ -176,7 +175,7 @@ local function batch(p, helpers)
                 local main = revision.slots and revision.slots.main
                 local text = main and (main['*'] or main.content)
                 if type(text) ~= 'string' then caddy.stop('No se pudo leer la página') end
-                local fields = facts(game, page.title, text, nil)
+                local fields = facts(game, page.title, text, linked[i])
                 return fields, { pcgw_page = page.title }
             end)
         end
@@ -190,6 +189,24 @@ function metadata_resolve(raw)
 end
 job_run, action_invoke = metadata_resolve, metadata_resolve
 
+-- Batch resolution is read-only: Core saves the features, not a page in KV.
+local function badge_labels(game)
+    local page = caddy.recall(game, 'page')
+    if type(page) == 'table' and type(page.badges) == 'table' then return page.badges end
+    local features, labels = {}, {}
+    for _, name in ipairs(type(game.features) == 'table' and game.features or {}) do
+        features[name:lower()] = true
+    end
+    for _, fact in ipairs(FACTS) do
+        local key = fact.feature:lower()
+        if fact.badge and features[key] then
+            labels[#labels + 1] = fact.badge
+            features[key] = nil
+        end
+    end
+    return labels
+end
+
 function ui_resolve(raw)
     return caddy.show(raw, {
         ['game.context_actions'] = function(game)
@@ -198,9 +215,8 @@ function ui_resolve(raw)
             end
         end,
         ['game.badges'] = function(game)
-            local page = caddy.recall(game, 'page')
             local badges = caddy.list()
-            for _, label in ipairs(type(page) == 'table' and page.badges or {}) do
+            for _, label in ipairs(badge_labels(game)) do
                 badges[#badges + 1] = { label = label }
             end
             if #badges > 0 then

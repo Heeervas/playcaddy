@@ -254,7 +254,7 @@ priv fn refresh_step(job: playcaddy.model.JobRecord) -> Option<RefreshStep> {
 }
 
 @derive(Copy, std.Json)
-priv struct DeferredVisit { at: u64, until: i64 }
+priv struct DeferredVisit { at: u64, until: i64, game_id: i64 = 0 }
 
 @derive(std.Json)
 priv struct RefreshLane {
@@ -309,6 +309,26 @@ priv fn stored_step(value: bsqlite.OwnedVal) -> RefreshStep fails { AppError } {
     std.json.decode<RefreshStep>(body) catch { _ => fail AppError.Jobs }
 }
 
+// A terminal chunk has released its key and lane. Re-plan only its original
+// visit, closing this reader before the planner checks providers and targets.
+priv fn retry_chunk(app: AppRuntime, id: i64) -> Option<RefreshKind> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = refresh_connection(app)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT payload_json FROM jobs WHERE id=? AND kind='metadata.resolve' AND status IN ('Failed','Cancelled')", [.Int(id)]) catch { _ => fail AppError.Jobs }
+    let .Some(row) = rows.get(0) else { return .None }
+    let .Ok(step) = (try stored_step(row.vals[0])) else { return .None }
+    if step.batch_ids.is_empty() { return .None }
+    let provider = std.json.Cursor.new(row.vals[0].as_str() ?? "").str_or("plugin", "") catch { _ => fail AppError.Jobs }
+    if provider.is_empty() || step.batch_ids.len() > 25 { fail AppError.Jobs }
+    let scope = RefreshScope.Games(step.batch_ids)
+    let mode: RefreshMode = if step.missing_only { .MissingOnly } else { .RefreshEligible }
+    if step.images_only { return .Some(.ImagesOnly { scope, mode, roles: step.roles, providers: [provider] }) }
+    let fields = step.fields
+    fields.append_move(move step.roles)
+    if fields.is_empty() { fail AppError.InvalidAction }
+    .Some(.Metadata { scope, mode, fields, providers: [provider] })
+}
+
 priv fn refresh_label(req: RefreshKind) -> str {
     match req {
         .InstalledScan => "Buscando juegos instalados", .LibrarySync => "Actualizando biblioteca",
@@ -356,7 +376,15 @@ priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, 
     step.batch_ids = []
     step.supplement = false
     step.wait_until = 0
+    let not_before: i64 = 0
     if !lane.chunk.is_empty() {
+        // Retry one rate-limited row through v1 after other visits, without
+        // redispatching successful siblings or imposing a provider-wide hold.
+        if lane.resumed > 0 && lane.deferred[lane.resumed - 1].game_id != 0 {
+            let pending = lane.deferred[lane.resumed - 1]
+            lane.singles = [pending.game_id]
+            not_before = pending.until
+        }
         if cursor.batching.contains(provider) && lane.singles.is_empty() {
             step.batch_ids = lane.chunk.clone()
             if lane.resumed > 0 { step.wait_until = lane.deferred[lane.resumed - 1].until }
@@ -388,7 +416,7 @@ priv fn queue_refresh_step(mut db: bsqlite.Database, mut cursor: RefreshCursor, 
     lane.job = playcaddy.jobs.enqueue(mut db, playcaddy.jobs.Request {
         plugin_id: provider, priority: .Background, kind: if lane.game_id == 0 { playcaddy.jobs.LIBRARY_SYNC.clone() } else { "metadata.resolve" },
         idempotency_key: if lane.slot == 0 { key.clone() } else { "$key#${lane.slot}" }, payload_json: std.json.encode(step),
-    }, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    }, std.time.wall_ns(), not_before) catch { _ => fail AppError.Jobs }
     cursor.lanes.push(move lane)
 }
 
@@ -636,6 +664,7 @@ priv fn reject_provider(mut db: bsqlite.Database, mut cursor: RefreshCursor, plu
     for lane in move siblings {
         if cursor.providers[lane.at] == plugin {
             let _ = playcaddy.jobs.cancel_job(mut db, lane.job, std.time.wall_ns())?
+            if !lane.chunk.is_empty() { drop_receipt(mut db, step, lane.job)? }
             advance_lane(mut db, mut cursor, move lane, step, key)?
         } else { cursor.lanes.push(move lane) }
     }
@@ -675,9 +704,11 @@ priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord,
                 if step.batch_ids.is_empty() {
                     if changed { lane.updated.push(step.game_id) }
                     if row[0].as_str() == .Some("Failed") { lane.failed.push(step.game_id) }
-                } else if receipt is .Some(done) {
-                    record_chunk(mut cursor, mut lane, done)
-                } else if row[0].as_str() == .Some("Failed") { lane.failed.append_copy(step.batch_ids) }
+                } else {
+                    drop_receipt(mut db, step, job.id)?
+                    if receipt is .Some(done) { record_chunk(mut cursor, mut lane, done) }
+                    else if row[0].as_str() == .Some("Failed") { lane.failed.append_copy(step.batch_ids) }
+                }
             }
             if row[0].as_str() == .Some("Failed") {
                 lane.trouble = true

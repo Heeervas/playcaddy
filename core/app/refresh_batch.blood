@@ -19,10 +19,14 @@ priv fn live_generation(mut db: playcaddy.db.Database, writer: playcaddy.db.Plug
 @derive(std.Json)
 priv struct WinningImage { game_id: i64, role: str, url: str }
 
+@derive(Copy, std.Json)
+priv struct DelayedGame { game_id: i64, until: i64 }
+
 /// The receipt survives interruption between the grouped commit, fetching
 /// winning images and advancing the job. Cancellation removes it with targets.
 @derive(std.Json)
 priv struct BatchReceipt {
+    delayed: Vec<DelayedGame> = [],
     updated: Vec<i64> = [], errors: Vec<RefreshError> = [], fallback: Vec<i64> = [], images: Vec<WinningImage> = [],
 }
 
@@ -30,6 +34,9 @@ priv fn record_chunk(mut cursor: RefreshCursor, mut lane: RefreshLane, done: Bat
     lane.updated.append_copy(done.updated)
     lane.singles = done.fallback.clone()
     lane.singles.reverse()
+    for game in done.delayed {
+        lane.deferred.push(DeferredVisit { at: lane.at, until: game.until, game_id: game.game_id })
+    }
     for err in done.errors {
         lane.failed.push(err.game_id)
         cursor.status.errors.push(err.clone())
@@ -39,6 +46,12 @@ priv fn record_chunk(mut cursor: RefreshCursor, mut lane: RefreshLane, done: Bat
 }
 
 priv fn receipt_key(step: RefreshStep, job: i64) -> str { "receipt/${step.generation}/$job" }
+
+// A terminal row can be cleared and its SQLite id reused within this generation.
+priv fn drop_receipt(mut db: bsqlite.Database, step: RefreshStep, job: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM plugin_kv WHERE plugin_id=? AND key=?",
+        [sql_text("refresh/${step.refresh_batch}"), sql_text(receipt_key(step, job))])?
+}
 
 priv struct BatchTarget { existing: RefreshExisting, media: Vec<str>, fingerprint: str }
 priv struct BatchDispatch {
@@ -166,7 +179,7 @@ priv fn batch_winners(ledger: ArbitrationLedger, planner: RefreshPlanner, manife
 }
 
 priv fn collect_batch(step: RefreshStep, manifest: playcaddy.model.PluginManifest, chunk: BatchDispatch, result: str)
-    -> Option<BatchWrites> {
+    -> Option<BatchWrites> needs { std.sys.Clock } {
     if result.len() > playcaddy.plugins.MAX_BATCH_REPLY { return .None }
     let root = std.json.Cursor.new(result)
     let ledger = ArbitrationLedger { batch_id: root.str_or("batch_id", "") ?? "", generation: (try { root.field("generation")?.as_u64()? }).ok()? }
@@ -192,6 +205,11 @@ priv fn collect_batch(step: RefreshStep, manifest: playcaddy.model.PluginManifes
             continue
         }
         let status = item.str_or("status", "") ?? ""
+        if status == "error" && !duplicates.contains(id) && retry_delay_s(item) is .Some(seconds) {
+            let until = std.time.wall_ns() + seconds * SECOND.to_i64()
+            writes.receipt.delayed.push(DelayedGame { game_id: id, until })
+            continue
+        }
         if duplicates.contains(id) || !(status is "ok" | "skip") {
             let error = plain_line(item.str_or("error", "Error del proveedor") ?? "Error del proveedor")
             writes.receipt.errors.push(RefreshError { game_id: id, provider: manifest.id.clone(), detail: error })
@@ -207,6 +225,7 @@ priv fn collect_batch(step: RefreshStep, manifest: playcaddy.model.PluginManifes
             writes.receipt.images.push(WinningImage { game_id: id, role: role.clone(), url: winners.pictures.lookup(role)? })
         }
     }
+    writes.receipt.delayed.sort_by { a, b => a.until.cmp(b.until) }
     writes.receipt.images.reverse()
     .Some(writes)
 }
@@ -312,6 +331,8 @@ priv fn next_batch_image(mut app: AppRuntime, mut run: PluginRun, mut runner: Pl
         return false
     }
     if !offers_batch(run.manifest) || playcaddy.plugins.authorize_https(run.manifest, ask.url).is_none() || media_locked(app, ask.game_id, ask.role)? { return true }
+    // Renew only on admission, never while polling a stalled transfer.
+    run.deadline = std.sys.Clock.now() + JOB_TIME
     let key = "batch/${job.id}/${ask.game_id}/${ask.role}"
     let params = "{\"game_id\":${ask.game_id},\"role\":\"${ask.role}\",\"url\":${std.json.encode(ask.url)},\"idempotency_key\":\"$key\"}"
     let writer = job_writer(app, run, job)

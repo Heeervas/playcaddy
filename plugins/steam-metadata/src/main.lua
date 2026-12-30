@@ -149,11 +149,13 @@ local function companies(rows)
 end
 
 local function batch(p, helpers)
-    -- StoreBrowse has no v1 Metacritic score, genre or feature list. Ask
-    -- Core to run the individual visit for any remaining requested gaps.
+    -- Only appdetails can prefer about_the_game over the short teaser.
+    -- Leave that field unclaimed along with the other v1-only facts.
     local supplement = false
     for _, field in ipairs(p.fields) do
-        if field == 'critic_score' or field == 'genres' or field == 'features' then supplement = true end
+        if field == 'description' or field == 'critic_score' or field == 'genres' or field == 'features' then
+            supplement = true
+        end
     end
     local ids, apps, found, seen = caddy.list(), {}, {}, {}
     for i, game in ipairs(p.games) do
@@ -174,7 +176,7 @@ local function batch(p, helpers)
             data_request = { include_basic_info = true, include_release = true } }
         local body = caddy.fetch({ url = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json='
             .. caddy.url_encode(caddy.encode(request)) }, { response = true, store_items = true, appid = true, id = true,
-            success = true, name = true, basic_info = true, short_description = true, developers = true, publishers = true,
+            success = true, name = true, basic_info = true, developers = true, publishers = true,
             release = true, steam_release_date = true, coming_soon = true })
         local items = body and body.response and body.response.store_items
         if not caddy.is_list(items) then caddy.stop('Steam ha contestado algo que no se entiende') end
@@ -196,7 +198,7 @@ local function batch(p, helpers)
                 date = string.format('%s-%02d-%02d', y, tonumber(m), tonumber(d))
             end
             if not owned_id(game) then caddy.metadata.check_title(game, { name = item.name, dates = { date } }) end
-            return { description = basic.short_description, release_date = date,
+            return { release_date = date,
                 developers = companies(basic.developers), publishers = companies(basic.publishers),
                 links = { { name = 'Steam', url = 'https://store.steampowered.com/app/' .. app } }, pictures = pictures(app) },
                 { steam = app }, nil, supplement
