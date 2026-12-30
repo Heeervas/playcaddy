@@ -61,7 +61,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
  └──────────────────────────┴───────────────────┬──────────────────┘
                                                 │ JSON-RPC 2.0 / stdio (v1)
                                   ┌─────────────┴──────────────┐
-                                  │ Sandboxed Lua Hosts (27)   │ (playcaddy.exe --plugin-host,
+                                  │ Sandboxed Lua Hosts (25)   │ (playcaddy.exe --plugin-host,
                                   │ Trusted Ext Workers (3)    │  spawned on demand, 0 idle)
                                   └────────────────────────────┘
   Playnite Snapshot ──(one-time C# importer)──► PlayCaddy
