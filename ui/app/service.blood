@@ -14,6 +14,7 @@ priv enum Work {
     Names(u64, Vec<playcaddy.model.TermGroup>),
     Duplicates(u64, playcaddy.renderer.DuplicateAction),
     Install(i64),
+    Walkthrough(i64),
     /// The one he picked, by its stored key; never the default in its place.
     LaunchAction { game_id: i64, origin: str, ordinal: i64 },
     StopActive(bool),
@@ -162,6 +163,12 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
         },
         .Metadata(id) => send_page(mut app, id, 0, updates, { => false }),
         .Install(id) => install_game(app, id)?,
+        .Walkthrough(id) => {
+            // Derived links are not DB links. Only the current title can supply search terms.
+            let .Some(at) = app.games.find_index({ g => g.id == id }) else { fail playcaddy.app.AppError.InvalidAction }
+            let url = playcaddy.renderer.walkthrough_url(app.games[at].name)
+            if app.read_only || url.is_empty() || !open_fixed_page(url) { fail playcaddy.app.AppError.InvalidAction }
+        },
         .LaunchAction { game_id, origin, ordinal } => app.launch_game_action(game_id, origin, ordinal)?,
         .StopActive(force) => {
             let note = match app.stop_active_game(force)? {
@@ -407,9 +414,23 @@ priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Up
 }
 
 /// How soon a working plugin gets its next answer.
-priv const PLUGIN_TURN: u64 = 2_000_000
+priv const PLUGIN_TURN_FAST: u64 = 2_000_000
+priv const PLUGIN_TURN_IDLE: u64 = 15_000_000
 
-priv struct ReadAhead { generation: u64 = 0, ids: Vec<i64> = [] }
+priv fn plugin_turn(previous: u64, progress: bool) -> u64 {
+    if progress { PLUGIN_TURN_FAST } else { std.num.min(PLUGIN_TURN_IDLE, previous * 2) }
+}
+
+test "service plugin turn backs off only while waiting and resets on progress" {
+    let delay = PLUGIN_TURN_FAST
+    for expected in [4_000_000u64, 8_000_000, 15_000_000, 15_000_000] {
+        delay = plugin_turn(delay, false)
+        assert delay == expected
+        assert plugin_turn(delay, true) == 2_000_000
+    }
+}
+
+priv struct ReadAhead { generation: u64 = 0, ids: Vec<i64> = [], received: bool = false }
 
 /// Keep the FIFO order of effects. Only a selection read is supersedable;
 /// Finish belongs to this window and the next Begin must stay in the channel.
@@ -423,6 +444,7 @@ priv fn drain_work(work: std.sync.Channel<Work>, mut stack: Vec<Work>, mut ahead
     let seen = false
     stack.retain { cmd =>
         if cmd is .PrefetchMetadata { ids, generation } {
+            ahead.received = true
             if generation > ahead.generation {
                 ahead.generation = generation
                 ahead.ids = ids.slice(0, std.num.min(3, ids.len()))
@@ -454,6 +476,7 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     let ahead = ReadAhead {}
     let startup_until = std.sys.Clock.now() + 1_500_000_000
     let next_plugins = startup_until
+    let delay = PLUGIN_TURN_FAST
     let poll = PollStep.Updater
     let next_poll = startup_until
     let next_check: u64 = 0
@@ -480,8 +503,12 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             poll = .Inbox
             next_poll = now
         }
-        if !pending.is_empty() && !handoff {
+        // A prefetch (even a cancellation) was already consumed by drain_work.
+        if std.mem.take(mut ahead.received) || !pending.is_empty() {
+            delay = PLUGIN_TURN_FAST
             next_plugins = 0
+        }
+        if !pending.is_empty() && !handoff {
             if startup_until != 0 && pending[pending.len() - 1] is .Hub(_) | .Aura(.Home) | .Metadata(_) | .Page(_, _) {
                 startup_until = 0
                 next_poll = now
@@ -613,7 +640,11 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                 service_error(app, "run_plugins", e)
                 let _ = updates.send(.Problem(e))
             } }
+            // Scans advance one filesystem entry per tick, unlike an outstanding HTTP request.
+            let progress = next_plugins == 0 || scanner.busy() || !runner.picker_events.is_empty()
+                || runner.backup_reply.is_some() || runner.storage_reply.is_some() || runner.restore_preview.is_some()
             if move compare.tick(mut app, mut runner) is .Some(answer) {
+                progress = true
                 if runner.preview is .Some(preview) && preview.token == answer.request.token {
                     compare_dimensions(mut answer, preview.bytes)
                 }
@@ -624,9 +655,11 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             if move std.mem.take(mut runner.restore_preview) is .Some(preview) { let _ = updates.send(.Drawer(.LudusaviPreview(move preview))) }
             if scanner.tick() is .Some(reply) { let _ = updates.send(.Drawer(.Scanners(move reply))) }
             if playcaddy.app.take_discord_probe(discord_slot) is .Some((generation, result)) {
+                progress = true
                 let _ = updates.send(.Drawer(.DiscordTested { generation, result }))
             }
             if playcaddy.app.take_discord_reply(discord_slot) is .Some((gen, state, err)) {
+                progress = true
                 let _ = updates.send(.Drawer(.DiscordUpdated { generation: gen, state, error: err }))
             }
             for event in move std.mem.take(mut runner.picker_events) { let _ = updates.send(.Picker(move event)) }
@@ -637,7 +670,9 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                     runner.preview = .Some(move waiting)
                 }
             }
-            next_plugins = if compare.busy() || runner.busy() || scanner.busy() { std.sys.Clock.now() + PLUGIN_TURN } else { next_poll }
+            let busy = compare.busy() || runner.busy() || scanner.busy()
+            delay = plugin_turn(delay, !busy || progress || runner.progressed)
+            next_plugins = if busy { std.sys.Clock.now() + delay } else { next_poll }
         } else {
             let wake = std.num.min(next_poll, std.num.max(startup_until, next_plugins))
             let received = work.recv_timeout(wake - now)

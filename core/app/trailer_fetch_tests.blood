@@ -46,6 +46,15 @@ test "trailer_fetch strict YouTube IDs and fixed arguments" {
     assert args.any { arg => arg.contains("height<=1080") }
 }
 
+test "trailer_fetch search accepts plain UTF-8 terms, not flags, controls or extractor URLs" {
+    assert valid_youtube_search("NieR:Automata & Pokémon (ゲーム) - what's new?")
+    assert valid_youtube_search(std.text.repeat("é", 80))
+    for bad in ["", " ", " -v", "--exec evil", "game --output file", "game\r\nnext", "a\0b", "x\u{7f}", "%s", ":bad",
+        "http://example.org", "HTTPS://example.org", "file:clip", "ytsearch5:game", "game | cmd", std.text.repeat("a", 161)] {
+        assert !valid_youtube_search(bad)
+    }
+}
+
 test "trailer_fetch only installed regular files with the requested basename" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/My Tools/ffmpeg")?
@@ -100,7 +109,7 @@ test "trailer_fetch steam-trailers broker to contained job with no DB, atomic pl
         let _ = app.set_plugin_field("steam-trailers", "ffmpeg_path", std.Redacted.new("/tools/ffmpeg.exe"), false)?
         std.sys.write_text("/tools/yt-dlp.exe", "binary")?
         let _ = app.set_plugin_field("steam-trailers", "ytdlp_path", std.Redacted.new("/tools/yt-dlp.exe"), false)?
-        let probe = Shared.new_mutex(HookProbeState { next_results: [.Timeout, .Exited(0), .Exited(0)] })
+        let probe = Shared.new_mutex(HookProbeState { next_results: [.Timeout, .Exited(0), .Exited(0), .Exited(0)] })
         defer Shared.release_mutex(move probe)
         let params = "{\"operation\":\"media.import_trailer\",\"game_id\":7,\"role\":\"trailer\",\"quality\":\"720p\",\"hls_url\":\"$TRAILER_MASTER\",\"idempotency_key\":\"test\"}"
         let step = RefreshStep { refresh_batch: "one", game_id: 7, images_only: true, missing_only: true,
@@ -109,8 +118,13 @@ test "trailer_fetch steam-trailers broker to contained job with no DB, atomic pl
         step.game_id = 8
         assert refresh_call(step, "media.import", params) is .Refuse
         let yt = r#"{"operation":"media.import_trailer","game_id":7,"role":"trailer","quality":"1080p","youtube_id":"abc-XYZ_123","idempotency_key":"video"}"#
-        for attempt in 0..3 {
-            let request = if attempt == 2 { call("media.import", yt) } else { call("media.import", params) }
+        let search = yt.replace("youtube_id", "youtube_search").replace("abc-XYZ_123", "Pokémon & Co: gameplay").replace("video", "search")
+        let conflict = yt.replace("\"youtube_id\"", "\"youtube_search\":\"gameplay\",\"youtube_id\"")
+        let flag = search.replace("Pokémon & Co: gameplay", "--exec bad")
+        let url = search.replace("Pokémon & Co: gameplay", "https://example.org")
+        let sources = [params.clone(), params.clone(), yt, search, conflict, flag, url]
+        for attempt in 0..sources.len() {
+            let request = call("media.import", sources[attempt])
             let script = Mutex.new(Script { says: [READY, request, WORKED] })
             defer { let _ = Mutex.into_inner(move script) }
             let web = Mutex.new(WebScript { replies: [page(200, [], TRAILER_LIST)] })
@@ -125,10 +139,20 @@ test "trailer_fetch steam-trailers broker to contained job with no DB, atomic pl
                     }
                 }
             }
+            if attempt >= 4 {
+                assert script.with({ s => s.told[2].contains("invalid_params") })
+                assert probe.with_mutex({ s => s.calls.len() }) == 4
+                continue
+            }
             assert probe.with_mutex({ s => s.calls.len() }) == attempt + 1
             let record = probe.with_mutex { s => s.calls[attempt].clone() }
             assert record.open_sqlite_fds == 0 && record.run_id > 0 && record.timeout_ms == 90_000
-            if attempt == 2 {
+            if attempt == 3 {
+                assert record.executable == "/tools/yt-dlp.exe" && web.with({ w => w.asked.is_empty() })
+                let args = record.arguments
+                assert args[args.len() - 2] == "--" && args[args.len() - 1] == "ytsearch1:Pokémon & Co: gameplay"
+                assert args.contains("--match-filter") && args.contains("duration <= 600") && args.contains("--no-exec")
+            } else if attempt == 2 {
                 assert record.executable == "/tools/yt-dlp.exe" && record.arguments.contains("/tools/ffmpeg.exe")
                 assert record.arguments.contains("https://www.youtube.com/watch?v=abc-XYZ_123") && record.arguments.contains("220M")
                 assert web.with({ w => w.asked.is_empty() })

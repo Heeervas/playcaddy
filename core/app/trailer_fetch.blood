@@ -6,7 +6,7 @@ priv struct TrailerWait {
     submitted: bool = false, delayed: bool = false, retried: bool = false, ticket: u64 = 0, id: jsonrpc.Id, ask: MediaAsk, master: str, height: u64,
 }
 
-priv struct TrailerStreams { video: str, audio: str = "" }
+priv struct TrailerStreams { video: str, audio: str = "", search: bool = false }
 
 priv fn trailer_tool(path: str, name: str) -> bool needs { std.sys.Fs } {
     if !(name is "ffmpeg" | "yt-dlp") || !on_a_drive(path) || !cli_path(path) { return false }
@@ -31,6 +31,19 @@ priv fn trailer_program(settings: std.json.Cursor, key: str, name: str) -> Optio
 
 priv fn youtube_id(id: str) -> bool {
     id.len() == 11 && only(id, { c => letter_or_digit(c) || c is '_' | '-' })
+}
+
+// Only terms reach the fixed search extractor. No URLs, switches or output templates.
+priv fn valid_youtube_search(q: str) -> bool {
+    if q.is_empty() || q.len() > 160 || q != q.trim() || q.starts_with("-") || q.starts_with(":") { return false }
+    let lower = q.ascii_lower_str()
+    if lower.contains("ytsearch") || lower.contains("file:") || lower.contains("http:") || lower.contains("https:") || q.contains(" --") { return false }
+    let word = false
+    for ch in q.chars() {
+        if std.text.is_alphanumeric(ch) { word = true }
+        else if !(ch is ' ' | '\'' | '-' | '&' | '.' | ',' | '!' | '?' | '(' | ')' | ':' | '’' | '–' | '—') { return false }
+    }
+    word
 }
 
 priv fn trailer_playlist(m: playcaddy.model.PluginManifest, url: str) -> bool {
@@ -116,11 +129,15 @@ priv fn trailer_args(streams: TrailerStreams, height: u64, output: str) -> Vec<s
     args
 }
 
-priv fn youtube_args(id: str, height: u64, ffmpeg: str, output: str) -> Vec<str> {
+priv fn youtube_args(id: str, height: u64, ffmpeg: str, output: str, search: bool = false) -> Vec<str> {
     let format = "bestvideo[height<=$height][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=$height][ext=mp4]/best[height<=$height]"
-    ["--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-playlist", "--no-exec", "--no-cache-dir", "--no-progress",
+    let args: Vec<str> = ["--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-playlist", "--no-exec", "--no-cache-dir", "--no-progress",
         "--max-filesize", "${trailer_mib(height)}M", "-f", format, "--merge-output-format", "mp4",
-        "--ffmpeg-location", ffmpeg.clone(), "-o", output.replace("%", "%%"), "https://www.youtube.com/watch?v=$id"]
+        "--ffmpeg-location", ffmpeg.clone(), "-o", output.replace("%", "%%")]
+    if search { args.append_cloned(["--match-filter", "duration <= 600"]) }
+    args.push("--")
+    args.push(if search { "ytsearch1:$id" } else { "https://www.youtube.com/watch?v=$id" })
+    args
 }
 
 priv fn trailer_output(file: str, limit: u64) -> Result<Vec<u8>, playcaddy.plugins.Refusal> needs { std.sys.Fs } {
@@ -153,7 +170,7 @@ priv fn run_trailer(root: str, ffmpeg: str, downloader: str, streams: TrailerStr
     let step = playcaddy.model.RecipeStep {
         phase: .BeforeLaunch, directory: dir.clone(), timeout_ms: timeout,
         executable: if downloader.is_empty() { ffmpeg.clone() } else { downloader.clone() },
-        arguments: if downloader.is_empty() { trailer_args(streams, height, output) } else { youtube_args(streams.video, height, ffmpeg, output) },
+        arguments: if downloader.is_empty() { trailer_args(streams, height, output) } else { youtube_args(streams.video, height, ffmpeg, output, streams.search) },
     }
     match Programs.run_contained(step, job) {
         .Exited(0) => trailer_output(output, trailer_mib(height) * 1048576),
@@ -188,10 +205,17 @@ priv fn import_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRu
     -> Option<HostAnswer> needs { std.sys.Fs, std.sys.Clock, Programs, PluginKeys } fails { AppError } {
     let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
     let quality = c.str_or("quality", "") ?? ""
-    let master = c.str_or("hls_url", "") ?? ""
-    let yt = c.str_or("youtube_id", "") ?? ""
+    let master = c.str_or("hls_url", "") ?? return .Some(.Refuse(.InvalidParams))
+    let yt = c.str_or("youtube_id", "") ?? return .Some(.Refuse(.InvalidParams))
+    let query = c.str_or("youtube_search", "") ?? return .Some(.Refuse(.InvalidParams))
+    let search = !query.is_empty()
+    let sources = 0u64
+    for present in [!master.is_empty(), !yt.is_empty(), search] {
+        if present { sources += 1 }
+    }
     if ask.role != "trailer" || ask.game_id <= 0 || ask.key.is_empty() || ask.key.len() > MAX_KEY || !(quality is "720p" | "1080p")
-        || master.is_empty() == yt.is_empty() || field_of(c, "ffmpeg_path").is_some() || field_of(c, "ytdlp_path").is_some() {
+        || sources != 1
+        || field_of(c, "ffmpeg_path").is_some() || field_of(c, "ytdlp_path").is_some() {
         return .Some(.Refuse(.InvalidParams))
     }
     let height: u64 = if quality == "1080p" { 1080 } else { 720 }
@@ -199,13 +223,14 @@ priv fn import_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRu
     if !playcaddy.plugins.allows(m, "tool.run", "ffmpeg") || !m.settings.any({ f => f.key == "ffmpeg_path" && f.kind == .File }) {
         return .Some(.Refuse(.PermissionDenied))
     }
-    if !yt.is_empty() {
-        if !youtube_id(yt) { return .Some(.Refuse(.InvalidParams)) }
+    if master.is_empty() {
+        let valid = if search { valid_youtube_search(query) } else { youtube_id(yt) }
+        if !valid { return .Some(.Refuse(.InvalidParams)) }
         if !playcaddy.plugins.allows(m, "tool.run", "yt-dlp") || !playcaddy.plugins.allows(m, "http.request", "www.youtube.com")
             || !m.settings.any({ f => f.key == "ytdlp_path" && f.kind == .File }) {
             return .Some(.Refuse(.PermissionDenied))
         }
-        return .Some(finish_trailer(app, run, mut runner, ask, height, TrailerStreams { video: yt }, true)?)
+        return .Some(finish_trailer(app, run, mut runner, ask, height, TrailerStreams { video: if search { query } else { yt }, search }, true)?)
     }
     if !trailer_playlist(m, master) { return .Some(.Refuse(.HostNotAllowed)) }
     if !trailer_allowed(app, w, ask.game_id)? { return .Some(.Reply(KEPT.clone())) }
@@ -228,6 +253,7 @@ priv fn poll_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunn
             let request = WebRequest { url: wait.master.clone(), max_bytes: 131_072, class: .Media, brokered: true }
             wait.ticket = submit_origin(mut runner.rates, o, request)
             wait.submitted = wait.ticket != std.u64.MAX
+            if wait.submitted { runner.progressed = true }
         }
         if !wait.submitted {
             run.trailer = .Some(move wait)
@@ -238,6 +264,7 @@ priv fn poll_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunn
         run.trailer = .Some(move wait)
         return
     }
+    runner.progressed = true
     if !wait.retried && retry_get("GET", reply) {
         wait.submitted = false
         wait.retried = true

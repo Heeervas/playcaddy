@@ -72,3 +72,46 @@ test "fetch_cache refresh: a preferred cache hit claims the role before the fall
         assert web.with({ w => w.asked.len() }) == 1
     }
 }
+
+@tag("db_native")
+test "fetch_cache media: only permanent misses suppress the exact URL for one day; force repairs it" {
+    for (status, expire) in [(404u32, false), (404, true), (410, false), (500, false)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe, TestKeys, NoPlaces } {
+            let app = web_profile()?
+            let png = refresh_png()
+            let known = bring("logo", "known").replace("example/p", "example/known")
+            if status == 410 { assert brought(mut app, known, png, false)?.1 == 1 }
+            let script = Mutex.new(Script { says: [READY, bring("logo", "missing"), WORKED] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let served = Mutex.new(WebScript { replies: [page(status, [], "")] })
+            defer { let _ = Mutex.into_inner(move served) }
+            let runner = PluginRunner.new()
+            app.invoke("lootlog", "lootlog.add", .Some(7))?
+            provide { Scripted(script), Served(served) } { turns(mut app, mut runner, 12)? }
+            if status == 500 {
+                assert brought(mut app, bring("logo", "retry"), png, false)?.1 == 1
+                continue
+            }
+            assert script.with({ s => s.told[2].contains("not_found") })
+            let (answer, count, _) = brought(mut app, bring("logo", "repeat"), png, false)?
+            assert count == 0 && answer.contains("not_found")
+            assert std.sys.Fs.read_text(std.path.join(app.root, "logs/playcaddy.log"))?.contains("cache_hit_miss status=404")
+            if expire {
+                std.sys.Clock.Test.advance(std.time.seconds(DAY_SECONDS))
+                assert brought(mut app, bring("logo", "expired"), png, false)?.1 == 1
+                continue
+            }
+            if status == 410 {
+                assert brought(mut app, known, png, false)?.1 == 0
+                assert brought(mut app, bring("logo", "other").replace("example/p", "example/q"), png, false)?.1 == 1
+                continue
+            }
+            let forced = bring("logo", "force").replace("\"url\":", "\"force\":true,\"url\":")
+            let (_, calls, change) = brought(mut app, forced, png, false)?
+            let .Some(saved) = change else { fail NotFound {} }
+            assert calls == 1
+            std.sys.Fs.remove(saved.pictures[0].2)?
+            assert brought(mut app, bring("logo", "repair"), png, false)?.1 == 1
+        }
+    }
+}
