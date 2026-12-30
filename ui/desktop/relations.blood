@@ -35,35 +35,6 @@ priv fn visible_primary(lib: DesktopLibrary, id: i64) -> Option<view DesktopGame
     .Some(game)
 }
 
-/// Visit just the postings of this game's terms. Rank only the touched games,
-/// holding at most the requested number of winners, never sorting the library.
-pub fn related_games(ix: FacetIndex, lib: DesktopLibrary, game_id: i64, limit: u64 = 5) -> Vec<RelatedGame> {
-    let .Some(row) = ix.rows.lookup(game_id) else { return [] }
-    if limit == 0 { return [] }
-    let scores: Map<i64, (u64, u64)> = Map.new()
-    for i in ix.from[row].to_u64()..ix.from[row + 1].to_u64() {
-        let term = ix.links[i].to_u64()
-        let weight = relation_weight(ix.values[term])
-        if weight == 0 { continue }
-        for at in ix.postings[term] {
-            let id = ix.games[at.to_u64()].id
-            if id == game_id { continue }
-            let (total, kinds) = scores.lookup(id) ?? (0, 0)
-            scores.insert(id, (total + weight, kinds | weight))
-        }
-    }
-    let best: Vec<RelatedGame> = []
-    for id in scores.keys_view() {
-        let .Some(game) = visible_primary(lib, id) else { continue }
-        let .Some((score, kinds)) = scores.lookup(id) else { continue }
-        let at = best.find_index({ g => score > g.score || (score == g.score && id < g.game_id) }) ?? best.len()
-        if at >= limit { continue }
-        best.insert(at, RelatedGame { game_id: id, title: game.summary.name.clone(), score, reason: relation_reason(kinds) }) ?? ()
-        best.truncate(limit)
-    }
-    best
-}
-
 priv fn company_meta(owned: u64, installed: u64, seconds: i64) -> str {
     let text = if owned == 1 { "1 juego" } else { "$owned juegos" }
     if installed > 0 { text.push(if installed == 1 { ", 1 instalado" } else { ", $installed instalados" }) }
@@ -71,39 +42,125 @@ priv fn company_meta(owned: u64, installed: u64, seconds: i64) -> str {
     text
 }
 
-/// Company totals include the selected game when visible. Only the examples
-/// are capped and deduplicated; a developer credit precedes a publishing one.
-pub fn same_company_games(ix: FacetIndex, lib: DesktopLibrary, game_id: i64, limit: u64 = 5) -> Vec<CompanyGame> {
-    let .Some(row) = ix.rows.lookup(game_id) else { return [] }
-    if limit == 0 { return [] }
-    let out: Vec<CompanyGame> = []
-    let seen: Set<i64> = []
-    for (facet, role) in [(Facet.Developer, "estudio"), (Facet.Publisher, "editora")] {
-        for i in ix.from[row].to_u64()..ix.from[row + 1].to_u64() {
-            let term = ix.links[i].to_u64()
-            let value = ix.values[term]
-            if value.facet != facet || relation_weight(value) == 0 { continue }
-            let owned: u64 = 0
-            let installed: u64 = 0
-            let seconds: i64 = 0
-            let start = out.len()
-            for at in ix.postings[term] {
-                let id = ix.games[at.to_u64()].id
-                let .Some(game) = visible_primary(lib, id) else { continue }
-                owned += 1
-                if game.summary.is_installed { installed += 1 }
-                seconds = std.i64.saturating_add(seconds, std.num.max(0, game.summary.effective_playtime_s))
-                if id == game_id || out.len() - start >= limit || !seen.insert(id) { continue }
-                out.push(CompanyGame { game_id: id, title: game.summary.name.clone(), subtitle: "${value.label} · $role", meta: "" })
-            }
-            if start == out.len() { continue }
-            let meta = company_meta(owned, installed, seconds)
-            for at in start..out.len() { out[at].meta = meta.clone() }
-        }
-    }
-    out
+/// No library copy or borrowed posting crosses a frame. A new selection or
+/// either snapshot changing discards this cursor, including partial totals.
+@derive(Copy)
+priv enum RelationPhase { Score, Rank, Developer, Publisher, Done }
+
+pub struct RelationScan {
+    pub game: i64 = 0,
+    pub revision: u64 = 0,
+    pub index_revision: u64 = 0,
+    priv phase: RelationPhase = .Score,
+    priv term: u64 = 0,
+    priv offset: u64 = 0,
+    priv scores: Map<i64, (u64, u64)> = [],
+    priv seen: Set<i64> = [],
+    priv start: u64 = 0,
+    priv owned: u64 = 0,
+    priv installed: u64 = 0,
+    priv seconds: i64 = 0,
+    pub related: Vec<RelatedGame> = [],
+    pub companies: Vec<CompanyGame> = [],
 }
 
-pub fn DesktopShell.relations(s: DesktopShell, id: i64) -> (Vec<RelatedGame>, Vec<CompanyGame>) {
-    (related_games(s.facets.index, s.library, id), same_company_games(s.facets.index, s.library, id))
+pub fn RelationScan.new() -> RelationScan { RelationScan {} }
+
+priv fn rank_match(mut scan: RelationScan, lib: DesktopLibrary, id: i64, limit: u64) {
+    let .Some(game) = visible_primary(lib, id) else { return }
+    let .Some((score, kinds)) = scan.scores.lookup(id) else { return }
+    let at = scan.related.find_index({ g => score > g.score || (score == g.score && id < g.game_id) }) ?? scan.related.len()
+    if at >= limit { return }
+    scan.related.insert(at, RelatedGame { game_id: id, title: game.summary.name.clone(), score, reason: relation_reason(kinds) }) ?? ()
+    scan.related.truncate(limit)
+}
+
+priv fn company_match(mut scan: RelationScan, lib: DesktopLibrary, id: i64, value: FacetValue, limit: u64) {
+    let .Some(game) = visible_primary(lib, id) else { return }
+    scan.owned += 1
+    if game.summary.is_installed { scan.installed += 1 }
+    scan.seconds = std.i64.saturating_add(scan.seconds, std.num.max(0, game.summary.effective_playtime_s))
+    if id == scan.game || scan.companies.len() - scan.start >= limit || !scan.seen.insert(id) { return }
+    let role = if value.facet == .Developer { "estudio" } else { "editora" }
+    scan.companies.push(CompanyGame { game_id: id, title: game.summary.name.clone(), subtitle: "${value.label} · $role", meta: "" })
+}
+
+priv fn finish_term(mut scan: RelationScan) {
+    if scan.start < scan.companies.len() {
+        let meta = company_meta(scan.owned, scan.installed, scan.seconds)
+        for at in scan.start..scan.companies.len() { scan.companies[at].meta = meta.clone() }
+        scan.start = scan.companies.len()
+    }
+    scan.owned = 0
+    scan.installed = 0
+    scan.seconds = 0
+    scan.term += 1
+    scan.offset = 0
+}
+
+/// Count empty terms and ranking visits too. A single ubiquitous genre or
+/// company may span the entire library, so yielding only between terms is not enough.
+priv fn scan_relations(mut scan: RelationScan, ix: FacetIndex, lib: DesktopLibrary, budget: u64, limit: u64) -> bool {
+    let .Some(row) = ix.rows.lookup(scan.game) else { return true }
+    if limit == 0 { return true }
+    for _ in 0..budget {
+        if scan.phase is .Rank {
+            if scan.offset < scan.scores.len() {
+                let id = scan.scores.keys_view()[scan.offset]
+                rank_match(mut scan, lib, id, limit)
+                scan.offset += 1
+            } else {
+                scan.phase = .Developer
+                scan.offset = 0
+            }
+            continue
+        }
+        let i = ix.from[row].to_u64() + scan.term
+        if i >= ix.from[row + 1].to_u64() {
+            scan.term = 0
+            scan.phase = match scan.phase {
+                .Score => .Rank,
+                .Developer => .Publisher,
+                _ => .Done,
+            }
+            if scan.phase is .Done { return true }
+            continue
+        }
+        let term = ix.links[i].to_u64()
+        let value = ix.values[term]
+        if scan.offset >= ix.postings[term].len() || (scan.phase is .Developer && value.facet != .Developer)
+            || (scan.phase is .Publisher && value.facet != .Publisher) {
+            finish_term(mut scan)
+            continue
+        }
+        let id = ix.games[ix.postings[term][scan.offset].to_u64()].id
+        scan.offset += 1
+        if scan.phase is .Score {
+            if id == scan.game { continue }
+            let weight = relation_weight(value)
+            let (total, kinds) = scan.scores.lookup(id) ?? (0, 0)
+            scan.scores.insert(id, (total + weight, kinds | weight))
+        } else { company_match(mut scan, lib, id, value, limit) }
+    }
+    false
+}
+
+pub fn DesktopShell.relation_slice(s: DesktopShell, mut scan: RelationScan, game: i64, budget: u64) -> bool {
+    let idle_stale = scan.phase is .Score && scan.term == 0 && scan.offset == 0 && scan.revision != s.relations_revision
+    if scan.game != game || scan.index_revision != s.facet_index_revision || idle_stale {
+        scan = RelationScan { game, revision: s.relations_revision, index_revision: s.facet_index_revision }
+    }
+    scan_relations(mut scan, s.facets.index, s.library, budget, 5)
+}
+
+pub fn related_games(ix: FacetIndex, lib: DesktopLibrary, game_id: i64, limit: u64 = 5) -> Vec<RelatedGame> {
+    let scan = RelationScan { game: game_id }
+    let _ = scan_relations(mut scan, ix, lib, std.u64.MAX, limit)
+    scan.related
+}
+
+pub fn same_company_games(ix: FacetIndex, lib: DesktopLibrary, game_id: i64, limit: u64 = 5) -> Vec<CompanyGame> {
+    let scan = RelationScan { game: game_id, phase: .Developer }
+    let _ = scan_relations(mut scan, ix, lib, std.u64.MAX, limit)
+    scan.companies
 }

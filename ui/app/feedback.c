@@ -283,18 +283,14 @@ int pc_gui_set_borderless(void *host_handle, int enable)
     const int active = GetPropW(hwnd, property) != NULL;
     if (active == !!enable) return 1;
     const int user_cloaked = GetPropW(hwnd, k_user_cloaked_prop) != NULL;
-    const int temp_cloak = !user_cloaked;
-    if (temp_cloak) { apply_dwm_cloak(hwnd, 1); }
     if (!enable) {
         int ok = blood_ui_toggle_fullscreen(host) != 0;
         if (ok) { RemovePropW(hwnd, property); }
-        if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
         return ok;
     }
     MONITORINFO info = {0};
     info.cbSize = sizeof(info);
     if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) {
-        if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
         return 0;
     }
     // If start_hidden created the window without WS_VISIBLE, establish visible style & normal
@@ -306,7 +302,6 @@ int pc_gui_set_borderless(void *host_handle, int enable)
     // The pinned host saves GWL_STYLE + WINDOWPLACEMENT before the first
     // frame change. Use that single restore owner, including on rollback.
     if (!blood_ui_toggle_fullscreen(host)) {
-        if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
         return 0;
     }
     RECT r = info.rcMonitor;
@@ -317,10 +312,8 @@ int pc_gui_set_borderless(void *host_handle, int enable)
         !SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, swp_flags) ||
         !SetPropW(hwnd, property, (HANDLE)(uintptr_t)1)) {
         (void)blood_ui_toggle_fullscreen(host);
-        if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
         return 0;
     }
-    if (temp_cloak) { apply_dwm_cloak(hwnd, 0); }
     return 1;
 }
 
