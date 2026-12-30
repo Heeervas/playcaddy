@@ -1125,3 +1125,34 @@ test "runner refresh caps the lifetime of a busy Lua process even without idle t
         assert script.with({ s => s.started == 2 && s.most == 1 && s.open.is_empty() && s.told.len() == 3 })
     }
 }
+
+@tag("db_native")
+test "runner refresh: cancelling a manual retry keeps the live batch intact and plugin toggles keep store auth handles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = refresh_profile()?
+        app.save_settings([("metadata.concurrency", "1"), ("plugins.enabled_plugins", r#"["steam-metadata","steam-library"]"#)])?
+        let batch = app.enqueue_refresh_batch(facts_request(.AllLibrary, .RefreshEligible))?
+        let .Some(first) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+        let first_id = first.job.id
+        finish_claim(mut app, 0, .Some((first.plugin_id, first.job, .Failure("temporary"))))?
+        // Retry the failed step (clears idempotency_key), then cancel that manual retry while the batch lane is still live.
+        app.change_job(first_id, true)?
+        app.change_job(first_id, false)?
+        assert !app.refresh_batch_status(batch.batch_id)?.cancelled
+        assert app.waiting == 1
+        let db = raw_connection(app.root)?
+        defer bsqlite.Database.close(move db)
+        let row = db.query_params("SELECT status FROM jobs WHERE id=?", [.Int(first_id)])?
+        assert row.rows[0].vals[0].as_str() == .Some("Cancelled")
+        // Toggling an unrelated plugin recycles warm authority without invalidating active store auth_session handles.
+        let store_manifest = manifest_at("/plugins/gog-library")?
+        store_manifest.capabilities.push("auth:gog")
+        let handle = "auth_session:gog:${app.keys_changed}"
+        assert session_for_slot(store_manifest, handle, app.keys_changed).is_some()
+        let auth_before = app.plugin_authority_changed
+        let keys_before = app.keys_changed
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","steam-library","gog-metadata"]"#)])?
+        assert app.plugin_authority_changed == auth_before + 1 && app.keys_changed == keys_before
+        assert session_for_slot(store_manifest, handle, app.keys_changed).is_some()
+    }
+}
