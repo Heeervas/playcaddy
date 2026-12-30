@@ -8,6 +8,7 @@ priv enum Work {
     Finish,
     Updater(u64, UpdateAction),
     Metadata(i64),
+    Page(i64, u64),
     Personal(i64, u64, playcaddy.model.PersonalChange),
     Names(u64, Vec<playcaddy.model.TermGroup>),
     Duplicates(u64, playcaddy.renderer.DuplicateAction),
@@ -18,6 +19,7 @@ priv enum Work {
     HostDesk(playcaddy.desktop.DesktopIntent),
     Link(playcaddy.model.DeepLinkAction),
     Mode(playcaddy.model.ThemeMode),
+    LocalMode(playcaddy.model.ThemeMode),
     Invoke { plugin: str, action: str, game: Option<i64> },
     Hub(HubAsk),
     /// Stores what he prefers in "Qué jugar".
@@ -44,7 +46,7 @@ priv enum Update {
     Row(playcaddy.model.GameSummary),
     /// The whole library, when games were removed or changed places.
     Library(Vec<playcaddy.model.GameSummary>),
-    Metadata { id: i64, data: Option<playcaddy.renderer.Details> },
+    Metadata { id: i64, data: Option<playcaddy.renderer.Details>, generation: u64, copies: playcaddy.renderer.CopiesView },
     Personal(i64, u64, bool),
     Names(u64, bool, Option<Vec<playcaddy.model.TermGroup>>),
     Duplicates(u64, bool, Option<playcaddy.app.DuplicateReview>),
@@ -140,7 +142,7 @@ priv fn sync_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> SyncOutc
 priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: std.sync.Channel<Update>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, playcaddy.app.GameHost, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc } fails { playcaddy.app.AppError } {
     match work {
-        .Begin(_) | .Finish | .Picker(_) | .Look(_) | .Library(_) | .Updater(_, _) => fail playcaddy.app.AppError.InvalidAction,
+        .Begin(_) | .Finish | .Page(_, _) | .Picker(_) | .Look(_) | .Library(_) | .Updater(_, _) => fail playcaddy.app.AppError.InvalidAction,
         .Install(_) | .Invoke { .. } if app.read_only => fail playcaddy.app.AppError.InvalidAction,
         .Link(action) => playcaddy.app.handle_deep_link(mut app, action, !(action is .ToggleFavorite(_)))?,
         .Personal(id, revision, change) => {
@@ -156,19 +158,7 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
             let result = try duplicate_work(mut app, action)
             let _ = updates.send(.Duplicates(revision, action != .Scan, result.ok()))
         },
-        .Metadata(id) => {
-            let loaded = try load_details(app, id)
-            if loaded is .Err(e) { service_error(app, "metadata game_id=$id", e) }
-            let data: Option<playcaddy.renderer.Details> = match move loaded {
-                .Ok(details) => {
-                    let siblings = app.duplicate_siblings(id)
-                    details.copies = std.num.max(details.copies, siblings.len().to_i64())
-                    .Some(move details)
-                },
-                .Err(_) => .None,
-            }
-            let _ = updates.send(.Metadata { id, data })
-        },
+        .Metadata(id) => send_page(mut app, id, 0, updates, { => false }),
         .Install(id) => install_game(app, id)?,
         .LaunchAction { game_id, origin, ordinal } => app.launch_game_action(game_id, origin, ordinal)?,
         .StopActive(force) => {
@@ -185,7 +175,7 @@ priv fn service_command(mut app: playcaddy.app.AppRuntime, work: Work, updates: 
             let answer = host_desk_work(mut app, intent)
             let _ = updates.send(.HostDesk(move answer))
         },
-        .Mode(mode) => app.set_mode(mode)?,
+        .Mode(mode) | .LocalMode(mode) => app.set_mode(mode)?,
         .Invoke { plugin, action, game } => app.invoke(plugin, action, game)?,
         .Hub(ask) => { let _ = updates.send(.Hub(hub_work(app, ask))) },
         .Picks(weights) => if !store_picks(app, weights) { let _ = updates.send(.Said("No se han podido guardar tus preferencias de «Qué jugar».")) },
@@ -417,6 +407,27 @@ priv fn serve_windows(work: std.sync.Channel<Work>, updates: std.sync.Channel<Up
 /// How soon a working plugin gets its next answer.
 priv const PLUGIN_TURN: u64 = 2_000_000
 
+/// Keep the FIFO order of effects. Only a selection read is supersedable;
+/// Finish belongs to this window and the next Begin must stay in the channel.
+priv fn drain_work(work: std.sync.Channel<Work>, mut stack: Vec<Work>, reading: bool = false) {
+    if !reading && !stack.is_empty() && !(stack[stack.len() - 1] is .Page(_, _) | .Metadata(_)) { return }
+    stack.reverse()
+    while (stack.is_empty() || !(stack[stack.len() - 1] is .Finish)) && move work.try_recv() is .Ok(cmd) {
+        stack.push(move cmd)
+    }
+    stack.reverse()
+    let seen = false
+    stack.retain { cmd =>
+        if !(cmd is .Page(_, _) | .Metadata(_)) { return true }
+        if seen { return false }
+        seen = true
+        true
+    }
+}
+
+@derive(Copy)
+priv enum PollStep { Updater, Daily, Store, Inbox }
+
 priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, art_work: std.sync.Channel<ArtJob>, discord_slot: Shared<Mutex<playcaddy.app.DiscordSlot>>, clients: std.sys.EnvMap)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.PluginChildren, playcaddy.app.PluginWeb, playcaddy.app.MediaOptimize, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.Programs, playcaddy.app.DiscordIpc, playcaddy.app.StorePlaces } {
     let compare = playcaddy.app.CompareWorker.new()
@@ -427,101 +438,77 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
     let playing = app.tracker.active_game_id
     let revision = app.revision
     let rows = [row_stamp(g) for g in app.games]
-    let next_poll: u64 = 0
+    let pending: Vec<Work> = []
+    let startup_until = std.sys.Clock.now() + 1_500_000_000
+    let next_plugins = startup_until
+    let poll = PollStep.Updater
+    let next_poll = startup_until
     let next_check: u64 = 0
-    let activity_revision = std.u64.MAX
+    let activity_revision = app.activity_revision
     let desktop_stamp: Option<i64> = .None
     let full_stamp: Option<i64> = .None
     send_installable(app, updates)
+    let _ = updates.send(.Activity { drawer: app.drawer.clone(), items: app.activity() })
     app.keep_links() catch { e => {
         service_error(app, "keep_links", e)
         std.sys.Stdio.eprintln("PlayCaddy links: $e")
     } }
     loop {
-        // A comparison uses the reserved child; keep background replies and cancellations
-        // moving even while that child waits for quota or a network response.
-        app.run_plugins_with_media(mut runner, compare.running()) catch { e => {
-            service_error(app, "run_plugins", e)
-            let _ = updates.send(.Problem(e))
-        } }
-        if move compare.tick(mut app, mut runner) is .Some(answer) {
-            if runner.preview is .Some(preview) && preview.token == answer.request.token {
-                compare_dimensions(mut answer, preview.bytes)
-            }
-            let _ = updates.send(.Drawer(.Compared(move answer)))
-        }
+        drain_work(work, mut pending)
         let now = std.sys.Clock.now()
-        if move std.mem.take(mut runner.backup_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Backup(move reply))) }
-        if move std.mem.take(mut runner.storage_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Storage(move reply))) }
-        if move std.mem.take(mut runner.restore_preview) is .Some(preview) { let _ = updates.send(.Drawer(.LudusaviPreview(move preview))) }
-        if scanner.tick() is .Some(reply) { let _ = updates.send(.Drawer(.Scanners(move reply))) }
-        if playcaddy.app.take_discord_probe(discord_slot) is .Some((generation, result)) {
-            let _ = updates.send(.Drawer(.DiscordTested { generation, result }))
-        }
-        if playcaddy.app.take_discord_reply(discord_slot) is .Some((gen, state, err)) {
-            let _ = updates.send(.Drawer(.DiscordUpdated { generation: gen, state, error: err }))
-        }
-        for event in move std.mem.take(mut runner.picker_events) { let _ = updates.send(.Picker(move event)) }
-        // Bypass the window entirely: the compressed response goes straight
-        // from the broker to an existing art worker. Never block on a full queue.
-        if move std.mem.take(mut runner.preview) is .Some(preview) {
-            if move art_work.try_send(.Picker(move preview, "")) is .Err(.Full(.Picker(waiting, _))) {
-                runner.preview = .Some(move waiting)
-            }
-        }
         let reconcile_favorite: Option<i64> = .None
         let library_result: Option<LibraryAnswer> = .None
         let sync_result: Option<SyncOutcome> = .None
-        if now >= next_poll {
-            if poll_update(mut updater, mut app) { report_update(updater, updates) }
-            let before_sync = app.revision
-            app.daily_sync() catch { e => {
-                service_error(app, "daily_sync", e)
-                let _ = updates.send(.Problem(e))
-            } }
-            if app.revision != before_sync { let _ = updates.send(.AutoGrouped) }
-            app.follow_store() catch { e => {
-                service_error(app, "follow_store", e)
-                let _ = updates.send(.Problem(e))
-            } }
-            app.pump() catch { e => {
-                service_error(app, "pump", e)
-                let _ = updates.send(.Problem(e))
-            } }
-            next_poll = std.sys.Clock.now() + 100_000_000
-        } else {
-            match move work.recv_timeout(if compare.busy() || runner.busy() || scanner.busy() { std.num.min(next_poll - now, PLUGIN_TURN) } else { next_poll - now }) {
-                .Err(.Closed) | .Ok(.Finish) => break,
-                .Err(.Timeout) if !runner.busy() => continue,
-                .Err(.Timeout) => (),
-                .Ok(.Drawer(.Scanners(command))) => {
+        // A queued open belongs after the handoff already waiting in the
+        // inbox. Do not combine the two independent navigation events.
+        let handoff = startup_until != 0 && !pending.is_empty() && pending[pending.len() - 1] is .Link(.OpenFullscreen(_)) | .Link(.OpenDetails(_))
+        if handoff {
+            startup_until = 0
+            poll = .Inbox
+            next_poll = now
+        }
+        if !pending.is_empty() && !handoff {
+            next_plugins = 0
+            if startup_until != 0 && pending[pending.len() - 1] is .Hub(_) | .Aura(.Home) | .Metadata(_) | .Page(_, _) {
+                startup_until = 0
+                next_poll = now
+            }
+            match move (try pending.pop()).ok() {
+                .None | .Some(.Finish) => break,
+                .Some(.Page(id, generation)) => {
+                    send_page(mut app, id, generation, updates, { =>
+                        drain_work(work, mut pending, true)
+                        pending.any({ w => w is .Page(_, _) | .Metadata(_) })
+                    })
+                },
+                .Some(.Drawer(.Scanners(command))) => {
                     let reply = if app.read_only { playcaddy.app.ScannerReply.Failed } else { scanner.request(command) }
                     let _ = updates.send(.Drawer(.Scanners(move reply)))
                 },
-                .Ok(.Drawer(.Backup(cmd))) => {
+                .Some(.Drawer(.Backup(cmd))) => {
                     // Applying a profile is never a live drawer operation.
                     if app.read_only || cmd is .Apply(_) { let _ = updates.send(.Drawer(.Backup(.Err(.InvalidAction)))) }
                     else if runner.backup.is_some() { let _ = updates.send(.Drawer(.Backup(.Err(.Busy)))) }
                     else { runner.backup = .Some(cmd.clone()) }
                 },
-                .Ok(.Drawer(.Storage(cmd))) => {
+                .Some(.Drawer(.Storage(cmd))) => {
                     if app.read_only { let _ = updates.send(.Drawer(.Storage(.Err(.InvalidAction)))) }
                     else if runner.storage.is_some() { let _ = updates.send(.Drawer(.Storage(.Err(.Busy)))) }
                     else if (try playcaddy.app.StorageRequest.sample(cmd)) is .Ok(request) { runner.storage = .Some(move request) }
                     else { let _ = updates.send(.Drawer(.Storage(.Err(.Database)))) }
                 },
-                .Ok(.Drawer(.Compare(request))) => {
+                .Some(.Drawer(.Compare(request))) => {
                     compare.cancel()
                     compare.pending = move request
                 },
-                .Ok(.Picker(command)) => runner.picker_command(mut app, command),
-                .Ok(.Look(wanted)) => runner.look(wanted, std.sys.Clock.now()),
-                .Ok(.Library(ask)) => { library_result = .Some(library_work(mut app, ask)) },
-                .Ok(.Drawer(ask)) if ask is .SyncNow { .. } | .SyncResolveConflict { .. } => { sync_result = .Some(sync_work(mut app, ask)) },
-                .Ok(.Drawer(.DiscordTest { generation, app_id })) => {
+                .Some(.Picker(command)) => runner.picker_command(mut app, command),
+                .Some(.Look(wanted)) => runner.look(wanted, std.sys.Clock.now()),
+                .Some(.Library(ask)) => { library_result = .Some(library_work(mut app, ask)) },
+                .Some(.Drawer(ask)) if ask is .SyncNow { .. } | .SyncResolveConflict { .. } => { sync_result = .Some(sync_work(mut app, ask)) },
+                .Some(.Drawer(.DiscordTest { generation, app_id })) => {
                     playcaddy.app.enqueue_discord_probe(discord_slot, generation, app_id)
                 },
-                .Ok(.Drawer(.DiscordUpdate { generation, config, presence })) => {
+                .Some(.Drawer(.DiscordUpdate { generation, config, presence })) => {
                     // Non-blocking enqueue into the dedicated coalescing Discord worker slot.
                     playcaddy.app.enqueue_discord_update(discord_slot, playcaddy.app.DiscordWorkItem {
                         generation,
@@ -530,21 +517,27 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                         presence,
                     })
                 },
-                .Ok(.Drawer(.DiscordSetGameSuppress { generation, game_id, suppress })) => {
+                .Some(.Drawer(.DiscordSetGameSuppress { generation, game_id, suppress })) => {
                     let err = playcaddy.app.set_game_discord_suppress_app(app, game_id, suppress)
                     if err.is_none() && suppress {
                         playcaddy.app.enqueue_discord_clear(discord_slot, app.root)
                     }
                     let _ = updates.send(.Drawer(.DiscordGameSuppressUpdated { generation, game_id, suppressed: suppress, error: err }))
                 },
-                .Ok(.DiscordClear) => {
+                .Some(.DiscordClear) => {
                     playcaddy.app.enqueue_discord_clear(discord_slot, app.root)
                 },
-                .Ok(.Updater(ticket, action)) => {
+                .Some(.Updater(ticket, action)) => {
                     start_update(mut updater, mut app, ticket, action)
                     if updater.transfer.is_none() { report_update(updater, updates) }
                 },
-                .Ok(command) => {
+                .Some(command) => {
+                    if command is .LocalMode(wanted) {
+                        // The visible window has already switched; do not echo it
+                        // as navigation that could undo the next key press.
+                        mode = wanted
+                        next_check = 0
+                    }
                     if command is .Drawer(.Start) {
                         load_updates(mut updater, app)
                         report_update(updater, updates)
@@ -556,6 +549,76 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
                     } }
                 },
             }
+        } else if now >= next_poll {
+            // Return to the nonblocking inbox between each maintenance job.
+            match poll {
+                .Updater => {
+                    if poll_update(mut updater, mut app) { report_update(updater, updates) }
+                    poll = .Daily
+                },
+                .Daily => {
+                    let before_sync = app.revision
+                    app.daily_sync() catch { e => {
+                        service_error(app, "daily_sync", e)
+                        let _ = updates.send(.Problem(e))
+                    } }
+                    if app.revision != before_sync { let _ = updates.send(.AutoGrouped) }
+                    poll = .Store
+                },
+                .Store => {
+                    app.follow_store() catch { e => {
+                        service_error(app, "follow_store", e)
+                        let _ = updates.send(.Problem(e))
+                    } }
+                    poll = .Inbox
+                },
+                .Inbox => {
+                    app.pump() catch { e => {
+                        service_error(app, "pump", e)
+                        let _ = updates.send(.Problem(e))
+                    } }
+                    poll = .Updater
+                    next_poll = std.sys.Clock.now() + 100_000_000
+                },
+            }
+        } else if now >= startup_until && now >= next_plugins {
+            // A comparison uses the reserved child; keep background replies and cancellations
+            // moving even while that child waits for quota or a network response.
+            app.run_plugins_with_media(mut runner, compare.running()) catch { e => {
+                service_error(app, "run_plugins", e)
+                let _ = updates.send(.Problem(e))
+            } }
+            if move compare.tick(mut app, mut runner) is .Some(answer) {
+                if runner.preview is .Some(preview) && preview.token == answer.request.token {
+                    compare_dimensions(mut answer, preview.bytes)
+                }
+                let _ = updates.send(.Drawer(.Compared(move answer)))
+            }
+            if move std.mem.take(mut runner.backup_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Backup(move reply))) }
+            if move std.mem.take(mut runner.storage_reply) is .Some(reply) { let _ = updates.send(.Drawer(.Storage(move reply))) }
+            if move std.mem.take(mut runner.restore_preview) is .Some(preview) { let _ = updates.send(.Drawer(.LudusaviPreview(move preview))) }
+            if scanner.tick() is .Some(reply) { let _ = updates.send(.Drawer(.Scanners(move reply))) }
+            if playcaddy.app.take_discord_probe(discord_slot) is .Some((generation, result)) {
+                let _ = updates.send(.Drawer(.DiscordTested { generation, result }))
+            }
+            if playcaddy.app.take_discord_reply(discord_slot) is .Some((gen, state, err)) {
+                let _ = updates.send(.Drawer(.DiscordUpdated { generation: gen, state, error: err }))
+            }
+            for event in move std.mem.take(mut runner.picker_events) { let _ = updates.send(.Picker(move event)) }
+            // Bypass the window entirely: the compressed response goes straight
+            // from the broker to an existing art worker. Never block on a full queue.
+            if move std.mem.take(mut runner.preview) is .Some(preview) {
+                if move art_work.try_send(.Picker(move preview, "")) is .Err(.Full(.Picker(waiting, _))) {
+                    runner.preview = .Some(move waiting)
+                }
+            }
+            next_plugins = if compare.busy() || runner.busy() || scanner.busy() { std.sys.Clock.now() + PLUGIN_TURN } else { next_poll }
+        } else {
+            let wake = std.num.min(next_poll, std.num.max(startup_until, next_plugins))
+            let received = work.recv_timeout(wake - now)
+            if received is .Err(.Closed) { break }
+            if move received is .Ok(cmd) { pending.push(move cmd) }
+            continue
         }
         if app.take_said() is .Some(text) { let _ = updates.send(.Said(text)) }
         if playing != app.tracker.active_game_id {
@@ -604,6 +667,8 @@ priv fn service_loop(mut app: playcaddy.app.AppRuntime, work: std.sync.Channel<W
             app.details = false
             next_check = 0
         }
+        drain_work(work, mut pending)
+        if !pending.is_empty() && !(pending[pending.len() - 1] is .Finish) { continue }
         app.flush_game_activity() catch { e => service_error(app, "game_activity", e) }
         if activity_revision != app.activity_revision {
             activity_revision = app.activity_revision
@@ -680,9 +745,48 @@ priv fn read_overrides(app: playcaddy.app.AppRuntime, mut stamp: Option<i64>, up
     let _ = updates.send(.Overrides { mode: app.theme.meta.mode, tokens: doc.tokens })
 }
 
-priv fn load_details(app: playcaddy.app.AppRuntime, id: i64) -> playcaddy.renderer.Details
+/// One service turn and one reply. Core owns the metadata handle (including
+/// personal lists); it must close before a sibling lookup opens another one.
+priv fn send_page(mut app: playcaddy.app.AppRuntime, id: i64, generation: u64, updates: std.sync.Channel<Update>, stale: () -> bool)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let copies = playcaddy.renderer.CopiesView { game: id }
+    let loaded = try app.metadata(id)
+    if stale() { return }
+    let data: Option<playcaddy.renderer.Details> = match move loaded {
+        .Ok(raw) => {
+            let details = project_details(move raw, id)
+            let siblings = app.duplicate_siblings(id)
+            if details.copies > 0 || !siblings.is_empty() {
+                if stale() { return }
+                match move (try load_copy_rows(app, id, siblings)) {
+                    .Ok(rows) => {
+                        details.copies = rows.len().to_i64()
+                        copies.rows = move rows
+                    },
+                    .Err(e) => {
+                        copies.game = 0
+                        service_error(app, "copies game_id=$id", e)
+                    },
+                }
+            }
+            .Some(move details)
+        },
+        .Err(e) => {
+            service_error(app, "metadata game_id=$id", e)
+            .None
+        },
+    }
+    let _ = updates.send(.Metadata { id, generation, data, copies })
+}
+
+priv fn load_copy_rows(app: playcaddy.app.AppRuntime, id: i64, siblings: Vec<i64>) -> Vec<playcaddy.renderer.CopyRow>
     needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
-    let raw = app.metadata(id)?
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    read_copies(mut db, id, siblings) catch { _ => fail playcaddy.app.AppError.Database }
+}
+
+priv fn project_details(move raw: playcaddy.app.GameMetadata, id: i64) -> playcaddy.renderer.Details needs { std.sys.Clock } {
     let g = raw.game
     let r = raw.rich
     let html = playcaddy.renderer.without_code(playcaddy.model.real_markup(g.description[..g.description.floor_char_boundary(std.num.min(g.description.len(), 65536))].clone()))
@@ -757,7 +861,6 @@ priv fn accept_details(mut live: Live, id: i64, data: Option<playcaddy.renderer.
         live.personal_revision += 1
         live.state.metadata = playcaddy.renderer.Details { personal_revision: live.personal_revision, new_list: draft, ..info.clone() }
         live.actions_old = false
-        copies_follow(mut live)
         aura_sync(mut live)
     } else {
         live.message = "No se pudieron cargar los detalles"

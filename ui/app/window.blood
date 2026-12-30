@@ -201,6 +201,7 @@ priv fn observe_guide(mut perf: Performance, bits: u64) {
 }
 
 priv struct WindowLoop {
+    relations: playcaddy.desktop.RelationScan = playcaddy.desktop.RelationScan.new(),
     life: Lifecycle = Lifecycle {},
     scene: ui.Scene<playcaddy.renderer.RendererMsg>,
     text: ui.OutlineText = ui.OutlineText { advance: 8.5 },
@@ -379,6 +380,13 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     keep_drafts(mut live, ms)
     // Photographs may read, never launch or write.
     if live.offscreen { live.pending.retain { w => w is .Hub(_) | .Posters(_) | .Drawer(_) | .Aura(_) | .Facets(_) } }
+    if !live.offscreen { apply_local_mode(mut live, mut sh, ms) }
+    // Send the first view before the store inventory and drawer startup work.
+    if live.pending.any({ cmd => cmd is .Drawer(.Start) }) {
+        if live.pending.find_index({ cmd => cmd is .Hub(.Home) | .Aura(.Home) }) is .Some(at) {
+            if (try live.pending.remove(at)).ok() is .Some(view) { live.pending.insert(0, move view) ?? () }
+        } else { request_page(mut live, work) }
+    }
     follow_picker(mut live, mut window.scene, mut sh, art_work)
     flush_commands(mut live, work, mut window.life.boot, art_work)
     if live.quit || (std.os.windows() && window.life.action == .Hide) { return }
@@ -388,9 +396,9 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     }
     let size = window.scene.vp()
     resize_live(mut live, playcaddy.theme_engine.Viewport { width: size.w, height: size.h })
-    if live.personal_pending.is_none() && !live.fetching && live.requested != live.state.nav.selected_id && live.state.nav.selected_id is .Some(id) {
-        live.fetching = work.try_send(.Metadata(id)).is_ok()
-        if live.fetching { live.requested = .Some(id) }
+    request_page(mut live, work)
+    if relations_needed(live) {
+        relation_slice(mut live, mut window.relations, 1024)
     }
     looks_follow(mut live, work, now)
     if live.drawer.performance.trim_requested && !live.offscreen { prepare_trim(mut live) }
@@ -423,6 +431,51 @@ priv fn take_turn(mut live: Live, mut sh: ui.Window, mut window: WindowLoop, n: 
     present_live(mut live, mut window.scene, mut sh, now, dt, window.uploading + art_time)
 }
 
+/// One revision protects both the page read and the personal controls derived
+/// from it. A -> B -> A cannot authorize the first A's ordinals or list places.
+priv fn request_page(mut live: Live, work: std.sync.Channel<Work>) {
+    let .Some(id) = live.state.nav.selected_id else {
+        live.fetching = false
+        live.requested = .None
+        return
+    }
+    if live.personal_pending.is_some() || live.requested == .Some(id) { return }
+    let generation = live.personal_revision + 1
+    if work.try_send(.Page(id, generation)).is_ok() {
+        live.personal_revision = generation
+        live.requested = .Some(id)
+        live.fetching = true
+    }
+}
+
+priv fn page_arrived(mut live: Live, id: i64, generation: u64, data: Option<playcaddy.renderer.Details>, copies: playcaddy.renderer.CopiesView) {
+    if generation != live.personal_revision || live.requested != .Some(id) || live.state.nav.selected_id != .Some(id) { return }
+    if data.is_some() {
+        live.state.chrome.copies = playcaddy.renderer.CopiesView { revision: live.quiet.duplicates.revision, ..copies.clone() }
+        live.copies_asked = .Some(id)
+    }
+    accept_details(mut live, id, data)
+}
+
+/// Switch the shell and native window together before presentation. The
+/// service mirrors the mode without sending a second navigation back.
+priv fn apply_local_mode(mut live: Live, mut sh: ui.Window, ms: u64) needs { ui.WindowHost, Feedback } {
+    let last: Option<(playcaddy.model.ThemeMode, Option<i64>)> = .None
+    for cmd in mut live.pending {
+        let (mode, id) = match cmd {
+            .Link(.OpenFullscreen(target)) => (playcaddy.model.ThemeMode.Fullscreen, (try std.num.parse_i64(target)).ok()),
+            .Mode(mode) => (mode, Option<i64>.None),
+            _ => continue,
+        }
+        cmd = .LocalMode(mode)
+        last = .Some((mode, id))
+    }
+    if last is .Some((mode, id)) && mode != live.state.editor.current().meta.mode {
+        navigate(mut live, mode, id, false, ms)
+        if sh.is_open() { set_window_mode(mut live, mut sh, mode == .Fullscreen) }
+    }
+}
+
 // Preserve FIFO on backpressure, including an optimistic favorite or a
 // Quick Menu exit that already deactivated the fullscreen shell.
 priv fn flush_commands(mut live: Live, work: std.sync.Channel<Work>, mut boot: BootWrite, jobs: std.sync.Channel<ArtJob>) {
@@ -437,6 +490,9 @@ priv fn flush_commands(mut live: Live, work: std.sync.Channel<Work>, mut boot: B
     live.host.asks.reverse()
     live.pending.reverse()
     while (try live.pending.pop()).ok() is .Some(command) {
+        // A right click selects the game too. Read its page before the
+        // optional menu enrichment probes the installation directory.
+        if command is .Drawer(.Facts(id)) && live.state.nav.selected_id == .Some(id) { request_page(mut live, work) }
         if command is .Link(.LaunchGame(_)) | .LaunchAction { .. } {
             reset_trailer(mut live)
             live.state.microtrailer.reset_target()
@@ -556,10 +612,7 @@ priv fn receive(mut live: Live, update: Update, mut sh: ui.Window, now: u64) nee
             navigate(mut live, mode, id, details, now)
             if switch && sh.is_open() { set_window_mode(mut live, mut sh, mode == .Fullscreen) }
         },
-        .Metadata { id, data } => {
-            if live.requested == .Some(id) { accept_details(mut live, id, data) }
-            else { live.fetching = false }
-        },
+        .Metadata { id, generation, data, copies } => page_arrived(mut live, id, generation, data, copies),
         .Personal(id, revision, saved) => personal_answer(mut live, id, revision, saved),
         .Names(revision, writing, groups) => names_answer(mut live, revision, writing, groups),
         .Duplicates(revision, writing, review) => duplicate_answer(mut live, revision, writing, review),
@@ -687,7 +740,8 @@ priv fn apply_overrides(mut live: Live, mode: playcaddy.model.ThemeMode, tokens:
 
 priv fn live_message(mut live: Live, move msg: playcaddy.renderer.RendererMsg,
     move cmds: ui.Cmds<playcaddy.renderer.RendererMsg>) -> ui.Cmds<playcaddy.renderer.RendererMsg> {
-    if !live.focused || live.pending.len() >= 64 { return cmds }
+    // The host can deliver the activating secondary press before EV_FOCUS.
+    if (!live.focused && context_game(msg).is_none()) || live.pending.len() >= 64 { return cmds }
     live.drawer.heard = true
     let now = std.perf.now_ns()
     dispatch_click(mut live, msg, now / 1_000_000)
