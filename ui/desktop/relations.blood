@@ -1,0 +1,109 @@
+namespace playcaddy.desktop
+
+pub struct RelatedGame {
+    pub game_id: i64, pub title: str, pub score: u64, pub reason: str,
+}
+
+pub struct CompanyGame {
+    pub game_id: i64, pub title: str, pub subtitle: str, pub meta: str,
+}
+
+priv fn relation_weight(value: FacetValue) -> u64 {
+    if value.key == NOTHING || value.label.is_empty() { return 0 }
+    match value.facet {
+        .Series => 16,
+        .Developer => 8,
+        .Publisher => 4,
+        .Genre => 2,
+        .Tag => 1,
+        _ => 0,
+    }
+}
+
+// Weights are single bits. Keep the kinds separately: two tags are not a genre.
+priv fn relation_reason(kinds: u64) -> str {
+    if kinds >= 16 { return "Misma saga" }
+    if kinds >= 8 { return "Mismo estudio" }
+    if kinds >= 4 { return "Misma editora" }
+    if kinds == 3 { return "Géneros y etiquetas en común" }
+    if kinds == 2 { "Género en común" } else { "Etiquetas en común" }
+}
+
+priv fn visible_primary(lib: DesktopLibrary, id: i64) -> Option<view DesktopGame> {
+    let .Some(game) = lib.find(id) else { return .None }
+    if !game.is_listed() { return .None }
+    .Some(game)
+}
+
+/// Visit just the postings of this game's terms. Rank only the touched games,
+/// holding at most the requested number of winners, never sorting the library.
+pub fn related_games(ix: FacetIndex, lib: DesktopLibrary, game_id: i64, limit: u64 = 5) -> Vec<RelatedGame> {
+    let .Some(row) = ix.rows.lookup(game_id) else { return [] }
+    if limit == 0 { return [] }
+    let scores: Map<i64, (u64, u64)> = Map.new()
+    for i in ix.from[row].to_u64()..ix.from[row + 1].to_u64() {
+        let term = ix.links[i].to_u64()
+        let weight = relation_weight(ix.values[term])
+        if weight == 0 { continue }
+        for at in ix.postings[term] {
+            let id = ix.games[at.to_u64()].id
+            if id == game_id { continue }
+            let (total, kinds) = scores.lookup(id) ?? (0, 0)
+            scores.insert(id, (total + weight, kinds | weight))
+        }
+    }
+    let best: Vec<RelatedGame> = []
+    for id in scores.keys_view() {
+        let .Some(game) = visible_primary(lib, id) else { continue }
+        let .Some((score, kinds)) = scores.lookup(id) else { continue }
+        let at = best.find_index({ g => score > g.score || (score == g.score && id < g.game_id) }) ?? best.len()
+        if at >= limit { continue }
+        best.insert(at, RelatedGame { game_id: id, title: game.summary.name.clone(), score, reason: relation_reason(kinds) }) ?? ()
+        best.truncate(limit)
+    }
+    best
+}
+
+priv fn company_meta(owned: u64, installed: u64, seconds: i64) -> str {
+    let text = if owned == 1 { "1 juego" } else { "$owned juegos" }
+    if installed > 0 { text.push(if installed == 1 { ", 1 instalado" } else { ", $installed instalados" }) }
+    if seconds >= 3600 { text.push(", ${seconds / 3600} h jugadas") }
+    text
+}
+
+/// Company totals include the selected game when visible. Only the examples
+/// are capped and deduplicated; a developer credit precedes a publishing one.
+pub fn same_company_games(ix: FacetIndex, lib: DesktopLibrary, game_id: i64, limit: u64 = 5) -> Vec<CompanyGame> {
+    let .Some(row) = ix.rows.lookup(game_id) else { return [] }
+    if limit == 0 { return [] }
+    let out: Vec<CompanyGame> = []
+    let seen: Set<i64> = []
+    for (facet, role) in [(Facet.Developer, "estudio"), (Facet.Publisher, "editora")] {
+        for i in ix.from[row].to_u64()..ix.from[row + 1].to_u64() {
+            let term = ix.links[i].to_u64()
+            let value = ix.values[term]
+            if value.facet != facet || relation_weight(value) == 0 { continue }
+            let owned: u64 = 0
+            let installed: u64 = 0
+            let seconds: i64 = 0
+            let start = out.len()
+            for at in ix.postings[term] {
+                let id = ix.games[at.to_u64()].id
+                let .Some(game) = visible_primary(lib, id) else { continue }
+                owned += 1
+                if game.summary.is_installed { installed += 1 }
+                seconds = std.i64.saturating_add(seconds, std.num.max(0, game.summary.effective_playtime_s))
+                if id == game_id || !seen.insert(id) || out.len() - start >= limit { continue }
+                out.push(CompanyGame { game_id: id, title: game.summary.name.clone(), subtitle: "${value.label} · $role", meta: "" })
+            }
+            if start == out.len() { continue }
+            let meta = company_meta(owned, installed, seconds)
+            for at in start..out.len() { out[at].meta = meta.clone() }
+        }
+    }
+    out
+}
+
+pub fn DesktopShell.relations(s: DesktopShell, id: i64) -> (Vec<RelatedGame>, Vec<CompanyGame>) {
+    (related_games(s.facets.index, s.library, id), same_company_games(s.facets.index, s.library, id))
+}

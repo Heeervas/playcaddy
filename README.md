@@ -7,7 +7,7 @@ PlayCaddy is a local-first game library and launcher for Windows x64. Browse a c
 ## How it works
 
 - **One UI and library.** Blood powers a native D3D12 renderer with DirectWrite. Desktop and fullscreen share SQLite (`bsqlite`), search, jobs and [declarative TOML themes](docs/contracts/theme-v1.md).
-- **37 independent plugin packages.** Each lives in `plugins/<slug>/`. The 34 Lua packages run in a restricted child process. Three external workers require explicit trust and are **not sandboxed**. Both use JSON-RPC 2.0 over stdio. Background work reports to the Activity Drawer instead of opening dialogs.
+- **34 independent plugin packages.** Each lives in `plugins/<slug>/`. The 31 Lua packages run in a restricted child process. Three external workers require explicit trust and are **not sandboxed**. Both use JSON-RPC 2.0 over stdio. Background work reports to the Activity Drawer instead of opening dialogs.
 - **Optional Playnite migration.** The [.NET importer](importer/) reads a closed-library snapshot. It copies mutable extension data and can reuse immutable media via NTFS hardlinks. See the [migration contract](docs/contracts/import-v1.md) before importing.
 - **Flow Launcher.** The [C# integration](flow-launcher-plugin/README.md) searches a local index using `pc`, `!fav` and `!installed`, and opens games via deep links. It doesn't write to the database. Live IPC is not required for index search.
 
