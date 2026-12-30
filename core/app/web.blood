@@ -268,6 +268,7 @@ priv fn submit_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner
     wait.paced = o.interval > 0
     wait.ticket = submit_origin(mut runner.rates, o, wait.outgoing)
     wait.submitted = wait.ticket != std.u64.MAX
+    if wait.submitted { runner.progressed = true }
     run.web = .Some(move wait)
 }
 
@@ -281,6 +282,7 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
         run.web = .Some(wait)
         return
     }
+    runner.progressed = true
     if !wait.retried && retry_get(wait.outgoing.method, reply) {
         if reply is .Answer { .. } { discard_download(wait.outgoing.output_file) }
         wait.submitted = false
@@ -344,6 +346,10 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
             if pause > 0 || status != 200 {
                 let reason: playcaddy.plugins.Refusal = if pause > 0 { .RateLimited } else {
                     match status { 404 | 410 => .NotFound, 429 => .RateLimited, _ => .ServerError }
+                }
+                if reason == .NotFound && !ask.asset.is_empty() && !app.read_only && (try app.database()) is .Ok(db) {
+                    defer playcaddy.db.Database.close(move db)
+                    save_asset_miss(mut runner.fetch, mut db, ask)
                 }
                 return media_reply(app, mut run, wait.id, ask, wait.request.url, bytes, .Refuse(reason), false)
             }
@@ -486,7 +492,8 @@ priv fn import_media(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunn
             return .Some(.Refuse(.NotFound))
         } }
         if !free { return .Some(.Reply(KEPT.clone())) }
-        if !ask.asset.is_empty() && !(c.bool_or("force", false) ?? false) && asset_hit(mut runner.fetch, mut db, app.root, ask) {
+        let reuse = !ask.asset.is_empty() && !(c.bool_or("force", false) ?? false)
+        if reuse && asset_hit(mut runner.fetch, mut db, app.root, ask) {
             if !w.refresh_batch.is_empty() {
                 db.with_transaction({ mut tx: playcaddy.db.Database =>
                     last_look(mut tx, run.manifest, w)?
@@ -498,6 +505,12 @@ priv fn import_media(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunn
             }
             web_event(app, run, .Media(ask), url, "cache_hit bytes=0 kept=true", false)
             if run.batch.is_none() { run.talk.reply(id, KEPT) }
+            return .None
+        }
+        if reuse && asset_miss_hit(mut runner.fetch, mut db, ask) {
+            web_event(app, run, .Media(ask.clone()), url, "cache_hit_miss status=404", false)
+            if run.batch.is_some() { batch_image_error(mut run, ask.game_id, ask.role, .NotFound) }
+            else { run.talk.refuse(id, .NotFound) }
             return .None
         }
     }
@@ -595,6 +608,7 @@ priv fn poll_optimization(app: AppRuntime, mut run: PluginRun, mut runner: Plugi
         run.optimizing = .Some(move wait)
         return
     }
+    runner.progressed = true
     let before = runner.pictures.len()
     let answer = try {
         if media_locked(app, wait.ask.game_id, wait.ask.role)? { HostAnswer.Reply(KEPT.clone()) }
@@ -659,6 +673,11 @@ priv fn publish_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner,
     }
     let .Ok(result) = done else { return .Refuse(.Failed) }
     if !placed { return .Reply(result) }
+    let miss = miss_key(ask)
+    let _ = runner.fetch.recent.shift_remove(miss)
+    playcaddy.db.delete_plugin_kv(mut db, FETCH_NAMESPACE, miss) catch { e => {
+        let _ = db_problem(app.root, "invalidate asset miss", e)
+    } }
     if !ask.asset.is_empty() {
         save_fetch(mut runner.fetch, mut db, "asset/${ask.game_id}/${ask.role}", FetchEntry {
             fingerprint: ask.asset.clone(), verified_at: std.time.wall_ns() / 1_000_000_000, location,
@@ -733,6 +752,7 @@ priv fn poll_artwork(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork
         p.transfer = .Some(move t)
         return
     }
+    r.progressed = true
     let file: Option<str> = if done is .Answer { .. } { t.file.clone() } else { .None }
     defer { discard_download(file) }
     if !t.retried && retry_get("GET", done) {

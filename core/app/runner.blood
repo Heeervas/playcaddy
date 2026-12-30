@@ -77,6 +77,8 @@ pub struct PluginChange {
 }
 
 pub struct PluginRunner {
+    /// A transition this turn, not simply a live child or a pending transfer.
+    pub progressed: bool = false,
     priv fetch: FetchCache = FetchCache {},
     priv rates: HostRateLimiter = HostRateLimiter {},
     priv picker: Option<PickerWork> = .None,
@@ -158,7 +160,9 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner, com
 
 pub fn AppRuntime.run_plugins_with_media(mut app: AppRuntime, mut runner: PluginRunner, comparison: bool = false)
     needs { std.sys.Fs, std.sys.Clock, GameHost, Programs, PluginChildren, PluginWeb, MediaOptimize, PluginKeys, StorePlaces } fails { AppError } {
+    runner.progressed = false
     if runner.refresh_reply.is_none() && std.mem.take(mut runner.refresh) is .Some(cmd) {
+        runner.progressed = true
         let reply = try run_refresh_command(mut app, cmd)
         if reply is .Err(e) { diag(app.root, "metadata", "refresh error=$e", true) }
         runner.refresh_reply = .Some(reply)
@@ -169,12 +173,14 @@ pub fn AppRuntime.run_plugins_with_media(mut app: AppRuntime, mut runner: Plugin
     let runs = std.mem.take(mut runner.runs)
     for run in move runs {
         let next = move run
+        let unsent = next.talk.unsent().len()
         // While the library cannot be reached the child waits for its answer, at most until its deadline.
         let alive = app.step(mut next, mut runner, now) catch { e => {
             diag(app.root, "plugin", "plugin_id=${next.manifest.id} step error=$e", true)
             problem = .Some(e)
             true
         } }
+        if !alive || next.talk.unsent().len() != unsent { runner.progressed = true }
         if alive { runner.runs.push(move next) } else {
             if next.purpose is .Job(job) {
                 runner.has_worked(next.manifest.id, job)
@@ -192,10 +198,15 @@ pub fn AppRuntime.run_plugins_with_media(mut app: AppRuntime, mut runner: Plugin
     }
     maintain_pool(app, mut runner, now)
     app.restoring = runner.runs.any { run => run.purpose is .Job(job) && restore_job(run.manifest.id, job) }
-    if !comparison { tick_picker(mut app, mut runner, now) }
+    if !comparison {
+        let children = runner.runs.len()
+        tick_picker(mut app, mut runner, now)
+        if children != runner.runs.len() { runner.progressed = true }
+    }
     if problem is .Some(e) { fail e }
     // An explicit choice must reach the editor even while a mixed batch is still running.
     if runner.picked || (runner.stale && now >= runner.next_reload && runner.runs.find_index({ r => !r.ended && r.purpose is .Job(_) }).is_none()) {
+        runner.progressed = true
         runner.picked = false
         runner.stale = false
         runner.next_reload = now + RELOAD_EVERY
@@ -223,6 +234,7 @@ pub fn AppRuntime.run_plugins_with_media(mut app: AppRuntime, mut runner: Plugin
             }
             let before = runner.runs.len()
             let background = claim.job.priority != .Interactive
+            runner.progressed = true
             start_claim(mut app, mut runner, move claim, now)?
             if runner.runs.len() > before && background { bg_jobs += 1 }
         }
@@ -252,6 +264,7 @@ pub fn AppRuntime.run_plugins_with_media(mut app: AppRuntime, mut runner: Plugin
 
 priv fn start_views(app: AppRuntime, mut runner: PluginRunner, most: u64, now: u64) needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
     while runner.due && runner.runs.len() < most && !runner.asks.is_empty() {
+        runner.progressed = true
         let ask = runner.asks.pop() ?? { return }
         trim_pool(mut runner.warm_children, most - runner.runs.len() - 1)
         match move start_view(app, mut runner, ask, now) {
@@ -632,7 +645,10 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
     take_web(app, mut run, mut runner)?
     poll_optimization(app, mut run, mut runner)
     if run.batch.is_some() && run.warm is .Some(ctx) && now >= ctx.expires { retire_worker(mut run) }
-    if run.batch.is_some() { return next_batch_image(mut app, mut run, mut runner, pictures)? }
+    if run.batch.is_some() {
+        if run.web.is_none() && run.optimizing.is_none() { runner.progressed = true }
+        return next_batch_image(mut app, mut run, mut runner, pictures)?
+    }
     if runner.pictures.len() > pictures { run.refreshed = true }
     // Read first whether it has ended, so that its last words are never lost.
     let ended = PluginChildren.ended(run.child)
@@ -643,6 +659,7 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
             break
         }
         if bytes.is_empty() { break }
+        runner.progressed = true
         let events = run.talk.receive(bytes)
         if run.warm.is_some() && events.any({ e => e is .Broken { .. } }) {
             return fail_run(mut app, mut run, mut runner, "Respuesta de plugin no válida")?

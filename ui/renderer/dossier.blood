@@ -57,16 +57,19 @@ priv fn draw_dossier(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
 }
 
 priv fn dossier_body(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, look: Look, g: playcaddy.model.GameSummary, d: Details, width: f32, mut v: ui.View<RendererMsg>) {
-    let compact = s.dossier_compact
-    if !compact { ribbon(s, t, look, g, d, width, mut v) }
-    v.col("tabs", ui.Box { pad: ui.Insets.xy(GUTTER, 0.0) }) { v =>
-        let tabs = s.chrome.dossier_tabs()
-        let names = ["Detalles", "Mi partida", "Logros", s.chrome.words.say("details.sessions")]
-        underline_tabs(mut v, t, look, "tabs", [names[i].clone() for i in tabs], tabs.find_index({ i => i == s.chrome.tab }) ?? 0, s.nav.zone == .Details, { i => RendererMsg.Tab(tabs[i]) })
-    }
-    let page = v.style(ui.Style { scroll_fade_top: 18u8 })
     v.stack("reading", ui.Box { h: .Fill }) { v =>
-        v.scroll("content-${g.id}-${s.chrome.tab}", ui.Box { h: .Fill, style: page }) { v =>
+        v.scroll("content-${g.id}-${s.chrome.tab}", ui.Box { h: .Fill }) { v =>
+            // Docking changes only the overlay. The scroll extent and every
+            // document coordinate stay identical on both sides of the threshold.
+            if s.dossier_compact {
+                v.spacer("art-space", .Fill, .Fixed(hero_height(s.last_viewport)))
+            } else { draw_hero(s, t, width, mut v) }
+            ribbon(s, t, look, g, d, width, mut v)
+            v.col("tabs", ui.Box { pad: ui.Insets.xy(GUTTER, 0.0) }) { v =>
+                let tabs = s.chrome.dossier_tabs()
+                let names = ["Detalles", "Mi partida", "Logros", s.chrome.words.say("details.sessions")]
+                underline_tabs(mut v, t, look, "tabs", [names[i].clone() for i in tabs], tabs.find_index({ i => i == s.chrome.tab }) ?? 0, s.nav.zone == .Details, { i => RendererMsg.Tab(tabs[i]) })
+            }
             // Show locally known summary + cached table facts on Frame 1 of Tab 0 so opening
             // Details never flashes a blank body while SQLite hydrates rich metadata.
             if d.game_id == 0 && s.chrome.tab != 0 { return }
@@ -79,11 +82,7 @@ priv fn dossier_body(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
                 quick
             } else { d.clone() }
             let inner = width - 2.0 * GUTTER
-            // The first 90 points fold the hero. Keep that much travel even if the enlarged
-            // viewport fits the entire page, or native clamping would immediately unfold it.
-            let fold = if compact { COLLAPSE_AT + 1.0 } else { 0.0 }
-            let minimum = if compact { v.height() - 2.0 * BAR - COMPACT_HEIGHT - 48.0 + fold } else { 0.0 }
-            v.col("page", ui.Box { min_h: minimum, pad: ui.Insets { left: GUTTER, top: 26.0 + fold, right: GUTTER, bottom: 40.0 + if s.chrome.bulk.active { BULK_ROOM } else { 0.0 } } }) { v =>
+            v.col("page", ui.Box { pad: ui.Insets { left: GUTTER, top: 26.0, right: GUTTER, bottom: 40.0 + if s.chrome.bulk.active { BULK_ROOM } else { 0.0 } } }) { v =>
                 match s.chrome.tab {
                     0 => facts_page(s, t, look, g, shown, inner, mut v),
                     1 => personal_page(s, t, look, shown, inner, mut v),
@@ -92,14 +91,16 @@ priv fn dossier_body(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, 
                 }
             }
         }
+        if s.dossier_compact { compact_hero(s, t, width, mut v) }
         scrollbar(s, t, .Dossier, mut v)
     }
 }
 
+priv fn cinema_page_id() -> ui.Id { ui.key("live").child("root").child("shell").child("cinema").child("page") }
+
 /// Key of the native scroll container, shared with the host for measured range and position.
 pub fn dossier_id(game: i64, tab: u64) -> ui.Id {
-    let page = ui.key("live").child("root").child("shell").child("cinema").child("page")
-    page.child("desk").child("dossier").child("reading").child("content-$game-$tab")
+    cinema_page_id().child("desk").child("dossier").child("reading").child("content-$game-$tab")
 }
 
 /// Keep the same order and scale on the desktop and in fullscreen. Empty means
@@ -362,7 +363,7 @@ priv fn page_parts(s: RendererState, t: playcaddy.theme_engine.ResolvedTheme, lo
                 section(mut v, look, mut first, "hltb", "Cuánto dura") { v => length_track(t, look, g, d, width, mut v, f.time) }
             },
             "details" if last => shelf(t, look, g, d, f, width, mut first, mut v, s.chrome.words, true),
-            "links" if last => links_part(t, look, d, width, mut first, mut v),
+            "links" if last => links_part(t, look, g, d, width, mut first, mut v),
             _ => {},
         }
     }
@@ -533,9 +534,27 @@ priv fn grouped_links(links: [WebLink]) -> Vec<Vec<u64>> {
     groups
 }
 
-priv fn links_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
-    if d.links.is_empty() { return }
-    let groups = grouped_links(d.links)
+pub fn walkthrough_url(name: str) -> str {
+    let title = name.trim()
+    if title.is_empty() { return "" }
+    let url = "https://www.youtube.com/results?search_query="
+    std.url.encode_component(mut url, "$title walkthrough full")
+    url
+}
+
+priv fn dossier_links(name: str, saved: Vec<WebLink>) -> Vec<WebLink> {
+    let links = saved.clone()
+    let url = walkthrough_url(name)
+    let label = "YouTube Walkthrough"
+    if !url.is_empty() && !saved.any({ link => link.url == url || link.name.trim() == label }) {
+        links.push(WebLink { name: label, url })
+    }
+    links
+}
+
+priv fn links_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, game: playcaddy.model.GameSummary, d: Details, width: f32, mut first: bool, mut v: ui.View<RendererMsg>) {
+    let entries = dossier_links(game.name, d.links)
+    let groups = grouped_links(entries)
     if !groups.any({ g => !g.is_empty() }) { return }
     let cols: u64 = if width >= 320.0 { 2 } else { 1 }
     let slot = width / cols.to_f32()
@@ -544,23 +563,24 @@ priv fn links_part(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Detai
             for i in 0..groups.len() {
                 let links = groups[i]
                 if links.is_empty() { continue }
-                link_group(t, look, d, i, links, cols, slot, mut v)
+                link_group(t, look, game.id, entries, d.links.len(), i, links, cols, slot, mut v)
             }
         }
     }
 }
 
-priv fn link_group(t: playcaddy.theme_engine.ResolvedTheme, look: Look, d: Details, group: u64, links: [u64], cols: u64, slot: f32, mut v: ui.View<RendererMsg>) {
+priv fn link_group(t: playcaddy.theme_engine.ResolvedTheme, look: Look, game: i64, entries: [WebLink], saved: u64, group: u64, links: [u64], cols: u64, slot: f32, mut v: ui.View<RendererMsg>) {
     let font = type_font(t, 0.88, ui.FACE_USER)
     v.col("group-$group", ui.Box { gap: 4.0 }) { v =>
         v.text("heading", LINK_GROUPS[group], look.strong)
         for row in 0..(links.len() + cols - 1) / cols {
             v.row("row-$row", ui.Box {}) { v =>
                 for j in row * cols..std.num.min((row + 1) * cols, links.len()) {
-                    let link = d.links[links[j]]
+                    let link = entries[links[j]]
+                    let action = if links[j] == saved { "dossier.walkthrough:$game" } else { "dossier.web:$game:${link.url}" }
                     let label = one_line(mut v, link_label(link), font, slot - 20.0)
                     v.col("link-${links[j]}", ui.Box { w: .Fixed(slot) }) { v =>
-                        word_button(mut v, t, look, "open", label, tool_put("dossier.web:${d.game_id}:${link.url}"), true)
+                        word_button(mut v, t, look, "open", label, tool_put(action), true)
                     }
                 }
             }

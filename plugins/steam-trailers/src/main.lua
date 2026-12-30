@@ -5,6 +5,7 @@ local CONFIGURE = 'steam-trailers.configure'
 local KIND = 'Traer vídeos de juegos'
 local NOTE = 'Configura la ruta de ffmpeg / yt-dlp en Ajustes → Plugins → Steam Trailers para descargar tráilers completos con audio'
 local QUALITY = { ['720p'] = '720p', ['1080p'] = '1080p', micro_only = 'Solo vídeo corto' }
+local DEFAULT_SUFFIX = 'gameplay showcase no commentary'
 local fields
 
 -- The two file controls belong to the host. A cleared field must also clear
@@ -40,10 +41,11 @@ local function configure(request)
     if not choice and request.action_id ~= CONFIGURE then caddy.stop('Acción desconocida') end
     if choice == 'youtube' then cfg.youtube_fallback = not cfg.youtube_fallback
     elseif choice then cfg.quality = choice end
-    for _, key in ipairs({ 'quality', 'ffmpeg_path', 'ytdlp_path', 'youtube_fallback' }) do
+    for _, key in ipairs({ 'quality', 'ffmpeg_path', 'ytdlp_path', 'youtube_fallback', 'youtube_query_suffix' }) do
         if request[key] ~= nil then cfg[key] = request[key] end
     end
     if not QUALITY[cfg.quality] or type(cfg.youtube_fallback) ~= 'boolean' then caddy.stop('Elige una calidad y una opción de YouTube válidas') end
+    if cfg.youtube_query_suffix ~= nil and type(cfg.youtube_query_suffix) ~= 'string' then caddy.stop('Indica un texto de búsqueda') end
     if not valid_path(cfg.ffmpeg_path, 'ffmpeg') or not valid_path(cfg.ytdlp_path, 'yt-dlp') then
         caddy.stop('Indica la ruta completa de ffmpeg.exe o yt-dlp.exe, o déjala en blanco')
     end
@@ -67,6 +69,24 @@ local function youtube_link(game)
     end
 end
 
+-- Preserve UTF-8 boundaries. The host independently validates the final terms.
+local function terms(text, limit)
+    if type(text) ~= 'string' then return '' end
+    if #text > limit then
+        while text:byte(limit + 1) >= 128 and text:byte(limit + 1) < 192 do limit = limit - 1 end
+        text = text:sub(1, limit)
+    end
+    return text:gsub('[%c%%"<>|/\\;`$#@%[%]{}^~_=+*]', ' '):gsub('™', ''):gsub('®', '')
+        :gsub('%-%-+', ' '):gsub('^[%s%-:]+', ''):gsub('%s+', ' '):gsub(' $', '')
+end
+
+local function build_youtube_query(name, suffix)
+    local tail = terms(suffix, 120)
+    if tail == '' then tail = DEFAULT_SUFFIX end
+    local title = terms(name, 159 - #tail)
+    if title ~= '' then return title .. ' ' .. tail end
+end
+
 -- Decide independently: a library with clips can still be missing every full trailer.
 local function wanted(game, cfg)
     local clip, full = true, cfg.quality ~= 'micro_only'
@@ -78,8 +98,9 @@ local function wanted(game, cfg)
     local gog = full and (caddy.store_id(game, 'gog-library') or caddy.linked(game, '^https?://www%.gogdb%.org/product/(%d+)'))
     local rawg = full and caddy.linked(game, '^https?://rawg%.io/games/([%w-]+)/?$')
     local yt = full and cfg.youtube_fallback and youtube_link(game)
-    if app and (clip or full) or gog or rawg or yt then
-        return { id = game.id, app = app, clip = clip and app ~= nil, full = full, gog = gog, rawg = rawg, yt = yt }
+    local search = full and cfg.youtube_fallback and cfg.ytdlp_path ~= '' and type(game.name) == 'string' and game.name:find('%S')
+    if app and (clip or full) or gog or rawg or yt or search then
+        return { id = game.id, app = app, clip = clip and app ~= nil, full = full, gog = gog, rawg = rawg, yt = yt, name = search and game.name }
     end
 end
 
@@ -203,7 +224,15 @@ local function bring_full(game, cfg, movies)
     end
     local reply = other_stores(game, cfg)
     if reply then return reply end
-    if cfg.youtube_fallback and game.yt then return import(game, cfg, { youtube_id = game.yt }) end
+    if not cfg.youtube_fallback then return end
+    if game.yt then
+        reply = import(game, cfg, { youtube_id = game.yt })
+        if reply then return reply end
+    end
+    if game.name then
+        local query = build_youtube_query(game.name, fields and fields.youtube_query_suffix or cfg.youtube_query_suffix)
+        if query then return import(game, cfg, { youtube_search = query }) end
+    end
 end
 
 local function bring_game(game, cfg)
@@ -234,7 +263,7 @@ end
 
 -- Save only IDs. Re-read sources, media and preferences before each long job.
 local function look(state, cfg)
-    local games, after = caddy.page({ after_id = state.after, limit = 100, fields = { 'sources', 'links', 'media' } })
+    local games, after = caddy.page({ after_id = state.after, limit = 100, fields = { 'name', 'sources', 'links', 'media' } })
     local ids = caddy.list()
     for _, game in ipairs(games) do
         if wanted(game, cfg) then ids[#ids + 1] = game.id end
@@ -254,7 +283,7 @@ local function bring(state, job, cfg)
     local last = math.min(state.place + (cfg.quality == 'micro_only' and 4 or 1), #ids)
     for i = state.place + 1, last do
         local id = type(ids[i]) == 'table' and ids[i][1] or ids[i] -- jobs queued by v1.0
-        local game, reason = caddy.find_game(id, { 'id', 'sources', 'links', 'media' })
+        local game, reason = caddy.find_game(id, { 'id', 'name', 'sources', 'links', 'media' })
         if reason and reason ~= 'not_found' then caddy.stop('No se pudo leer la biblioteca', reason) end
         local item = game and wanted(game, cfg)
         if item then
