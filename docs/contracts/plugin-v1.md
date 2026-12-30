@@ -54,7 +54,7 @@ send = "query:key"         # "query:NAME" | "header:NAME" | "bearer" | "twitch"
 ## 3. Wire Protocol (JSON-RPC 2.0 over stdio)
 - UTF-8 NDJSON (one message per line). `stdout` reserved for RPC; `stderr` for structured logs.
 - Version handshake, correlation IDs, deadlines, cancellation (`cancel`), bounded payload sizes, idempotency keys on writes, and broker-issued handles for large media (never base64 blobs).
-- **Host → Plugin:** `initialize`, `library.sync`, `metadata.resolve`, optional `media.search`, `action.invoke`, `job.run`, `ui.resolve`, `shutdown`.
+- **Host → Plugin:** `initialize`, `library.sync`, `metadata.resolve`, optional `metadata.resolve_batch`, optional `media.search`, `action.invoke`, `job.run`, `ui.resolve`, `shutdown`.
 - **Plugin → Host:** `games.query`, `games.propose`, `collections.update`, `sessions.query`, `achievements.upsert`, `hltb.upsert`, `duplicates.propose`, `media.import`, `media.transform`, `http.request`, `auth.request`, `fs.read`, `fs.write`, `tool.run`, `kv.get`, `kv.set`, `jobs.enqueue`, `jobs.progress`, `ui.publish`, `launch.request`.
 
 ### What a plugin is asked
@@ -85,6 +85,27 @@ Request additions to the usual job envelope and matched `game`, then a sample re
 - In `caddy.media_search`, a normal `caddy.skip` returns `{"ok":true,"candidates":[]}`, not a skipped job. Failures still return `ok:false`, with `retry_after_s` when applicable.
 - Optional: `thumb_url`, `mime` (`image/png`, `image/jpeg`, `image/webp`), `style` (`official`, `alternate`, `white`, `white_logo`, `clean`, `original`, `custom`) and signed integer `score` (provider-local). Omit unknown optional fields.
 - **URL handles only**: public HTTPS CDN paths (≤2048 bytes each; ASCII letters/digits, `._~-/` and `%20` for spaces), no userinfo, query or fragment. Never include keys, headers, local paths, binary or base64. Recheck both hosts and every redirect against `network` at fetch time; download without credentials. Core verifies original bytes and issues volatile selection tokens, not URL-based commands.
+
+### Optional protocol-1 addendum: batched metadata resolution (`metadata.resolve_batch`)
+
+**Host → Plugin** `metadata.resolve_batch` (Lua `metadata_resolve_batch(raw)`) is opt-in. Declare `"metadata.resolve_batch_requested"` under `[activation].events` alongside existing `games.read` and `net:https` grants (no new capability, no protocol bump, and zero private hooks or privileges by plugin slug). Plugins that do not declare this event continue to run via individual v1 `metadata.resolve` strictly in field-priority order, and Core automatically falls back to individual v1 `metadata.resolve` in priority order whenever a provider does not support batching or a batch call is unsupported.
+
+Request envelope (closed `game_id` allowlist enforced by host per SP-08; `1..=25` games per batch, carrying `batch_id`, `generation`, and explicit per-batch `idempotency_key`):
+
+```json
+{"job_id":42,"request_id":"batch-42","now_s":1798625000,"kind":"metadata.resolve_batch","batch_id":"refresh-99","generation":1,"idempotency_key":"refresh-99/igdb-metadata/0","fields":["description","release_date","genres"],"roles":["cover","background"],"games":[{"id":7,"name":"Portal 2","external_ids":{"steam":"620"},"links":[]}]}
+```
+
+Sample result (candidates and partial errors **per game**, deterministic and idempotent):
+
+```json
+{"ok":true,"batch_id":"refresh-99","generation":1,"results":[{"game_id":7,"status":"ok","external_ids":{"igdb":"72"},"facts":{"description":"...","release_date":"2011-04-18","genres":["Puzzle"]},"pictures":{"cover":"https://images.igdb.com/.../co1rs4.jpg"}},{"game_id":8,"status":"skip","reason":"no_match"},{"game_id":9,"status":"error","error":"timeout","retry_after_s":5}]}
+```
+
+- **Read-only candidate resolution (M1/M6):** during `metadata.resolve_batch`, the plugin may call only `http.request`, passive `auth.request` (`interactive:false`), `games.query`, `kv.get`, and `jobs.progress`. All mutating calls (`games.propose`, `media.import`, `kv.set`, `jobs.enqueue`, `launch.request`, `fs.write`) are refused (`not_now` / `permission_denied`). Core alone arbitrates winning fields and image URLs by configured priority order (respecting manual edits — including manually cleared fields — and reversible locks), discards late results on cancellation or generation change, downloads only winning image URLs, and commits validated writes in bounded SQLite transactions (SP-13).
+- **Closed allowlist & partial outcomes:** Core ignores or refuses any result whose `game_id` is not in the batch's closed allowlist. Each item reports `status` (`"ok"`, `"skip"`, or `"error"`). A provider-wide rate limit may return top-level `{"ok":false,"retry_after_s":N}` or per-game `retry_after_s`; partial errors affect only those games and never poison successful siblings.
+- **Bounded payload & step budgets:** batch size is capped (`1..=25` games) so provider requests stay within existing host bounds (`http.request` POST body ≤ 8 KiB, HTTP response ≤ 900 KiB, JSON-RPC line ≤ 1 MiB, reply ≤ 512 KiB UTF-8, and 10 million Lua steps per call). `metadata.resolve_batch` is reserved against `jobs.enqueue`.
+- **Image handles:** picture URLs in `pictures` (`cover`, `background`, `logo`, `icon`) must be public HTTPS URLs allowed by the plugin's `network` manifest (re-validated at fetch time, downloaded without credentials, never base64/binary). Core chooses the winning image per role by priority **before** downloading bytes.
 
 ### What the app answers
 | Method | Answer |
@@ -186,7 +207,9 @@ A plugin that names one of these in `events`, and is on, is told by itself:
 - Only explicit confirmation of that exact preview can queue `action.invoke` for `ludusavi.restore.confirm` with `game_id`, `snapshot_id`, `token`. The host checks the idle state at request and dispatch, expires the preview after 120 seconds and invalidates it on launch, replacement, consumption or restart. The worker must recheck that the game is stopped and the snapshot and live state still match immediately before writing. Unknown, changed, expired or reused: refuse and request a new preview. Never substitute the newest copy. Generic invocation and plugin scheduling cannot issue confirmation.
 
 ### How long it lives
-At most two children at once; the second is reserved for user actions. **User actions for one plugin run one at a time, in submission order**, so an action may read a value, change it and store it. One that waits to be tried again does not hold back the next. Actions of different plugins run side by side, and so may an action and a background job of the same plugin. A job has 180 seconds, `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but user actions waits. A child is told `shutdown` when its work is done and is ended after one second. Cancelling, turning the plugin off or closing the app ends it at once; closing gives the job back to the queue.
+Concurrency is bounded by the configured refresh lanes plus a reserved slot for user-initiated actions (defaulting to a RAM-safe budget of 2 background Lua workers + 1 interactive slot, scalable only within the aggregate 120 MiB working-set budget). **User actions for one plugin run one at a time, in submission order**, so an action may read a value, change it and store it. One that waits to be tried again does not hold back the next. Actions of different plugins run side by side, and so may an action and a background job of the same plugin. A job has 180 seconds (excluding host-managed rate-limit queue wait time), `ui.resolve` has 10, and a call has 10 million Lua steps, so longer work is a chain of jobs. While a game runs, everything but user actions waits.
+- During a metadata refresh batch, the host may keep a small warm pool of `--plugin-host` processes isolated strictly per `plugin_id` (under Job Object + hidden desktop containment). Each job executes inside a **fresh Lua VM** created for that job so zero Lua globals, handles, or permissions leak between jobs. Warm workers are recycled immediately when plugin settings, keys, permissions, or package files change, and every idle worker receives `shutdown` (and is terminated after one second) when the batch ends (`0` idle processes).
+- Cancelling, turning the plugin off or closing the app ends active children at once; closing gives unfinished background jobs back to the queue.
 - A request to the web that a plugin makes in the 250 ms after the user cancels may still leave: that is how often the app looks.
 - A retried user action goes before the newer ones that wait.
 
