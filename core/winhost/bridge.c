@@ -143,13 +143,13 @@ void pc_host_close(uint64_t worker)
 
 /*
  * `headers` is every "Name: value" line with its NUL, one after another. Waits for the whole reply.
- * out: reply, HTTP status, size of its headers, size of its body, error. With PC_OK the reply must
+ * out: reply, HTTP status, size of its headers, body bytes (also streamed), error, protocol. With PC_OK the reply must
  * go to pc_host_http_take once; otherwise there is none.
  */
 int32_t pc_host_http(const uint8_t *method, const uint8_t *url, const uint8_t *user_agent,
                      const uint8_t *headers, size_t headers_size, const uint8_t *body,
                      size_t body_size, uint32_t timeout_ms, uint32_t max_bytes,
-                     uint32_t allow_private, uint64_t *out)
+                     uint32_t allow_private, const uint8_t *output_file, uint64_t *out)
 {
     const char *list[MAX_ARGUMENTS];
     size_t count = 0;
@@ -174,6 +174,7 @@ int32_t pc_host_http(const uint8_t *method, const uint8_t *url, const uint8_t *u
     options.timeout_ms = timeout_ms;
     options.max_response_bytes = max_bytes;
     options.allow_private_addresses = allow_private != 0;
+    options.output_file_path = output_file[0] ? (const char *)output_file : NULL;
 
     uint32_t os_error = 0;
     pc_status status = pc_http_request(&options, reply, &os_error);
@@ -186,6 +187,7 @@ int32_t pc_host_http(const uint8_t *method, const uint8_t *url, const uint8_t *u
     out[1] = reply->status_code;
     out[2] = reply->headers != NULL ? strlen(reply->headers) : 0;
     out[3] = reply->body_size;
+    out[5] = reply->http_protocol;
     return PC_OK;
 }
 
@@ -197,7 +199,7 @@ void pc_host_http_take(uint64_t id, uint8_t *headers, size_t headers_size, uint8
     if (headers_size > 0) {
         memcpy(headers, reply->headers, headers_size);
     }
-    if (body_size > 0) {
+    if (body_size && reply->body && body_size == reply->body_size) {
         memcpy(body, reply->body, body_size);
     }
     pc_http_response_free(reply);

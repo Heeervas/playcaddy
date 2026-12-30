@@ -25,11 +25,12 @@ int32_t pc_host_kill(uint64_t worker, uint32_t exit_code, uint64_t *out) {
 void pc_host_close(uint64_t worker) { (void)worker; }
 int32_t pc_host_http(const uint8_t *method, const uint8_t *url, const uint8_t *user_agent,
                      const uint8_t *headers, size_t headers_size, const uint8_t *body, size_t body_size,
-                     uint32_t timeout_ms, uint32_t max_bytes, uint32_t allow_private, uint64_t *out) {
+                     uint32_t timeout_ms, uint32_t max_bytes, uint32_t allow_private, const uint8_t *output_file, uint64_t *out) {
     (void)method; (void)url; (void)user_agent; (void)headers; (void)headers_size;
-    (void)body; (void)body_size; (void)timeout_ms; (void)max_bytes; (void)allow_private; (void)out;
+    (void)body; (void)body_size; (void)timeout_ms; (void)max_bytes; (void)allow_private; (void)output_file; (void)out;
     return PC_ERR_UNSUPPORTED;
 }
+void pc_http_shutdown(void) {}
 void pc_host_http_take(uint64_t id, uint8_t *headers, size_t headers_size, uint8_t *body, size_t body_size) {
     (void)id; (void)headers; (void)headers_size; (void)body; (void)body_size;
 }

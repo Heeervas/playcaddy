@@ -3,7 +3,7 @@
 namespace playcaddy.app
 
 priv struct TrailerWait {
-    ticket: u64, id: jsonrpc.Id, ask: MediaAsk, master: str, height: u64,
+    submitted: bool = false, delayed: bool = false, retried: bool = false, ticket: u64 = 0, id: jsonrpc.Id, ask: MediaAsk, master: str, height: u64,
 }
 
 priv struct TrailerStreams { video: str, audio: str = "" }
@@ -185,7 +185,7 @@ priv fn finish_trailer(app: AppRuntime, run: PluginRun, mut runner: PluginRunner
 }
 
 priv fn import_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, w: playcaddy.db.PluginWriter, id: jsonrpc.Id, c: std.json.Cursor)
-    -> Option<HostAnswer> needs { std.sys.Fs, std.sys.Clock, Programs, PluginKeys, PluginWeb } fails { AppError } {
+    -> Option<HostAnswer> needs { std.sys.Fs, std.sys.Clock, Programs, PluginKeys } fails { AppError } {
     let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
     let quality = c.str_or("quality", "") ?? ""
     let master = c.str_or("hls_url", "") ?? ""
@@ -212,15 +212,45 @@ priv fn import_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRu
     // Don't request even the master when there is no usable program.
     let saved = told_settings(app, m)?
     if trailer_program(std.json.Cursor.new(saved), "ffmpeg_path", "ffmpeg").is_none() { return .Some(.Refuse(.NotFound)) }
-    let ticket = PluginWeb.ask(WebRequest { url: master.clone(), max_bytes: 131_072 })
-    run.trailer = .Some(TrailerWait { ticket, id: id.clone(), ask, master, height })
+    run.trailer = .Some(TrailerWait { id: id.clone(), ask, master, height })
     .None
 }
 
 priv fn poll_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner)
     needs { std.sys.Fs, std.sys.Clock, Programs, PluginKeys, PluginWeb } {
-    let .Some(wait) = run.trailer else { return }
-    let .Some(reply) = PluginWeb.answer(wait.ticket) else { return }
+    let .Some(wait) = move std.mem.take(mut run.trailer) else { return }
+    let o = origin(run.manifest.id, wait.master, 0)
+    if !wait.submitted {
+        let delay = origin_delay(mut runner.rates, app, o, std.sys.Clock.now()) ?? std.u64.MAX
+        if delay > 5 * SECOND { return run.talk.refuse(wait.id, .RateLimited) }
+        wait.delayed = delay > 0
+        if !wait.delayed {
+            let request = WebRequest { url: wait.master.clone(), max_bytes: 131_072, class: .Media, brokered: true }
+            wait.ticket = submit_origin(mut runner.rates, o, request)
+            wait.submitted = wait.ticket != std.u64.MAX
+        }
+        if !wait.submitted {
+            run.trailer = .Some(move wait)
+            return
+        }
+    }
+    let .Some(reply) = move PluginWeb.answer(wait.ticket) else {
+        run.trailer = .Some(move wait)
+        return
+    }
+    if !wait.retried && retry_get("GET", reply) {
+        wait.submitted = false
+        wait.retried = true
+        run.trailer = .Some(move wait)
+        return
+    }
+    if reply is .Answer { status, headers, .. } {
+        let pause = retry_seconds(status, headers, std.time.wall_ns() / 1_000_000_000)
+        if pause > 0 {
+            if (try pause_origin(mut runner.rates, app, o, pause, false)).is_err() { return run.talk.refuse(wait.id, .Failed) }
+            return run.talk.refuse(wait.id, .RateLimited)
+        }
+    }
     let answer: HostAnswer = .Refuse(.NotFound)
     if reply is .Answer { status: 200, body, .. } && body.len() <= 131_072 {
         let text = std.text.from_utf8_slice(body) ?? ""
@@ -232,5 +262,4 @@ priv fn poll_trailer(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunn
         .Reply(result) => run.talk.reply(wait.id, result),
         .Refuse(reason) => run.talk.refuse(wait.id, reason),
     }
-    run.trailer = .None
 }

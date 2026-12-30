@@ -73,8 +73,6 @@ pub struct CompareWorker {
     priv child: Option<PluginRun> = .None,
     priv art: Option<PickerWork> = .None,
     priv answer: Option<CompareAnswer> = .None,
-    // The kit's next_request clock, shared by roles and samples, never persisted.
-    priv turns: Map<str, f64> = [],
 }
 
 pub fn CompareWorker.new() -> CompareWorker { CompareWorker {} }
@@ -92,7 +90,7 @@ priv fn compare_year(app: AppRuntime, game: i64) -> str needs { std.sys.Fs, std.
 
 pub fn CompareWorker.cancel(mut c: CompareWorker) needs { PluginChildren, PluginWeb } {
     if c.child is .Some(run) { end_child(run) }
-    if c.art is .Some(p) && p.transfer is .Some(t) { PluginWeb.forget(t.ticket) }
+    if c.art is .Some(p) && p.transfer is .Some(t) && t.submitted { PluginWeb.forget(t.ticket) }
     c.child = .None
     c.art = .None
     c.pending = .None
@@ -118,17 +116,18 @@ priv fn compare_start(app: AppRuntime, req: CompareRequest, now: u64) -> Result<
         let .Ok(raw) = (try game_text(app, req.game_id)) else { return .Err(.Missing) }
         let game = named_game(m, req.game_id, compare_subject(raw))
         let wall = std.time.wall_ns() / 1_000_000_000
-        let params = "{\"job_id\":0,\"request_id\":\"compare-${req.token}\",\"kind\":\"metadata.resolve\",\"now_s\":$wall,\"refresh_eligible\":true$game}"
+        let params = "{\"job_id\":0,\"request_id\":\"compare-${req.token}\",\"kind\":\"metadata.resolve\",\"host_paced\":true,\"now_s\":$wall,\"refresh_eligible\":true$game}"
         start_child(app, m, .Search(step), [playcaddy.plugins.PluginWork { method: "metadata.resolve", params }], now + 30 * SECOND)
     } else { start_search(app, step, m.id, req.token, now) }
     let .Started(run) = move start else { return .Err(.Missing) }
+    run.comparing = true
     .Ok(move run)
 }
 
 // Only the existing passive, grant-checked read paths. In particular never
 // forward kv.set (even the picker's pacing exception) or a job's write calls.
-priv fn compare_call(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, mut answer: CompareAnswer, mut turns: Map<str, f64>,
-    id: jsonrpc.Id, method: str, raw: str) needs { std.sys.Fs, std.sys.Clock, PluginKeys, PluginWeb } fails { AppError } {
+priv fn compare_call(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, mut answer: CompareAnswer,
+    id: jsonrpc.Id, method: str, raw: str) needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     let call = std.json.Cursor.new(raw)
     let pacing = (call.str_or("key", "") ?? "") == "next_request"
     let sample = (call.i64_or("game_id", 0) ?? 0) == answer.request.game_id
@@ -138,14 +137,7 @@ priv fn compare_call(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, 
             run.talk.reply(id, DONE)
         },
         "media.import" if sample => run.talk.reply(id, KEPT),
-        "kv.set" => {
-            if pacing && field_of(call, "value") is .Some(value) {
-                let now = (std.time.wall_ns() / 1_000_000_000).to_f64()
-                let at = value.opt_f64("at") ?? .None
-                if at is .Some(due) && due >= now && due <= now + 86400.0 { turns.insert(run.manifest.id.clone(), due) }
-            }
-            run.talk.reply(id, DONE)
-        },
+        "kv.set" => run.talk.refuse(id, .PermissionDenied),
         "kv.get" if !pacing => run.talk.reply(id, "{\"value\":null}"),
         "jobs.progress" => run.talk.reply(id, DONE),
         "games.query" if !sample => run.talk.refuse(id, .PermissionDenied),
@@ -155,7 +147,7 @@ priv fn compare_call(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, 
 }
 
 priv fn compare_top(app: AppRuntime, mut answer: CompareAnswer, m: playcaddy.model.PluginManifest, result: str) -> Option<PickerWork>
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb } {
+    needs { std.sys.Fs, std.sys.Clock } {
     let req = answer.request
     let session = PickerSession.start(.Single { game_id: req.game_id, role: req.role.clone() }, 1)
     let step = session.current()?
@@ -172,8 +164,9 @@ priv fn compare_top(app: AppRuntime, mut answer: CompareAnswer, m: playcaddy.mod
 
 // Keep the conversation separate from PluginRunner.step: even an unsolicited
 // call from a provider can only reach compare_call, never take_call.
-priv fn compare_step(app: AppRuntime, mut runner: PluginRunner, mut run: PluginRun, mut answer: CompareAnswer, mut turns: Map<str, f64>, mut art: Option<PickerWork>, now: u64) -> bool
+priv fn compare_step(app: AppRuntime, mut runner: PluginRunner, mut run: PluginRun, mut answer: CompareAnswer, mut art: Option<PickerWork>, now: u64) -> bool
     needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys, PluginWeb } fails { AppError } {
+    credit_quota(mut run, now)
     if now >= run.deadline { return false }
     if now >= run.next_check {
         if !plugin_allowed_state(app, run.manifest)? { return false }
@@ -186,7 +179,7 @@ priv fn compare_step(app: AppRuntime, mut runner: PluginRunner, mut run: PluginR
     if bytes.is_empty() { return !PluginChildren.ended(run.child) }
     for event in move run.talk.receive(bytes) {
         match move event {
-            .Call { id, method, params } => compare_call(app, mut run, runner, mut answer, mut turns, id, method, params)?,
+            .Call { id, method, params } => compare_call(app, mut run, runner, mut answer, id, method, params)?,
             .Answer { result, .. } => {
                 if !answer.request.role.is_empty() { art = compare_top(app, mut answer, run.manifest, result) }
                 return false
@@ -214,16 +207,9 @@ pub fn CompareWorker.tick(mut c: CompareWorker, mut app: AppRuntime, mut runner:
     defer { app.read_only = false }
     let now = std.sys.Clock.now()
     if c.answer.is_none() {
-        if !runner.runs.is_empty() || picker_busy(runner) { return .None }
+        if runner.runs.len() >= app.refresh_concurrency() + 1 || picker_busy(runner) { return .None }
         let .Some(req) = move std.mem.take(mut c.pending) else { return .None }
-        let due = c.turns.lookup(req.source) ?? 0.0
-        let wait = due - (std.time.wall_ns() / 1_000_000_000).to_f64()
-        if wait > 0.0 && wait <= 5.0 {
-            c.pending = .Some(move req)
-            return .None
-        }
         let year = if req.header { compare_year(app, req.game_id) } else { "" }
-        if wait > 5.0 { return .Some(CompareAnswer { request: req, year }) }
         match move compare_start(app, req, now) {
             .Err(status) => return .Some(CompareAnswer { request: req, year, status }),
             .Ok(run) => c.child = .Some(move run),
@@ -232,7 +218,7 @@ pub fn CompareWorker.tick(mut c: CompareWorker, mut app: AppRuntime, mut runner:
     }
     let answer = std.mem.take(mut c.answer)?
     if move std.mem.take(mut c.child) is .Some(run) {
-        if compare_step(app, mut runner, mut run, mut answer, mut c.turns, mut c.art, now) ?? false {
+        if compare_step(app, mut runner, mut run, mut answer, mut c.art, now) ?? false {
             c.child = .Some(move run)
             c.answer = .Some(move answer)
             return .None
@@ -240,7 +226,7 @@ pub fn CompareWorker.tick(mut c: CompareWorker, mut app: AppRuntime, mut runner:
         end_child(run)
     }
     if move std.mem.take(mut c.art) is .Some(p) {
-        if runner.preview.is_none() { poll_artwork(mut app, mut runner, mut p) }
+        if runner.preview.is_none() { poll_artwork(mut app, mut runner, mut p, true) }
         if p.transfer.is_some() {
             c.art = .Some(move p)
             c.answer = .Some(move answer)

@@ -1,0 +1,145 @@
+namespace playcaddy.app
+
+priv const MS: u64 = 1_000_000
+priv const MAX_PAUSE_S: i64 = 86_400
+
+/// The profile service owns all turns (including compare and search). Monotonic ns in memory;
+/// only server pauses cross a restart. No database or worker is held while a turn is pending.
+priv struct HostRateLimiter { turns: Map<str, HostTurn> = [] }
+@derive(Copy)
+priv struct HostTurn { next: u64 = 0, pause: u64 = 0, ticket: u64 = 0, interval: u64 = 0 }
+priv struct Origin { plugin: str, host: str, cdn: bool, interval: u64 }
+
+priv fn cdn_host(host: str) -> bool {
+    host is "images.igdb.com" | "shared.akamai.steamstatic.com" | "store.akamai.steamstatic.com" |
+        "shared.fastly.steamstatic.com" | "cdn2.steamgriddb.com" | "images.gog-statics.com" |
+        "images-1.gog-statics.com" | "images-2.gog-statics.com" | "images-3.gog-statics.com" | "images-4.gog-statics.com"
+}
+
+priv fn interval_ms(plugin: str, host: str, fallback: u64) -> u64 {
+    match plugin {
+        "pcgamingwiki-metadata" if host == "www.pcgamingwiki.com" => 2000,
+        "steam-metadata" if host == "store.steampowered.com" => 1500,
+        "steam-metadata" if host == "api.steampowered.com" => 250,
+        "igdb-metadata" if host == "api.igdb.com" => 250,
+        "gog-metadata" if host is "api.gog.com" | "catalog.gog.com" => 1000,
+        _ => fallback,
+    }
+}
+
+priv fn origin(plugin: str, url: str, pace_ms: u64) -> Origin {
+    let host = host_of(url).ascii_lower_str()
+    if host.ends_with(":443") { host = host[..host.len() - 4].clone() }
+    let cdn = cdn_host(host)
+    let interval = if cdn { 0u64 } else { interval_ms(plugin, host, pace_ms) * MS }
+    Origin { plugin: plugin.clone(), host, cdn, interval }
+}
+
+/// Separate host-owned KV namespace: a plugin cannot clear a server pause via kv.set,
+/// and simultaneous cooldowns at different origins survive independently.
+priv fn Origin.key(o: Origin) -> str { "${o.plugin}/http/${if o.cdn { "cdn" } else { "api" }}/${o.host}" }
+
+priv fn saved_pause(mut db: playcaddy.db.Database, o: Origin) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    for owner in [o.key(), o.plugin.clone()] {
+        let row = playcaddy.db.get_plugin_kv(mut db, owner, "next_request") catch { _ => fail AppError.Database }
+        let .Some(value) = row else { continue }
+        let c = std.json.Cursor.new(value.value_json)
+        if !(c.bool_or("asked", false) ?? false) { continue }
+        let host = c.str_or("host", "") ?? ""
+        if (host.is_empty() && o.cdn) || (!host.is_empty() && host != o.host) { continue }
+        let at = c.f64_or("at", 0.0) ?? 0.0
+        let left = at - std.time.wall_ns().to_f64() / 1e9
+        if left > 0.0 && left <= 86400.0 { return std.sys.Clock.now() + std.f64.ceil(left * 1e9).to_u64() }
+    }
+    0
+}
+
+/// The desk may have to wait for RAM. Count pacing from actual worker admission,
+/// not the earlier time at which the profile service joined its queue.
+priv fn observe_start(mut rates: HostRateLimiter, o: Origin) -> bool needs { PluginWeb } {
+    let key = o.key()
+    let .Some(turn) = rates.turns.lookup(key) else { return true }
+    if turn.ticket == 0 { return true }
+    let .Some(started) = PluginWeb.started(turn.ticket) else { return false }
+    turn.next = std.num.max(turn.next, started + turn.interval)
+    turn.ticket = 0
+    rates.turns.insert(key, turn)
+    true
+}
+
+priv fn submit_origin(mut rates: HostRateLimiter, o: Origin, request: WebRequest) -> u64 needs { PluginWeb } {
+    let ticket = PluginWeb.ask(request)
+    let key = o.key()
+    let turn = rates.turns.lookup(key) ?? HostTurn {}
+    if ticket == std.u64.MAX { turn.next = 0 }
+    else if o.interval > 0 {
+        turn.ticket = ticket
+        turn.interval = o.interval
+    }
+    rates.turns.insert(key, turn)
+    ticket
+}
+
+priv fn origin_delay(mut rates: HostRateLimiter, app: AppRuntime, o: Origin, now: u64) -> u64
+    needs { std.sys.Fs, std.sys.Clock, PluginWeb } fails { AppError } {
+    if !observe_start(mut rates, o) { return MS }
+    let key = o.key()
+    let turn = rates.turns.lookup(key) ?? HostTurn {}
+    if !rates.turns.contains(key) && (std.sys.Fs.exists(std.path.join(app.root, "playcaddy.sqlite")) ?? false) {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        turn.pause = saved_pause(mut db, o)?
+    }
+    let due = std.num.max(turn.next, turn.pause)
+    if due <= now { turn.next = now + o.interval }
+    rates.turns.insert(key, turn)
+    if due > now { due - now } else { 0 }
+}
+
+/// Retry-After permits delta-seconds or an IMF-fixdate. Convert the absolute form
+/// once at receipt; subsequent scheduling uses the monotonic clock only.
+priv fn retry_date(value: str, wall_s: i64) -> Option<i64> {
+    let parts = value.split(" ")
+    if parts.len() != 6 || parts[5] != "GMT" { return .None }
+    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m = months.find_index({ name => name == parts[2] })? + 1
+    let month = if m < 10 { "0$m" } else { "$m" }
+    let time = (try std.time.parse_rfc3339("${parts[3]}-$month-${parts[1]}T${parts[4]}Z")).ok()?
+    .Some(std.num.clamp(time.ns / 1_000_000_000 - wall_s, 1, MAX_PAUSE_S))
+}
+
+priv fn retry_seconds(status: u32, headers: Vec<(str, str)>, wall_s: i64) -> i64 {
+    let index = headers.find_index { h => h.0 == "retry-after" }
+    if !(status is 429 | 430 | 431) && !(status == 503 && index.is_some()) { return 0 }
+    if index is .Some(i) {
+        let value = headers[i].1
+        if (try std.num.parse_i64(value)).ok() is .Some(n) && n >= 0 { return std.num.clamp(n, 1, MAX_PAUSE_S) }
+        if retry_date(value, wall_s) is .Some(seconds) { return seconds }
+    }
+    if status is 430 | 431 { 3600 } else { 60 }
+}
+
+priv fn pause_origin(mut rates: HostRateLimiter, app: AppRuntime, o: Origin, seconds: i64, comparing: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let key = o.key()
+    let now = std.sys.Clock.now()
+    let turn = rates.turns.lookup(key) ?? HostTurn {}
+    turn.pause = std.num.max(turn.pause, now + seconds.to_u64() * SECOND)
+    let at = (std.time.wall_ns() + (turn.pause - now).to_i64()).to_f64() / 1e9
+    rates.turns.insert(key.clone(), turn)
+    // Compare temporarily restricts its child to a read-only view of a writable profile.
+    if app.read_only && !comparing { return }
+    let db = repository(app.root, false, false)?
+    defer playcaddy.db.Database.close(move db)
+    let value = "{\"at\":$at,\"asked\":true,\"host\":${std.json.encode(o.host)}}"
+    db.with_transaction({ mut tx: playcaddy.db.Database =>
+        let _ = playcaddy.db.set_plugin_kv(mut tx, key, "next_request", value)?
+        let _ = playcaddy.db.set_plugin_kv(mut tx, o.plugin, "next_request", value)?
+    }) catch { _ => fail AppError.Database }
+}
+
+priv fn credit_quota(mut run: PluginRun, now: u64) {
+    let delayed = (run.web is .Some(wait) && wait.delayed) || (run.trailer is .Some(t) && t.delayed)
+    if (run.paused || delayed) && now > run.seen { run.deadline += now - run.seen }
+    run.seen = now
+}

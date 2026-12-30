@@ -4,17 +4,22 @@ namespace playcaddy.app
 
 priv const MAX_REPLY_BODY: u32 = 4_194_304
 priv const MAX_PICTURE_BYTES: u32 = 16_777_216
-/// The largest thing taken from the web. In memory once, but on Windows twice for a moment: the C side hands
-/// over its buffer by copying. So the peak while it arrives is about 130 MB, and nothing stays afterwards.
 priv const MAX_VIDEO_BYTES: u32 = 67_108_864
 priv const MAX_WEB_MS: i64 = 10_000
 priv const MAX_REDIRECTS: u64 = 3
 priv const MAX_BODY: u64 = 8192
 
+@derive(Copy, Eq)
+pub enum WebClass { Interactive, Api, Media }
+
 /// One request. The address was checked against the manifest. What the app adds for him travels apart from it,
 /// so that the address can be compared and followed without his keys.
 pub struct WebRequest {
     pub url: str,
+    pub class: WebClass = .Api,
+    pub output_file: Option<str> = .None,
+    /// A brokered retry must take a new turn at the origin.
+    pub brokered: bool = false,
     pub method: str = "GET",
     pub accept: str = "",
     pub query: Vec<(str, std.Redacted<str>)> = [],
@@ -40,11 +45,17 @@ pub enum WebReply {
     NoAnswer,
     /// Formatted shim error enum: no headers, body or address.
     Transport(str),
+    Transient(str),
 }
 
 /// The threads that wait for servers. No operation here waits.
 pub service PluginWeb {
+    /// std.u64.MAX means retain the request locally and try admission on a later tick.
     fn ask(request: WebRequest) -> u64;
+    /// Only the live adapter can write a file in the profile service’s filesystem.
+    fn streams() -> bool { false }
+    /// None until a worker claims it. Synchronous adapters need no queue correction.
+    fn started(_ticket: u64) -> Option<u64> { .Some(0) }
     /// None while it is on its way. An answer is given once.
     fn answer(ticket: u64) -> Option<WebReply>;
     fn forget(ticket: u64);
@@ -56,6 +67,8 @@ priv enum WebUse { Text, Media(MediaAsk) }
 
 /// `request` is without his keys; `secrets` are those that went with it, to blank them in the answer.
 priv struct WebWait {
+    outgoing: WebRequest = WebRequest { url: "" },
+    submitted: bool = false, paced: bool = false, delayed: bool = false, retried: bool = false, pace_ms: u64 = 0,
     ticket: u64 = 0, id: jsonrpc.Id, request: WebRequest, wanted: WebUse, redirects: u64 = 0,
     provider: str = "", secrets: Vec<std.Redacted<str>> = [],
     /// This answer brings a token, and whether one has been renewed already for this request.
@@ -65,13 +78,13 @@ priv struct WebWait {
     since: u64 = 0,
 }
 
-priv fn host_of(url: str) -> str { url[8..url.find_from("/", 8) ?? url.len()].clone() }
+priv fn host_of(url: str) -> str { url[8..std.num.min(url.find_from("/", 8) ?? url.len(), url.find_from("?", 8) ?? url.len())].clone() }
 
 priv fn field_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { (try c.opt_field(key)).ok() ?? .None }
 
 /// The refusal that the plugin hears, or none when the request is on its way.
 priv fn begin_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, id: jsonrpc.Id, params: str, wanted: WebUse) -> Option<playcaddy.plugins.Refusal>
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let url = c.str_or("url", "") ?? ""
     if playcaddy.plugins.authorize_https(run.manifest, url).is_none() {
@@ -115,12 +128,13 @@ priv fn begin_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, id:
             }
         }
     }
-    send_web(app, mut run, runner, WebWait { id: id.clone(), request, wanted: wanted.clone(), provider })?
+    let pace_ms = std.num.clamp(c.i64_or("pace_ms", 0) ?? 0, 0, 86_400_000).to_u64()
+    send_web(app, mut run, runner, WebWait { pace_ms, id: id.clone(), request, wanted: wanted.clone(), provider })?
 }
 
 /// Sends what `wait` is about, with his keys if they belong there, or first asks for the token it needs.
 priv fn send_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait: WebWait, unauthorized: bool = false) -> Option<playcaddy.plugins.Refusal>
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     let next = wait.clone()
     let added = if wait.provider.starts_with("auth_session:") {
         let .Some(spec) = session_for_slot(run.manifest, wait.provider, app.keys_changed) else { return .Some(.PermissionDenied) }
@@ -143,17 +157,18 @@ priv fn send_web(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait
     match added {
         .Not(reason) => return .Some(reason),
         .Whole { request, secrets } => {
-            next.ticket = PluginWeb.ask(request)
+            next.outgoing = request.clone()
             next.secrets = secrets.clone()
             next.token = false
         },
         .TokenFirst { request, secrets } => {
-            next.ticket = PluginWeb.ask(request)
+            next.outgoing = request.clone()
             next.secrets = secrets.clone()
             next.token = true
             next.since = app.keys_changed
         },
     }
+    next.submitted = false
     run.web = .Some(next)
     .None
 }
@@ -193,13 +208,86 @@ priv fn refuse_web(app: AppRuntime, mut run: PluginRun, wait: WebWait, reason: p
     run.talk.refuse(wait.id, reason)
 }
 
+priv fn web_class(run: PluginRun, wait: WebWait) -> WebClass {
+    if wait.wanted is .Media(_) && !wait.token && wait.grant.is_none() { return .Media }
+    if run.purpose is .Search(_) || (run.purpose is .Job(j) && (j.priority == .Interactive || j.kind == "action.invoke")) { return .Interactive }
+    .Api
+}
+
+/// Create only verified directories. The shim uses CREATE_NEW; before a successful
+/// response nobody owns the proposed filename and it must not be unlinked.
+priv fn media_temp(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = root.clone()
+    if (try std.sys.Fs.lstat(dir)).ok()?.kind != .Dir { return .None }
+    for component in ["media", ".tmp"] {
+        dir = std.path.join(dir, component)
+        if !(std.sys.Fs.exists(dir) ?? false) && (try std.sys.Fs.create_dir(dir)).is_err() { return .None }
+        if (try std.sys.Fs.lstat(dir)).ok()?.kind != .Dir { return .None }
+    }
+    .Some(std.path.join(dir, "web-${std.time.wall_ns()}-${std.sys.Clock.now()}.part"))
+}
+
+pub fn discard_download(file: Option<str>) needs { std.sys.Fs } {
+    if file is .Some(path) && (try std.sys.Fs.remove(path)) is .Err(e) && e.kind != .NotFound {
+        // A transient sharing violation may clear after the first close.
+        if (try std.sys.Fs.remove(path)).is_err() { return }
+    }
+}
+
+pub fn retry_get(method: str, reply: WebReply) -> bool {
+    if method != "GET" { return false }
+    if reply is .Transient(_) { return true }
+    reply is .Answer { status, headers, .. } && (status is 502 | 503 | 504) && !headers.any({ h => h.0 == "retry-after" })
+}
+
+priv fn submit_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginWeb } {
+    if !(run.web is .Some(w) && !w.submitted) { return }
+    let .Some(wait) = move std.mem.take(mut run.web) else { return }
+    let o = origin(run.manifest.id, wait.outgoing.url, wait.pace_ms)
+    let now = std.sys.Clock.now()
+    let .Ok(delay) = (try origin_delay(mut runner.rates, app, o, now)) else { return refuse_web(app, mut run, wait, .Failed) }
+    if delay > 5 * SECOND {
+        if wait.wanted is .Text && !wait.token && wait.grant.is_none() {
+            run.talk.reply(wait.id, web_text(429, [("retry-after", "${(delay + SECOND - 1) / SECOND}")], []))
+        } else { refuse_web(app, mut run, wait, .RateLimited) }
+        return
+    }
+    if delay > 0 {
+        wait.delayed = true
+        run.web = .Some(move wait)
+        return
+    }
+    wait.delayed = false
+    wait.outgoing.class = web_class(run, wait)
+    wait.outgoing.brokered = true
+    if wait.outgoing.class == .Media && PluginWeb.streams() {
+        wait.outgoing.output_file = media_temp(app.root)
+        if wait.outgoing.output_file.is_none() { return refuse_web(app, mut run, wait, .Failed) }
+    }
+    wait.paced = o.interval > 0
+    wait.ticket = submit_origin(mut runner.rates, o, wait.outgoing)
+    wait.submitted = wait.ticket != std.u64.MAX
+    run.web = .Some(move wait)
+}
+
 /// Takes the answer, if it has arrived, to the plugin or to its place in the library.
 priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
-    let .Some(wait) = std.mem.take(mut run.web) else { return }
-    let .Some(reply) = PluginWeb.answer(wait.ticket) else {
+    submit_web(app, mut run, mut runner)
+    if !(run.web is .Some(w) && w.submitted) { return }
+    let .Some(wait) = move std.mem.take(mut run.web) else { return }
+    if wait.paced { wait.paced = !observe_start(mut runner.rates, origin(run.manifest.id, wait.outgoing.url, wait.pace_ms)) }
+    let .Some(reply) = move PluginWeb.answer(wait.ticket) else {
         run.web = .Some(wait)
         return
     }
+    if !wait.retried && retry_get(wait.outgoing.method, reply) {
+        if reply is .Answer { .. } { discard_download(wait.outgoing.output_file) }
+        wait.submitted = false
+        wait.retried = true
+        run.web = .Some(move wait)
+        return
+    }
+    if reply is .Transient(_) { return refuse_web(app, mut run, wait, .Offline) }
     if reply is .Transport(error) {
         web_event(app, run, wait.wanted, wait.request.url, "Offline error=$error", true)
         return run.talk.refuse(wait.id, .Offline)
@@ -208,6 +296,14 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
     if reply is .TooLarge { return refuse_web(app, mut run, wait, .TooLarge) }
     // Taken apart by moving it: a `match` would copy the whole video.
     let .Answer { status, headers, body } = move reply else { return }
+    defer { discard_download(wait.outgoing.output_file) }
+    let pause = retry_seconds(status, headers, std.time.wall_ns() / 1_000_000_000)
+    if pause > 0 {
+        let o = origin(run.manifest.id, wait.outgoing.url, wait.pace_ms)
+        if (try pause_origin(mut runner.rates, app, o, pause, run.comparing)).is_err() { return refuse_web(app, mut run, wait, .Failed) }
+        headers.retain { h => h.0 != "retry-after" }
+        headers.push(("retry-after", "$pause"))
+    }
     if wait.grant is .Some(step) {
         if take_grant(app, mut run, runner, wait, step, status, body)? is .Some(reason) { refuse_web(app, mut run, wait, reason) }
         return
@@ -241,8 +337,15 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
             run.talk.reply(wait.id, web_text(status, told, if forms.is_empty() { body } else { blanked(body, forms) }))
         },
         .Media(ask) => {
+            let lock = try media_locked(app, ask.game_id, ask.role)
+            if lock.is_err() { return refuse_web(app, mut run, wait, .Failed) }
+            if lock is .Ok(true) {
+                web_event(app, run, wait.wanted, wait.request.url, media_result(KEPT), false)
+                return run.talk.reply(wait.id, KEPT)
+            }
+            if pause > 0 { return refuse_web(app, mut run, wait, .RateLimited) }
             if status != 200 { return refuse_web(app, mut run, wait, match status { 404 | 410 => .NotFound, 429 => .RateLimited, _ => .ServerError }) }
-            match store_media(app, run, mut runner, ask, move body)? {
+            match store_media(app, run, mut runner, ask, move body, wait.outgoing.output_file)? {
                 .Reply(result) => {
                     web_event(app, run, wait.wanted, wait.request.url, media_result(result), false)
                     run.talk.reply(wait.id, result)
@@ -253,17 +356,16 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
     }
 }
 
-priv fn send_grant(mut run: PluginRun, wait: WebWait, request: WebRequest, step: GrantStep) -> Option<playcaddy.plugins.Refusal>
-    needs { PluginWeb } {
+priv fn send_grant(mut run: PluginRun, wait: WebWait, request: WebRequest, step: GrantStep) -> Option<playcaddy.plugins.Refusal> {
     if !allowed_store_request(request) { return .Some(.PermissionDenied) }
-    run.web = .Some(WebWait { ticket: PluginWeb.ask(request), grant: .Some(step.clone()), ..wait.clone() })
+    run.web = .Some(WebWait { outgoing: request.clone(), submitted: false, grant: .Some(step.clone()), ..wait.clone() })
     .None
 }
 
 /// The profile service is the single writer. Check both the slot generation and the exact
 /// sealed file on each completion. Rotation for the same account keeps its run-local slot.
 priv fn take_grant(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait: WebWait, step: GrantStep, status: u32, body: Vec<u8>)
-    -> Option<playcaddy.plugins.Refusal> needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    -> Option<playcaddy.plugins.Refusal> needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     let .Some(spec) = session_for_slot(run.manifest, wait.provider, app.keys_changed) else { return .Some(.PermissionDenied) }
     let .Active { sealed, token, refresh, account, .. } = read_session(app, spec) else { return .Some(.PermissionDenied) }
     if app.read_only || sealed != wait.original { return .Some(.PermissionDenied) }
@@ -300,7 +402,7 @@ priv fn by_token(m: playcaddy.model.PluginManifest, provider: str) -> bool { m.s
 
 /// Keeps the token and sends what was waiting for it.
 priv fn take_token(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, wait: WebWait, status: u32, body: Vec<u8>)
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     // His own values are wrong: the plugin hears what it would hear from the service itself.
     if status is 400 | 401 | 403 {
         if wait.wanted is .Text { run.talk.reply(wait.id, web_text(401, [], [])) } else { refuse_web(app, mut run, wait, .PermissionDenied) }
@@ -316,7 +418,7 @@ priv fn take_token(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner
 
 /// A new address has to be in the manifest too, and what identifies him never goes to another host.
 priv fn follow(app: AppRuntime, mut run: PluginRun, runner: PluginRunner, wait: WebWait, headers: Vec<(str, str)>) -> Option<playcaddy.plugins.Refusal>
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     let .Some(at) = headers.find_index({ h => h.0 == "location" }) else { return .Some(.HostNotAllowed) }
     let next = wait.clone()
     let place = headers[at].1.clone()
@@ -358,7 +460,7 @@ priv fn media_role(role: str) -> bool {
 
 /// `media.import`: from a web address, or from the plugin's own folder. A `media.transform` does not exist yet.
 priv fn import_media(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, w: playcaddy.db.PluginWriter, id: jsonrpc.Id, params: str) -> Option<HostAnswer>
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb, PluginKeys } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
     if !media_role(ask.role) { return .Some(.Refuse(.Unsupported)) }
@@ -405,31 +507,69 @@ priv fn video_extension(body: Vec<u8>) -> Option<str> {
     if body.len() > 4 && body[0..4].to_vec() == [26, 69, 223, 163] { .Some("webm") } else { .None }
 }
 
-priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, move body: Vec<u8>) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let .Job(job) = run.purpose else { return .Refuse(.NotNow) }
-    let (extension, bytes) = if moving(ask.role) {
-        let .Some(ext) = video_extension(body) else { return .Refuse(.BadMedia) }
-        (ext, move body)
-    } else {
-        let .Some(opt) = playcaddy.media.optimize_for_role(ask.role, body, app.optimize_downloaded_media) else { return .Refuse(.BadMedia) }
-        if opt.resized { diag(app.root, "media", "role=${ask.role} resized=${opt.width}x${opt.height}") }
-        (opt.extension, opt.bytes)
+/// Preserve the existing content-addressed naming without loading a video into Blood.
+priv fn staged_video(path: str) -> Option<(str, str, i64)> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)).ok()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = (try std.sys.Fs.stat_fd(fd)).ok()?
+    if stat.kind != .File || stat.len > MAX_VIDEO_BYTES.to_u64() || stat.len == 0 { return .None }
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.new()
+    let offset = 0u64
+    let ext = ""
+    while offset < stat.len {
+        chunk.clear()
+        let n = (try std.sys.Fs.read_at(fd, offset, std.num.min(65_536u64, stat.len - offset), mut chunk)).ok()?
+        if n == 0 { return .None }
+        if offset == 0 { ext = video_extension(chunk.view_of().to_vec())? }
+        hash.update(chunk.view_of())
+        offset += n
     }
+    .Some((ext, std.enc.hex_32(hash.finish())[..24].clone(), stat.len.to_i64()))
+}
+
+priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, move body: Vec<u8>, file: Option<str> = .None) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let .Job(job) = run.purpose else { return .Refuse(.NotNow) }
+    let digest = ""
+    let byte_size = body.len().to_i64()
+    let extension = ""
+    if moving(ask.role) {
+        if file is .Some(path) {
+            let .Some((ext, hash, size)) = staged_video(path) else { return .Refuse(.BadMedia) }
+            extension = ext
+            digest = hash
+            byte_size = size
+        } else {
+            let .Some(ext) = video_extension(body) else { return .Refuse(.BadMedia) }
+            extension = ext
+        }
+    } else {
+        if file is .Some(path) {
+            let .Ok(bytes) = move (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PICTURE_BYTES.to_u64())) else { return .Refuse(.BadMedia) }
+            body = std.bytes.Bytes.into_vec(move bytes)
+        }
+        let .Some(opt) = move playcaddy.media.optimize_for_role(ask.role, body, app.optimize_downloaded_media) else { return .Refuse(.BadMedia) }
+        if opt.resized { diag(app.root, "media", "role=${ask.role} resized=${opt.width}x${opt.height}") }
+        extension = opt.extension
+        body = move opt.bytes
+        byte_size = body.len().to_i64()
+    }
+    if digest.is_empty() { digest = std.enc.hex_32(std.crypto.sha256(body))[..24].clone() }
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
     let game = playcaddy.db.get_game(mut db, ask.game_id) catch { e => {
         let _ = db_problem(app.root, "media.get_game game_id=${ask.game_id}", e)
         return .Refuse(.NotFound)
     } }
-    let byte_size = bytes.len().to_i64()
-    let picture = NewPicture { role: ask.role.clone(), extension, bytes: std.bytes.Bytes.from_vec(move bytes) }
-    let location = picture_location(game.legacy_guid, ask.game_id, picture)
+    let owner = if game.legacy_guid.is_empty() { "game-${ask.game_id}" } else { game.legacy_guid.clone() }
+    let location = "library/$owner/${ask.role}-$digest.$extension"
     let .Ok(path) = (try playcaddy.media.resolve_media(app.root, location)) else { return .Refuse(.Failed) }
     // The name comes from the content, so a file with this name already holds these bytes.
     let made = !(std.sys.Fs.exists(path) ?? false)
     if made {
         let written: Option<bool> = try {
-            playcaddy.media.replace_media_atomic(app.root, location, picture.bytes)?
+            if moving(ask.role) && file is .Some(stage) { playcaddy.media.publish_download(app.root, location, stage)? }
+            else { playcaddy.media.replace_media_atomic(app.root, location, body)? }
             true
         }
         if written.is_none() { return .Refuse(.Failed) }
@@ -458,9 +598,10 @@ priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, a
 }
 
 // A picker transfer never goes through add_keys or inherits lookup headers.
-// One outstanding image per session, on the same two web workers as plugins.
+// One outstanding image per session, using the reserved interactive slot.
 priv struct ArtTransfer {
-    token: u64, apply: bool, url: str, max_bytes: u32, ticket: u64, redirects: u64 = 0,
+    token: u64, apply: bool, url: str, max_bytes: u32, ticket: u64 = 0, redirects: u64 = 0,
+    submitted: bool = false, retried: bool = false, file: Option<str> = .None,
 }
 
 priv fn authorized_art(m: playcaddy.model.PluginManifest, item: ArtCandidate) -> bool {
@@ -469,28 +610,69 @@ priv fn authorized_art(m: playcaddy.model.PluginManifest, item: ArtCandidate) ->
 }
 
 priv fn fetch_artwork(app: AppRuntime, session: PickerSession, token: u64, apply: bool) -> Option<ArtTransfer>
-    needs { std.sys.Fs, std.sys.Clock, PluginWeb } {
+    needs { std.sys.Fs, std.sys.Clock } {
     let item = session.resolve_token(token)?
     let .Ready(m) = installed(app, item.source) else { return .None }
     if !authorized_art(m, item) { return .None }
     let small = !apply && !item.thumb_url.is_empty() && item.thumb_url != item.url
     let url = if small { item.thumb_url } else { item.url }
     let max_bytes = if small { 524288u32 } else { MAX_PICTURE_BYTES }
-    let ticket = PluginWeb.ask(WebRequest { url: url.clone(), max_bytes })
-    .Some(ArtTransfer { token, apply, url, max_bytes, ticket })
+    .Some(ArtTransfer { token, apply, url, max_bytes })
 }
 
-priv fn poll_artwork(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork) needs { std.sys.Fs, std.sys.Clock, PluginWeb } {
-    let .Some(t) = std.mem.take(mut p.transfer) else { return }
-    let .Some(reply) = move PluginWeb.answer(t.ticket) else {
-        p.transfer = .Some(t)
+priv fn poll_artwork(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork, comparing: bool = false) needs { std.sys.Fs, std.sys.Clock, PluginWeb } {
+    let .Some(t) = move std.mem.take(mut p.transfer) else { return }
+    let .Some(item) = p.session.resolve_token(t.token) else {
+        if t.submitted { PluginWeb.forget(t.ticket) }
         return
     }
-    let .Some(item) = p.session.resolve_token(t.token) else { return }
-    let .Some(step) = p.session.current() else { return }
+    let .Some(step) = p.session.current() else {
+        if t.submitted { PluginWeb.forget(t.ticket) }
+        return
+    }
+    let o = origin(item.source, t.url, 0)
+    if !t.submitted {
+        let delay = origin_delay(mut r.rates, app, o, std.sys.Clock.now()) ?? std.u64.MAX
+        if delay > 0 && delay <= 5 * SECOND {
+            p.transfer = .Some(move t)
+            return
+        }
+        if delay == 0 && installed(app, item.source) is .Ready(m) && authorized_art(m, item)
+            && playcaddy.plugins.authorize_https(m, t.url).is_some() {
+            let stream = PluginWeb.streams() && t.max_bytes > MAX_REPLY_BODY
+            if stream { t.file = media_temp(app.root) }
+            if !stream || t.file.is_some() {
+                let request = WebRequest { url: t.url.clone(), max_bytes: t.max_bytes, class: .Interactive, output_file: t.file.clone(), brokered: true }
+                t.ticket = submit_origin(mut r.rates, o, request)
+                t.submitted = t.ticket != std.u64.MAX
+                if !t.submitted {
+                    p.transfer = .Some(move t)
+                    return
+                }
+            }
+        }
+    }
+    if o.interval > 0 { let _ = observe_start(mut r.rates, o) }
+    let reply: Option<WebReply> = if t.submitted { PluginWeb.answer(t.ticket) } else { .Some(WebReply.TooLarge) }
+    let .Some(done) = move reply else {
+        p.transfer = .Some(move t)
+        return
+    }
+    let file: Option<str> = if done is .Answer { .. } { t.file.clone() } else { .None }
+    defer { discard_download(file) }
+    if !t.retried && retry_get("GET", done) {
+        t.submitted = false
+        t.retried = true
+        p.transfer = .Some(move t)
+        return
+    }
     let bytes: Vec<u8> = []
-    if move reply is .Answer { status, headers, body } && installed(app, item.source) is .Ready(m) && authorized_art(m, item)
-        && playcaddy.plugins.authorize_https(m, t.url).is_some() {
+    if move done is .Answer { status, headers, body } && installed(app, item.source) is .Ready(m)
+        && authorized_art(m, item) && playcaddy.plugins.authorize_https(m, t.url).is_some() {
+        let pause = retry_seconds(status, headers, std.time.wall_ns() / 1_000_000_000)
+        if pause > 0 && (try pause_origin(mut r.rates, app, o, pause, comparing)).is_err() {
+            diag(app.root, "http.request", "could not store server pause", true)
+        }
         if status is 301 | 302 | 303 | 307 | 308 && t.redirects < MAX_REDIRECTS {
             for (name, place) in headers {
                 if name != "location" { continue }
@@ -498,12 +680,16 @@ priv fn poll_artwork(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork
                 if playcaddy.plugins.authorize_https(m, url).is_none() { break }
                 t.url = url
                 t.redirects += 1
-                t.ticket = PluginWeb.ask(WebRequest { url: t.url.clone(), max_bytes: t.max_bytes })
+                t.submitted = false
                 p.transfer = .Some(t)
                 return
             }
         }
-        if status == 200 && body.len() <= t.max_bytes.to_u64() { bytes = move body }
+        if status == 200 && body.len() <= t.max_bytes.to_u64() {
+            if file is .Some(path) {
+                if move (try std.sys.Fs.read_regular_bounded_nofollow(path, t.max_bytes.to_u64())) is .Ok(data) { bytes = std.bytes.Bytes.into_vec(move data) }
+            } else { bytes = move body }
+        }
     }
     if !t.apply {
         r.preview = .Some(PickerPreview { token: t.token, role: step.role, bytes })

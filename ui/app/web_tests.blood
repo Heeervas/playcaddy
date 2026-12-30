@@ -4,11 +4,11 @@ priv fn a_page() -> playcaddy.app.WebRequest { playcaddy.app.WebRequest { url: "
 
 @tag("gui_native")
 test "an answer from the web is handed over once" {
-    let jobs = std.sync.Channel.new<WebJob>(8)
+    let jobs = std.sync.Channel.new<u64>(8)
     defer std.sync.Channel.release(move jobs)
     let desk = Shared.new_mutex(WebDesk {})
     defer Shared.release_mutex(move desk)
-    provide { WebDoor(jobs, desk), playcaddy.winshim.PlatformHost.Mock(.Http { status: 200, body_bytes: 3 }) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, WebDoor(jobs, desk), playcaddy.winshim.PlatformHost.Mock(.Http { status: 200, body_bytes: 3 }) } {
         let ticket = playcaddy.app.PluginWeb.ask(a_page())
         assert playcaddy.app.PluginWeb.answer(ticket).is_none()
         jobs.close()
@@ -21,17 +21,100 @@ test "an answer from the web is handed over once" {
 
 @tag("gui_native")
 test "closing the app starts no other request and tells whether one is still with a server" {
-    let jobs = std.sync.Channel.new<WebJob>(8)
+    let jobs = std.sync.Channel.new<u64>(8)
     defer std.sync.Channel.release(move jobs)
     let desk = Shared.new_mutex(WebDesk {})
     defer Shared.release_mutex(move desk)
-    provide { WebDoor(jobs, desk), playcaddy.winshim.PlatformHost.Mock(.Http { status: 200, body_bytes: 3 }) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, WebDoor(jobs, desk), playcaddy.winshim.PlatformHost.Mock(.Http { status: 200, body_bytes: 3 }) } {
         let ticket = playcaddy.app.PluginWeb.ask(a_page())
-        desk.with_mutex { d => d.busy = 1 }
+        desk.with_mutex { d => d.active.push(Flight { ticket: 99, class: .Api, bytes: 0 }) }
         assert close_web(jobs, desk)
         serve_web(jobs, desk)
         assert playcaddy.app.PluginWeb.answer(ticket).is_none()
-        desk.with_mutex { d => d.busy = 0 }
+        desk.with_mutex { d => d.active.clear() }
         assert !close_web(jobs, desk)
+    }
+}
+
+@tag("gui_native")
+test "web: saturated lanes retain pending work, shrink replies, and discard late cancelled files" {
+    let jobs = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move jobs)
+    let desk = Shared.new_mutex(WebDesk {})
+    defer Shared.release_mutex(move desk)
+    provide { std.sys.MemFs, std.sys.Clock.Test, WebDoor(jobs, desk) } {
+        let r = a_page()
+        r.max_bytes = 900_000
+        let first = playcaddy.app.PluginWeb.ask(r)
+        for _ in 0..12 { let _ = playcaddy.app.PluginWeb.ask(r) }
+        playcaddy.app.PluginWeb.forget(first)
+        r.class = .Media
+        r.output_file = .Some("/late")
+        r.max_bytes = 67_108_864
+        let late = playcaddy.app.PluginWeb.ask(r)
+        r.class = .Interactive
+        r.max_bytes = 1024
+        r.output_file = .None
+        let urgent = playcaddy.app.PluginWeb.ask(r)
+        let running = desk.with_mutex { d =>
+            let picked: Vec<WebJob> = []
+            while move claim_web(mut d) is .Some(job) { picked.push(move job) }
+            picked
+        }
+        assert running.len() == 10 && running[0].ticket == urgent && running[1].ticket == late
+        assert desk.with_mutex({ d => d.pending.len() == 4 && d.reserved_bytes <= WEB_BYTES })
+        playcaddy.app.PluginWeb.forget(late)
+        std.sys.Fs.write("/late", [1])?
+        let discard = desk.with_mutex { d => complete_web(mut d, running[1], .Answer { status: 200, headers: [], body: [] }) }
+        playcaddy.app.discard_download(discard)
+        assert !std.sys.Fs.exists("/late")? && playcaddy.app.PluginWeb.answer(late).is_none()
+        let before = desk.with_mutex { d => d.reserved_bytes }
+        let _ = desk.with_mutex { d => complete_web(mut d, running[0], .Answer { status: 200, headers: [], body: [1, 2] }) }
+        assert desk.with_mutex({ d => d.reserved_bytes == before - admission(r) + 2 && d.draining_bytes == 0 })
+        playcaddy.app.PluginWeb.forget(urgent)
+        assert desk.with_mutex({ d => d.reserved_bytes == before - admission(r) })
+    }
+}
+
+test "web: prefetch capacity blocks a second maximum text body until the first shrinks" {
+    let d = WebDesk { pending: [WebJob { ticket: 1, request: a_page() }, WebJob { ticket: 2, request: a_page() }] }
+    let .Some(first) = move claim_web(mut d) else { assert false }
+    assert claim_web(mut d).is_none() && d.pending.len() == 1
+    let _ = complete_web(mut d, first, .Answer { status: 200, headers: [], body: [7] })
+    assert d.reserved_bytes == 1
+    let .Some(second) = move claim_web(mut d) else { assert false }
+    assert second.ticket == 2 && d.reserved_bytes == admission(a_page()) + 1
+    let _ = take_result(mut d, 1)
+    let _ = complete_web(mut d, second, .TooLarge)
+    assert d.reserved_bytes == 0
+}
+
+priv layer ProbeServer(seen: view Mutex<Vec<str>>): playcaddy.winshim.PlatformHost needs { playcaddy.winshim.PlatformHost } {
+    fn http_request(request: playcaddy.winshim.HttpRequest) -> playcaddy.winshim.HttpResponse {
+        let range = request.headers.any { h => h.name == "Range" && h.value.expose() == "bytes=0-0" }
+        seen.with { calls => calls.push("${request.method} $range") }
+        playcaddy.winshim.HttpResponse { status_code: 503, headers: "", body: [] }
+    }
+    ..
+}
+
+@tag("gui_native")
+test "web: Core HEAD and Range reach the shim; only GET retries a 503 once" {
+    let jobs = std.sync.Channel.new<u64>(WEB_WORKERS)
+    defer std.sync.Channel.release(move jobs)
+    let desk = Shared.new_mutex(WebDesk {})
+    defer Shared.release_mutex(move desk)
+    let seen = Mutex.new<Vec<str>>([])
+    defer { let _ = Mutex.into_inner(move seen) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, WebDoor(jobs, desk), playcaddy.winshim.PlatformHost.Mock(.Healthy), ProbeServer(seen) } {
+        for method in ["HEAD", "POST", "GET"] {
+            let request = a_page()
+            request.method = method.clone()
+            if method == "GET" { request.headers = [("Range", std.Redacted.new("bytes=0-0"))] }
+            let _ = playcaddy.app.PluginWeb.ask(request)
+        }
+        jobs.close()
+        serve_web(jobs, desk)
+        assert seen.with({ calls => calls.clone() }) == ["HEAD false", "POST false", "GET true", "GET true"]
     }
 }

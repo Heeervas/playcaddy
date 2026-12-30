@@ -1,0 +1,115 @@
+namespace playcaddy.app
+
+test "rate_limit: API intervals are per provider and origin; CDN does not spend API turns" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, NoWeb } {
+        let rates = HostRateLimiter {}
+        let app = auth_app()?
+        for (plugin, host, ms) in [("steam-metadata", "store.steampowered.com", 1500u64),
+            ("steam-metadata", "api.steampowered.com", 250), ("pcgamingwiki-metadata", "www.pcgamingwiki.com", 2000),
+            ("gog-metadata", "catalog.gog.com", 1000), ("gog-metadata", "api.gog.com", 1000),
+            ("igdb-metadata", "api.igdb.com", 250), ("other", "api.igdb.com", 325)] {
+            let o = origin(plugin, "https://$host/a", 325)
+            assert origin_delay(mut rates, app, o, 0)? == 0
+            assert origin_delay(mut rates, app, origin(plugin, "https://$host?b", 0), ms * MS - 1)? == 1
+            assert origin_delay(mut rates, app, o, ms * MS)? == 0
+        }
+        let cdn = origin("igdb-metadata", "https://images.igdb.com/p", 2000)
+        for _ in 0..10 { assert origin_delay(mut rates, app, cdn, 0)? == 0 }
+    }
+}
+
+@tag("db_native")
+test "rate_limit web: quota waits hold no ticket, credit the deadline, retry once, then honor a persisted pause" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = web_profile()?
+        let run = auth_run()
+        let runner = PluginRunner {}
+        let web = Mutex.new(WebScript { replies: [page(503, [], ""), page(429, [("retry-after", "40")], "")] })
+        defer { let _ = Mutex.into_inner(move web) }
+        let params = "{\"url\":\"$LIBRARY_URL\",\"pace_ms\":1500}"
+        provide { Served(web) } {
+            assert begin_web(app, mut run, runner, .Str("a"), params, .Text)?.is_none()
+            take_web(app, mut run, mut runner)?
+            take_web(app, mut run, mut runner)?
+            assert run.web is .Some(w) && w.delayed && !w.submitted
+            assert web.with({ s => s.sent.len() }) == 1
+            let before = run.deadline
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000_000 })
+            credit_quota(mut run, std.sys.Clock.now())
+            assert run.deadline >= before + 1500 * MS
+            take_web(app, mut run, mut runner)?
+            assert run.web.is_none() && std.text.from_utf8_lossy(run.talk.unsent()).contains("\"retry_after_ms\":40000")
+            {
+                let db = app.database()?
+                defer db.close()
+                let .Some(row) = playcaddy.db.get_plugin_kv(mut db, run.manifest.id, "next_request")? else { fail NotFound {} }
+                assert std.json.Cursor.new(row.value_json).bool_or("asked", false)?
+            }
+            runner = PluginRunner {}
+            run.talk.taken(run.talk.unsent().len())
+            assert begin_web(app, mut run, runner, .Str("b"), params, .Text)?.is_none()
+            take_web(app, mut run, mut runner)?
+            assert run.web.is_none() && std.text.from_utf8_lossy(run.talk.unsent()).contains("\"status_code\":429")
+            assert web.with({ s => s.sent.len() }) == 2
+        }
+    }
+}
+
+test "rate_limit web: transient GET only, never POST, HEAD, oversized or Retry-After" {
+    for method in ["POST", "HEAD", "GET"] {
+        assert retry_get(method, .Transient("network")) == (method == "GET")
+        for status in [502u32, 503, 504] { assert retry_get(method, page(status, [], "")) == (method == "GET") }
+        assert !retry_get(method, page(503, [("retry-after", "3")], ""))
+        assert !retry_get(method, .TooLarge) && !retry_get(method, .Transport("TLS"))
+    }
+    assert retry_seconds(430, [], 0) == 3600 && retry_seconds(431, [], 0) == 3600
+    assert retry_seconds(503, [("retry-after", "9")], 0) == 9 && retry_seconds(503, [], 0) == 0
+    assert retry_seconds(429, [("retry-after", "Thu, 01 Jan 1970 00:01:10 GMT")], 30) == 40
+}
+
+@tag("db_native")
+test "web: Core probes do not widen plugin methods or headers" {
+    for params in [r#"{"url":"https://one.example/","method":"HEAD"}"#,
+        r#"{"url":"https://one.example/","headers":{"Range":"bytes=0-0"}}"#] {
+        let (reply, web) = asked_web(call("http.request", params), WebScript { replies: [] })?
+        assert reply.contains("unsupported") && web.asked.is_empty()
+    }
+}
+
+priv layer StagingWeb: PluginWeb needs { PluginWeb } {
+    fn streams() -> bool { true }
+    ..
+}
+
+@tag("db_native")
+test "web: a staged video is validated, content addressed and atomically published or discarded" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, NoPlaces, OpenProbe } {
+        let app = web_profile()?
+        let runner = PluginRunner.new()
+        for valid in [false, true] {
+            let script = Mutex.new(Script { says: [READY, bring("trailer", "stage-$valid"), WORKED] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let web = Mutex.new(WebScript { slow: 2, replies: [page(200, [], "")] })
+            defer { let _ = Mutex.into_inner(move web) }
+            app.queue_work(playcaddy.jobs.Request { plugin_id: "lootlog", kind: "lootlog.scan", priority: .Interactive })?
+            provide { Scripted(script), Served(web), StagingWeb } {
+                turns(mut app, mut runner, 3)?
+                let .Some(wait) = runner.runs[0].web else { fail NotFound {} }
+                assert wait.submitted && wait.outgoing.class == .Media
+                let .Some(path) = move wait.outgoing.output_file.clone() else { fail NotFound {} }
+                let bytes = if valid { "0000ftyp${std.text.repeat("a", 70000)}" } else { "not an mp4" }
+                std.sys.write_text(path, bytes)?
+                turns(mut app, mut runner, 9)?
+                assert !std.sys.Fs.exists(path)?
+                if valid {
+                    let .Some(change) = runner.take_change() else { fail NotFound {} }
+                    let file = change.pictures[0].2
+                    assert file.ends_with("trailer-${std.enc.hex_32(std.crypto.sha256(bytes))[..24]}.mp4")
+                    assert std.sys.Fs.read_text(file)? == bytes
+                } else {
+                    assert runner.take_change().is_none() && script.with({ s => s.told[2].contains("bad_media") })
+                }
+            }
+        }
+    }
+}

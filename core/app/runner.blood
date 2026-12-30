@@ -48,6 +48,7 @@ priv struct PluginRun {
     /// The providers it has a handle for.
     handles: Vec<str> = [],
     errors: str = "",
+    comparing: bool = false,
     /// The web address whose answer the child is waiting for.
     web: Option<WebWait> = .None,
     trailer: Option<TrailerWait> = .None,
@@ -68,6 +69,7 @@ pub struct PluginChange {
 }
 
 pub struct PluginRunner {
+    priv rates: HostRateLimiter = HostRateLimiter {},
     priv picker: Option<PickerWork> = .None,
     pub picker_events: Vec<PickerEvent> = [],
     pub preview: Option<PickerPreview> = .None,
@@ -139,7 +141,7 @@ pub fn PluginRunner.take_worked(mut r: PluginRunner) -> Vec<(str, i64)> { std.me
 pub fn PluginRunner.take_views(mut r: PluginRunner) -> Vec<PluginView> { std.mem.take(mut r.views) }
 
 /// One step for every child, and the next work if there is room for it.
-pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
+pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner, comparison: bool = false)
     needs { std.sys.Fs, std.sys.Clock, GameHost, Programs, PluginChildren, PluginWeb, PluginKeys, StorePlaces } fails { AppError } {
     if runner.refresh_reply.is_none() && std.mem.take(mut runner.refresh) is .Some(cmd) {
         let reply = try run_refresh_command(mut app, cmd)
@@ -166,7 +168,7 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
         }
     }
     app.restoring = runner.runs.any { run => run.purpose is .Job(job) && restore_job(run.manifest.id, job) }
-    tick_picker(mut app, mut runner, now)
+    if !comparison { tick_picker(mut app, mut runner, now) }
     if problem is .Some(e) { fail e }
     // An explicit choice must reach the editor even while a mixed batch is still running.
     if runner.picked || (runner.stale && now >= runner.next_reload && runner.runs.find_index({ r => !r.ended && r.purpose is .Job(_) }).is_none()) {
@@ -178,7 +180,7 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
     }
     runner.due = now >= runner.look_at
     let limit = app.refresh_concurrency()
-    let max_children = limit + 1
+    let max_children = if comparison { limit } else { limit + 1 }
     if runner.urgent { start_views(app, mut runner, max_children, now) }
     if app.waiting == 0 { runner.waiting = 0 }
     if !app.read_only && app.waiting > 0 && runner.runs.len() < max_children && (now >= runner.next_claim || app.waiting > runner.waiting) {
@@ -205,6 +207,7 @@ pub fn AppRuntime.run_plugins(mut app: AppRuntime, mut runner: PluginRunner)
     }
     let kept: u64 = if app.waiting > 0 && !runner.idle && !runner.runs.any({ r => r.purpose is .Job(_) }) { 1 } else { 0 }
     start_views(app, mut runner, max_children - kept, now)
+    if comparison { return }
     if !app.read_only && !runner.busy() && app.active.is_none() {
         scan_missing_install_sizes(app, mut runner.sizes, now) catch { e => diag(app.root, "storage", "size scan error=$e", true) }
         if runner.next_backup == 0 { runner.next_backup = now + 60 * SECOND }
@@ -233,8 +236,8 @@ priv fn start_views(app: AppRuntime, mut runner: PluginRunner, most: u64, now: u
 
 priv fn end_child(run: PluginRun) needs { PluginChildren, PluginWeb } {
     PluginChildren.close(run.child)
-    if run.web is .Some(wait) { PluginWeb.forget(wait.ticket) }
-    if run.trailer is .Some(wait) { PluginWeb.forget(wait.ticket) }
+    if run.web is .Some(wait) && wait.submitted { PluginWeb.forget(wait.ticket) }
+    if run.trailer is .Some(wait) && wait.submitted { PluginWeb.forget(wait.ticket) }
 }
 
 /// Ends every child now and gives its job back to the queue.
@@ -456,12 +459,12 @@ priv fn named_game(manifest: playcaddy.model.PluginManifest, game_id: i64, game:
 /// What the child is asked to do. Every request carries the job, the time, and the game it is about.
 priv fn work_for(app: AppRuntime, manifest: playcaddy.model.PluginManifest, job: playcaddy.model.JobRecord) -> playcaddy.plugins.PluginWork needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let wall = std.time.wall_ns() / 1_000_000_000
-    let params = "{\"job_id\":${job.id},\"request_id\":\"job-${job.id}\",\"now_s\":$wall,\"kind\":${std.json.encode(job.kind)}"
+    let params = "{\"job_id\":${job.id},\"request_id\":\"job-${job.id}\",\"host_paced\":true,\"now_s\":$wall,\"kind\":${std.json.encode(job.kind)}"
     let body = std.json.Cursor.new(job.payload_json)
     // Started by the app itself; any other kind is one the plugin queued.
     let told = tells_of_game(job.kind)
     let own = told || job.kind is "action.invoke" | "library.sync" | "metadata.resolve"
-    let taken: Vec<str> = ["job_id", "request_id", "now_s", "kind", "payload"]
+    let taken: Vec<str> = ["job_id", "request_id", "host_paced", "now_s", "kind", "payload"]
     if own && field_of(body, "refresh_batch").is_some() {
         // Coordinator and Activity data are private to the host.
         for name in ["refresh_batch", "label", "completed", "total"] { taken.push(name.clone()) }
@@ -494,8 +497,7 @@ priv fn work_for(app: AppRuntime, manifest: playcaddy.model.PluginManifest, job:
 /// Moves the bytes that are ready and answers what the child asked. False once it can be closed.
 priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, now: u64) -> bool
     needs { std.sys.Fs, std.sys.Clock, GameHost, Programs, PluginChildren, PluginWeb, PluginKeys, StorePlaces } fails { AppError } {
-    if run.paused { run.deadline += now - run.seen }
-    run.seen = now
+    credit_quota(mut run, now)
     if run.ended {
         send_ready(mut run)
         return now < run.deadline && !PluginChildren.ended(run.child)
@@ -509,24 +511,7 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
     if now >= run.deadline { return fail_run(mut app, mut run, mut runner, "Tardó demasiado")? }
     let pictures = runner.pictures.len()
     if run.trailer.is_some() { poll_trailer(app, mut run, mut runner) }
-    if run.web is .Some(wait) && wait.wanted is .Media(ask) {
-        // Check the live lock only on completion, never on a 2 ms poll.
-        if move PluginWeb.answer(wait.ticket) is .Some(reply) {
-            let lock = try media_locked(app, ask.game_id, ask.role)
-            if lock.is_err() {
-                run.talk.refuse(wait.id, .Failed)
-                run.web = .None
-            } else if lock is .Ok(true) {
-                web_event(app, run, wait.wanted, wait.request.url, media_result(KEPT), false)
-                run.talk.reply(wait.id, KEPT)
-                run.web = .None
-            } else {
-                let ready: Mutex<Option<WebReply>> = Mutex.new(.Some(move reply))
-                defer { let _ = Mutex.into_inner(move ready) }
-                provide { MediaCompletion(ready) } { take_web(app, mut run, mut runner)? }
-            }
-        }
-    } else { take_web(app, mut run, mut runner)? }
+    take_web(app, mut run, mut runner)?
     if runner.pictures.len() > pictures { run.refreshed = true }
     // Read first whether it has ended, so that its last words are never lost.
     let ended = PluginChildren.ended(run.child)
@@ -539,7 +524,10 @@ priv fn AppRuntime.step(mut app: AppRuntime, mut run: PluginRun, mut runner: Plu
         if bytes.is_empty() { break }
         for event in move run.talk.receive(bytes) {
             match move event {
-                .Call { id, method, params } => take_call(mut app, mut run, mut runner, id, method, move params)?,
+                .Call { id, method, params } => {
+                    take_call(mut app, mut run, mut runner, id, method, move params)?
+                    submit_web(app, mut run, mut runner)
+                },
                 .Refused { method, reason, web } => {
                     if method is "http.request" | "media.import" { web_call_event(app, run, method, web.expose(), .Refuse(reason)) }
                     else { diag(app.root, "rpc", "plugin_id=${run.manifest.id} method=$method error=$reason", true) }
@@ -608,7 +596,7 @@ priv fn job_writer(app: AppRuntime, run: PluginRun, job: playcaddy.model.JobReco
 }
 
 priv fn take_call(mut app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner, id: jsonrpc.Id, method: str, move raw: str)
-    needs { std.sys.Fs, std.sys.Clock, GameHost, Programs, PluginWeb, PluginKeys, StorePlaces } fails { AppError } {
+    needs { std.sys.Fs, std.sys.Clock, GameHost, Programs, PluginKeys, StorePlaces } fails { AppError } {
     if run.purpose is .Search(_) {
         return search_call(app, mut run, runner, id, method, raw)?
     }
@@ -836,13 +824,6 @@ priv fn outcome_of(result: str, run: PluginRun) -> playcaddy.jobs.Outcome {
     }
     let said = plain_line(c.str_or("error", "") ?? "")
     .Failure(explained(if said.is_empty() { "No se pudo hacer" } else { "No se pudo hacer: $said" }, run))
-}
-
-// Forward redirect requests and cancellations to the real broker. Transfer
-// the answer once without cloning a potentially 64 MiB response body.
-priv layer MediaCompletion(ready: view Mutex<Option<WebReply>>): PluginWeb needs { PluginWeb } {
-    fn answer(_ticket: u64) -> Option<WebReply> { ready.with { value => std.mem.take(mut value) } }
-    ..
 }
 
 priv fn media_locked(app: AppRuntime, game_id: i64, role: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {

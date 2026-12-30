@@ -1,77 +1,170 @@
 namespace playcaddy.gui
 
-/// Two transport threads share requests from the plugin lanes. The library never blocks:
-/// what a plugin no longer needs is dropped when it arrives.
-priv struct WebDesk { next: u64 = 1, wanted: Vec<u64> = [], done: Vec<(u64, playcaddy.app.WebReply)> = [],
-    /// Requests that are with a server now, and whether any more may start.
-    busy: u64 = 0, closing: bool = false }
+priv const WEB_WORKERS: u64 = 11
+priv const WEB_BYTES: u64 = 16_777_216
+priv const WEB_BACKLOG: u64 = 64
 
 priv struct WebJob { ticket: u64, request: playcaddy.app.WebRequest }
+priv struct WebResult { ticket: u64, started: u64 = 0, reply: playcaddy.app.WebReply, file: Option<str> }
+@derive(Copy)
+priv struct Flight { ticket: u64, started: u64 = 0, class: playcaddy.app.WebClass, bytes: u64, forgotten: bool = false }
+priv struct WebDesk {
+    next: u64 = 1, pending: Vec<WebJob> = [], active: Vec<Flight> = [], done: Vec<WebResult> = [],
+    reserved_bytes: u64 = 0, draining_bytes: u64 = 0, closing: bool = false,
+}
 
-priv layer WebDoor(jobs: view std.sync.Channel<WebJob>, desk: view Shared<Mutex<WebDesk>>): playcaddy.app.PluginWeb {
+priv fn admission(r: playcaddy.app.WebRequest) -> u64 {
+    // Include both the shim and Blood copies, plus a chunk and space for headers.
+    if r.output_file.is_some() { 262_144 } else { 2 * r.max_bytes.to_u64() + 131_072 }
+}
+
+priv fn reply_bytes(reply: playcaddy.app.WebReply) -> u64 {
+    if reply is .Answer { body, .. } { body.len() } else { 0 }
+}
+
+/// The channel carries wakeups only. Coalescing notifications never loses a job.
+priv fn wake_web(jobs: std.sync.Channel<u64>) { let _ = jobs.try_send(1) }
+
+priv fn take_result(mut d: WebDesk, ticket: u64) -> Option<WebResult> {
+    let i = d.done.find_index({ r => r.ticket == ticket })?
+    let .Ok(result) = move (try d.done.swap_remove(i)) else { return .None }
+    d.reserved_bytes -= reply_bytes(result.reply)
+    .Some(move result)
+}
+
+priv layer WebDoor(jobs: view std.sync.Channel<u64>, desk: view Shared<Mutex<WebDesk>>): playcaddy.app.PluginWeb needs { std.sys.Fs } {
     fn ask(request: playcaddy.app.WebRequest) -> u64 {
         let ticket = desk.with_mutex { d =>
+            if d.closing { return 0u64 }
+            // One outstanding call per plugin, picker and updater. Even a synthetic
+            // producer beyond that bound retains ownership until a later turn.
+            if d.pending.len() + d.done.len() + d.active.len() >= WEB_BACKLOG { return std.u64.MAX }
             d.next += 1
-            d.wanted.push(d.next)
+            if admission(request) > WEB_BYTES {
+                d.done.push(WebResult { ticket: d.next, reply: .TooLarge, file: .None })
+            } else { d.pending.push(WebJob { ticket: d.next, request: request.clone() }) }
             d.next
         }
-        if jobs.try_send(WebJob { ticket, request: request.clone() }) is .Err(_) { desk.with_mutex { d => d.done.push((ticket, .NoAnswer)) } }
+        wake_web(jobs)
         ticket
     }
-    fn answer(ticket: u64) -> Option<playcaddy.app.WebReply> {
+    fn streams() -> bool { std.os.windows() }
+    fn started(ticket: u64) -> Option<u64> {
         desk.with_mutex { d =>
-            let .Some(i) = d.done.find_index({ r => r.0 == ticket }) else { return .None }
-            d.wanted.retain { t => t != ticket }
-            // Moved, never copied: a video has tens of megabytes.
-            let .Ok((_, reply)) = move (try d.done.remove(i)) else { return .None }
-            .Some(move reply)
+            for f in d.active { if f.ticket == ticket { return .Some(f.started) } }
+            for r in d.done { if r.ticket == ticket { return .Some(r.started) } }
+            if d.pending.any({ j => j.ticket == ticket }) { return .None }
+            .Some(0)
         }
     }
+    fn answer(ticket: u64) -> Option<playcaddy.app.WebReply> {
+        if ticket == 0 { return .Some(.NoAnswer) }
+        let result = desk.with_mutex({ d => take_result(mut d, ticket) })?
+        wake_web(jobs)
+        .Some(move result.reply)
+    }
     fn forget(ticket: u64) {
-        desk.with_mutex { d =>
-            d.wanted.retain { t => t != ticket }
-            d.done.retain { r => r.0 != ticket }
+        let result = desk.with_mutex { d =>
+            d.pending.retain { j => j.ticket != ticket }
+            for f in mut d.active {
+                if f.ticket == ticket && !f.forgotten {
+                    f.forgotten = true
+                    // Ticket released now; the synchronous buffer is still physically live.
+                    d.reserved_bytes -= f.bytes
+                    d.draining_bytes += f.bytes
+                }
+            }
+            take_result(mut d, ticket)
         }
+        if result is .Some(done) { playcaddy.app.discard_download(done.file) }
+        wake_web(jobs)
     }
 }
 
+priv fn claim_web(mut d: WebDesk, started: u64 = 0) -> Option<WebJob> {
+    if d.closing { return .None }
+    for class in [playcaddy.app.WebClass.Interactive, .Media, .Api] {
+        let limit: u64 = match class { .Interactive => 1, .Media => 2, .Api => 8 }
+        let used = 0u64
+        for f in d.active { if f.class == class { used += 1 } }
+        if used >= limit { continue }
+        let .Some(i) = d.pending.find_index({ j => j.request.class == class }) else { continue }
+        let bytes = admission(d.pending[i].request)
+        if d.reserved_bytes + d.draining_bytes + bytes > WEB_BYTES {
+            // Don't let a stream of cheap requests starve an interactive reader.
+            if class == .Interactive { return .None }
+            continue
+        }
+        let .Ok(job) = move (try d.pending.remove(i)) else { return .None }
+        d.reserved_bytes += bytes
+        d.active.push(Flight { ticket: job.ticket, class, bytes, started })
+        return .Some(move job)
+    }
+    .None
+}
+
+/// Returns a stale staged path for disposal outside the lock. Only a successful
+/// shim response transfers file ownership; errors can include CREATE_NEW collisions.
+priv fn complete_web(mut d: WebDesk, job: WebJob, move reply: playcaddy.app.WebReply) -> Option<str> {
+    let i = d.active.find_index({ f => f.ticket == job.ticket })?
+    let flight = (try d.active.swap_remove(i)).ok()?
+    if flight.forgotten { d.draining_bytes -= flight.bytes } else { d.reserved_bytes -= flight.bytes }
+    let file: Option<str> = if reply is .Answer { .. } { job.request.output_file.clone() } else { .None }
+    if flight.forgotten || d.closing { return file }
+    d.reserved_bytes += reply_bytes(reply)
+    d.done.push(WebResult { ticket: job.ticket, started: flight.started, reply: move reply, file })
+    .None
+}
+
 /// The background service with the web at hand. The layer is made here, in the thread that uses it.
-priv fn serve_with_web(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>, art_work: std.sync.Channel<ArtJob>, discord_slot: Shared<Mutex<playcaddy.app.DiscordSlot>>)
+priv fn serve_with_web(work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>, jobs: std.sync.Channel<u64>, desk: Shared<Mutex<WebDesk>>, art_work: std.sync.Channel<ArtJob>, discord_slot: Shared<Mutex<playcaddy.app.DiscordSlot>>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost, playcaddy.app.Programs, playcaddy.app.DiscordIpc, playcaddy.app.PluginChildren, playcaddy.app.LinkHost, playcaddy.app.PluginKeys, playcaddy.app.StorePlaces } {
     provide { WebDoor(jobs, desk) } { serve_windows(work, updates, art_work, discord_slot) }
 }
 
-priv fn serve_web_here(jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>) needs { playcaddy.winhost.Bridge } {
-    if std.os.target() is .Windows {
-        provide { playcaddy.winhost.Windows } { serve_web(jobs, desk) }
+priv fn serve_web_here(jobs: std.sync.Channel<u64>, desk: Shared<Mutex<WebDesk>>) needs { playcaddy.winhost.Bridge, std.sys.Fs, std.sys.Clock } {
+    provide { playcaddy.winhost.Windows } { serve_web(jobs, desk) }
+}
+
+priv fn serve_web(jobs: std.sync.Channel<u64>, desk: Shared<Mutex<WebDesk>>) needs { playcaddy.winshim.PlatformHost, std.sys.Fs, std.sys.Clock } {
+    while (try jobs.recv()).is_ok() {
+        let .Some(job) = move desk.with_mutex({ d => claim_web(mut d, std.sys.Clock.now()) }) else { continue }
+        // One release can unblock more than one waiter.
+        wake_web(jobs)
+        if job.request.output_file is .Some(path) { job.request.output_file = .Some(resolve_win_path(path)) }
+        let ready: Option<playcaddy.app.WebReply> = .Some(fetch_job(desk, job))
+        let discard: Option<str> = desk.with_mutex { d =>
+            let .Some(answer) = move std.mem.take(mut ready) else { return .None }
+            complete_web(mut d, job, move answer)
+        }
+        playcaddy.app.discard_download(discard)
+        wake_web(jobs)
     }
 }
 
-priv fn serve_web(jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>) needs { playcaddy.winshim.PlatformHost } {
-    while (try jobs.recv()).ok() is .Some(job) {
-        let begun = desk.with_mutex { d =>
-            let go = !d.closing && d.wanted.contains(job.ticket)
-            if go { d.busy += 1 }
-            go
+priv fn fetch_job(desk: Shared<Mutex<WebDesk>>, job: WebJob) -> playcaddy.app.WebReply
+    needs { playcaddy.winshim.PlatformHost, std.sys.Fs } {
+    {
+        let reply = fetch(job.request)
+        if job.request.brokered || !playcaddy.app.retry_get(job.request.method, reply) { return move reply }
+        if !desk.with_mutex({ d => !d.closing && d.active.any({ f => f.ticket == job.ticket && !f.forgotten }) }) {
+            return move reply
         }
-        if !begun { continue }
-        let reply: Option<playcaddy.app.WebReply> = .Some(fetch(job.request))
-        desk.with_mutex { d =>
-            d.busy -= 1
-            let arrived = std.mem.take(mut reply)
-            if d.wanted.contains(job.ticket) && move arrived is .Some(answer) { d.done.push((job.ticket, move answer)) }
-        }
+        if reply is .Answer { .. } { playcaddy.app.discard_download(job.request.output_file) }
     }
+    // Drop the first body before spending this same reservation a second time.
+    fetch(job.request)
 }
 
-/// Lets no other request start and says whether one is still with a server. WinHTTP cannot be told to give
-/// up a request from another thread, so whoever closes the app then ends the process instead of waiting.
-priv fn close_web(jobs: std.sync.Channel<WebJob>, desk: Shared<Mutex<WebDesk>>) -> bool {
-    let busy = desk.with_mutex { d =>
+priv fn close_web(jobs: std.sync.Channel<u64>, desk: Shared<Mutex<WebDesk>>) -> bool needs { std.sys.Fs } {
+    let (busy, results) = desk.with_mutex { d =>
         d.closing = true
-        d.busy > 0
+        d.pending.clear()
+        for r in d.done { d.reserved_bytes -= reply_bytes(r.reply) }
+        (!d.active.is_empty(), std.mem.take(mut d.done))
     }
     jobs.close()
+    for result in results { playcaddy.app.discard_download(result.file) }
     busy
 }
 
@@ -80,11 +173,12 @@ priv fn fetch(r: playcaddy.app.WebRequest) -> playcaddy.app.WebReply needs { pla
     if !r.accept.is_empty() { headers.push(playcaddy.winshim.HttpHeader { name: "Accept", value: std.Redacted.new(r.accept.clone()) }) }
     if !r.kind.is_empty() { headers.push(playcaddy.winshim.HttpHeader { name: "Content-Type", value: std.Redacted.new(r.kind.clone()) }) }
     for (name, value) in r.headers { headers.push(playcaddy.winshim.HttpHeader { name: name.clone(), value: value.clone() }) }
-    let asked = try playcaddy.winshim.https_request(playcaddy.winshim.HttpRequest { method: r.method.clone(), url: r.address().expose().to_owned(), headers, body: std.bytes.of_str(r.body.expose()), timeout_ms: r.timeout_ms, max_response_bytes: r.max_bytes })
+    let asked = try playcaddy.winshim.https_request(playcaddy.winshim.HttpRequest { method: r.method.clone(), url: r.address().expose().to_owned(), headers, body: std.bytes.of_str(r.body.expose()), timeout_ms: r.timeout_ms, max_response_bytes: r.max_bytes, output_file: r.output_file.clone() })
     if asked is .Err(e) {
+        if e is .Host(h) && h.status is .Network | .Timeout { return .Transient("$e") }
         return if e is .Contract(.ResponseTooLarge) || (e is .Host(h) && h.status == .TooLarge) { .TooLarge } else { .Transport("$e") }
     }
-    let .Ok(response) = move asked else { return .NoAnswer }
+    let .Ok(response) = move asked else { return .Transport("invalid response") }
     let headers = told_headers(response)
     .Answer { status: response.status_code, headers, body: std.mem.take(mut response.body) }
 }

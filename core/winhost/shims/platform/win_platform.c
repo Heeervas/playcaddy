@@ -15,7 +15,10 @@
 #define HTTP_DEFAULT_TIMEOUT_MS 30000u
 #define HTTP_DEFAULT_MAX_BYTES (16u * 1024u * 1024u)
 #define HTTP_INITIAL_CAPACITY (16u * 1024u)
-#define HTTP_READ_CHUNK (1024u * 1024u)
+#define HTTP_READ_CHUNK (64u * 1024u)
+#ifndef WINHTTP_OPTION_RESOLUTION_HOSTNAME
+#define WINHTTP_OPTION_RESOLUTION_HOSTNAME 165 /* SDK 19041 predates 21H1. */
+#endif
 
 /* One hidden desktop per process: Windows can refuse to open one that another process made. */
 #define WORKER_DESKTOP_NAME_SIZE 40
@@ -181,6 +184,11 @@ typedef struct http_call {
     HINTERNET connection;
     HINTERNET request;
     ULONGLONG deadline;
+    bool public_only;
+    wchar_t numeric[NI_MAXHOST];
+    DWORD_PTR id;
+    volatile LONG denied;
+    struct http_call *next;
 } http_call;
 
 static pc_status http_fail(uint32_t *os_error)
@@ -228,7 +236,8 @@ static bool http_method_is_valid(const char *method)
 
 static bool http_options_are_valid(const pc_http_options *options)
 {
-    if (options->url == NULL || options->timeout_ms > INT32_MAX) {
+    if (options->url == NULL || options->timeout_ms > INT32_MAX ||
+        (options->user_agent && strpbrk(options->user_agent, "\r\n"))) {
         return false;
     }
     if (options->method != NULL && !http_method_is_valid(options->method)) {
@@ -255,7 +264,10 @@ static bool ipv4_is_private(const uint8_t *a)
            (a[0] == 100 && (a[1] & 0xC0) == 64) || /* 100.64.0.0/10, carrier-grade NAT */
            (a[0] == 169 && a[1] == 254) ||         /* 169.254.0.0/16, link-local */
            (a[0] == 172 && (a[1] & 0xF0) == 16) || /* 172.16.0.0/12 */
-           (a[0] == 192 && a[1] == 168);           /* 192.168.0.0/16 */
+           (a[0] == 192 && (a[1] == 168 || (a[1] == 0 && (a[2] == 0 || a[2] == 2)) ||
+                            (a[1] == 88 && a[2] == 99))) ||
+           (a[0] == 198 && (a[1] == 18 || a[1] == 19 || (a[1] == 51 && a[2] == 100))) ||
+           (a[0] == 203 && a[1] == 0 && a[2] == 113);
 }
 
 static bool ipv6_is_private(const uint8_t *a)
@@ -271,9 +283,9 @@ static bool ipv6_is_private(const uint8_t *a)
     if (a[0] == 0x20 && a[1] == 0x02) { /* 2002::/16 (6to4) carries it after the prefix. */
         return ipv4_is_private(a + 2);
     }
-    return (a[0] & 0xFE) == 0xFC ||                /* fc00::/7, unique local */
-           (a[0] == 0xFE && (a[1] & 0x80) != 0) || /* fe80::/10 and the old fec0::/10 */
-           a[0] == 0xFF;                           /* ff00::/8, multicast */
+    return (a[0] & 0xE0) != 0x20 || /* outside global unicast 2000::/3 */
+           (a[0] == 0x20 && a[1] == 1 && (a[2] < 2 || (a[2] == 13 && a[3] == 184))) ||
+           (a[0] == 0x3f && a[1] == 0xff && (a[2] & 0xf0) == 0); /* 3fff::/20 documentation */
 }
 
 static bool address_is_private(const struct sockaddr *address)
@@ -289,83 +301,219 @@ static bool address_is_private(const struct sockaddr *address)
     return true;
 }
 
-/* One private address is enough to refuse: WinHTTP may connect to any address of the host. */
-static pc_status http_check_host_is_public(const wchar_t *host, uint32_t *os_error)
+static SRWLOCK http_lock = SRWLOCK_INIT;
+static INIT_ONCE http_once = INIT_ONCE_STATIC_INIT;
+static HINTERNET http_session;
+static http_call *http_active;
+static DWORD_PTR http_serial;
+
+static BOOL CALLBACK http_init(PINIT_ONCE once, PVOID param, PVOID *context)
 {
-    /* URLs write IPv6 literals as [::1], but the resolver expects them without brackets. */
+    (void)once;
+    (void)param;
+    (void)context;
+    HINTERNET session = WinHttpOpen(NULL, WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        return FALSE;
+    }
+    DWORD compression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+    DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
+    if (!WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &compression, sizeof(compression)) ||
+        !WinHttpSetOption(session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof(protocols))) {
+        DWORD error = GetLastError();
+        WinHttpCloseHandle(session);
+        SetLastError(error);
+        return FALSE;
+    }
+    http_session = session;
+    return TRUE;
+}
+
+/* Membership is the session reference. Callback context is a serial, never a stack pointer:
+ * unregistering alone doesn't synchronize with a callback that was already dispatched. */
+static pc_status http_open_session(http_call *call, const pc_http_options *options,
+                                   uint32_t *os_error)
+{
+    call->public_only = !options->allow_private_addresses;
+    call->deadline = GetTickCount64() + (options->timeout_ms ? options->timeout_ms : HTTP_DEFAULT_TIMEOUT_MS);
+    AcquireSRWLockExclusive(&http_lock);
+    if (!InitOnceExecuteOnce(&http_once, http_init, NULL, NULL)) {
+        pc_status status = http_fail(os_error);
+        ReleaseSRWLockExclusive(&http_lock);
+        return status;
+    }
+    call->session = http_session;
+    call->id = ++http_serial;
+    call->next = http_active;
+    http_active = call;
+    ReleaseSRWLockExclusive(&http_lock);
+    return PC_OK;
+}
+
+void pc_http_shutdown(void)
+{
+    HINTERNET idle = NULL;
+    AcquireSRWLockExclusive(&http_lock);
+    if (!http_active && http_session) {
+        idle = http_session;
+        http_session = NULL;
+        InitOnceInitialize(&http_once);
+    }
+    ReleaseSRWLockExclusive(&http_lock);
+    if (idle) {
+        WinHttpCloseHandle(idle);
+    }
+}
+
+static pc_status http_remaining(http_call *call, uint32_t *os_error)
+{
+    ULONGLONG now = GetTickCount64();
+    if (InterlockedCompareExchange(&call->denied, 0, 0)) {
+        return PC_ERR_DENIED;
+    }
+    if (now >= call->deadline) {
+        return PC_ERR_TIMEOUT;
+    }
+    int ms = (int)(call->deadline - now);
+    return WinHttpSetTimeouts(call->request, ms, ms, ms, ms) ? PC_OK : http_fail(os_error);
+}
+
+/* Check the entire answer, then pin one address without changing SNI, Host or certificate checks. */
+static pc_status http_check_host_is_public(http_call *call, const wchar_t *host, uint32_t *os_error)
+{
     wchar_t name[NI_MAXHOST];
     size_t length = wcslen(host);
     if (length >= 2 && host[0] == L'[' && host[length - 1] == L']') {
         host++;
         length -= 2;
     }
-    if (length == 0 || length >= NI_MAXHOST) {
+    if (!length || length >= NI_MAXHOST) {
         return PC_ERR_INVALID_ARG;
     }
     memcpy(name, host, length * sizeof(*name));
     name[length] = L'\0';
 
+    /* Literal IP addresses need no DNS lookup at all. */
+    uint8_t literal[16];
+    if (InetPtonW(AF_INET, name, literal) == 1) {
+        if (ipv4_is_private(literal)) {
+            return PC_ERR_DENIED;
+        }
+        return SUCCEEDED(StringCchCopyW(call->numeric, ARRAYSIZE(call->numeric), name))
+                   ? PC_OK
+                   : PC_ERR_INVALID_ARG;
+    }
+    if (InetPtonW(AF_INET6, name, literal) == 1) {
+        if (ipv6_is_private(literal)) {
+            return PC_ERR_DENIED;
+        }
+        return SUCCEEDED(StringCchCopyW(call->numeric, ARRAYSIZE(call->numeric), name))
+                   ? PC_OK
+                   : PC_ERR_INVALID_ARG;
+    }
+    /* Localhost names are always private even if NS_DNS would skip the hosts file. */
+    if (_wcsicmp(name, L"localhost") == 0 ||
+        (length > 10 && _wcsicmp(name + length - 10, L".localhost") == 0)) {
+        return PC_ERR_DENIED;
+    }
+
     WSADATA winsock;
     int error = WSAStartup(MAKEWORD(2, 2), &winsock);
-    if (error != 0) {
+    if (error) {
         return fail_with(os_error, (DWORD)error);
     }
-    pc_status status = PC_OK;
-    ADDRINFOW hints = {0};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    ADDRINFOW *addresses = NULL;
-    error = GetAddrInfoW(name, NULL, &hints, &addresses);
-    if (error != 0) {
-        pc_internal_set_error(os_error, (uint32_t)error);
-        status = PC_ERR_NETWORK;
-    } else {
-        for (const ADDRINFOW *entry = addresses; entry != NULL; entry = entry->ai_next) {
-            if (address_is_private(entry->ai_addr)) {
-                status = PC_ERR_DENIED;
-                break;
+    pc_status status = PC_ERR_TIMEOUT;
+    ULONGLONG now = GetTickCount64();
+    if (now < call->deadline) {
+        ULONGLONG left_ms = call->deadline - now;
+        if (left_ms > 300000) {
+            left_ms = 300000;
+        }
+        LONG left = (LONG)left_ms;
+        struct timeval timeout = {left / 1000, (left % 1000) * 1000};
+        ADDRINFOEXW hints = {0};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        ADDRINFOEXW *addresses = NULL;
+        HANDLE done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!done) {
+            status = fail_with(os_error, GetLastError());
+        } else {
+            OVERLAPPED overlapped = {0};
+            overlapped.hEvent = done;
+            HANDLE cancel = NULL;
+            error = GetAddrInfoExW(name, NULL, NS_DNS, NULL, &hints, &addresses, &timeout,
+                                   &overlapped, NULL, &cancel);
+            if (error == WSA_IO_PENDING) {
+                DWORD waited = WaitForSingleObject(done, (DWORD)left_ms);
+                if (waited == WAIT_OBJECT_0) {
+                    error = GetAddrInfoExOverlappedResult(&overlapped);
+                } else {
+                    if (cancel) {
+                        GetAddrInfoExCancel(&cancel);
+                    }
+                    /* Wait until Winsock releases overlapped/addresses before unwinding stack. */
+                    WaitForSingleObject(done, INFINITE);
+                    error = WSAETIMEDOUT;
+                }
+            }
+            CloseHandle(done);
+            if (error || !addresses) {
+                pc_internal_set_error(os_error, (DWORD)error);
+                status = error == WSAETIMEDOUT ? PC_ERR_TIMEOUT : PC_ERR_NETWORK;
+            } else {
+                status = PC_OK;
+                const ADDRINFOEXW *picked = NULL;
+                for (const ADDRINFOEXW *a = addresses; a; a = a->ai_next) {
+                    if (!a->ai_addr || address_is_private(a->ai_addr)) {
+                        status = PC_ERR_DENIED;
+                        break;
+                    }
+                    /* Prefer IPv4 when both exist so broken IPv6 routes do not stall connects. */
+                    if (!picked || (picked->ai_addr->sa_family != AF_INET &&
+                                    a->ai_addr->sa_family == AF_INET)) {
+                        picked = a;
+                    }
+                }
+                if (status == PC_OK &&
+                    (!picked || GetNameInfoW(picked->ai_addr, (socklen_t)picked->ai_addrlen,
+                                             call->numeric, NI_MAXHOST, NULL, 0, NI_NUMERICHOST))) {
+                    status = PC_ERR_NETWORK;
+                }
+            }
+            if (addresses) {
+                FreeAddrInfoExW(addresses);
             }
         }
-        FreeAddrInfoW(addresses);
     }
     WSACleanup();
-    return status;
+    return status == PC_OK && GetTickCount64() >= call->deadline ? PC_ERR_TIMEOUT : status;
 }
 
-static pc_status http_open_session(http_call *call, const pc_http_options *options,
-                                   uint32_t *os_error)
+static void CALLBACK http_connected(HINTERNET request, DWORD_PTR id, DWORD event, void *info, DWORD size)
 {
-    const char *user_agent = options->user_agent != NULL ? options->user_agent : "PlayCaddy";
-    uint32_t timeout = options->timeout_ms != 0 ? options->timeout_ms : HTTP_DEFAULT_TIMEOUT_MS;
-    int phase_timeout = (int)timeout;
-
-    wchar_t *wide_agent = NULL;
-    pc_status status = pc_internal_utf8_to_wide(user_agent, &wide_agent);
-    if (status != PC_OK) {
-        return status;
+    (void)request;
+    (void)size; /* WinHTTP reports WCHAR count including NUL, not bytes. */
+    if (event != WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER || !id) {
+        return;
     }
-    /* TLS versions and certificate checks are left at the system policy on purpose. */
-    call->session = WinHttpOpen(wide_agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (call->session == NULL) {
-        status = http_fail(os_error);
+    wchar_t ip[NI_MAXHOST] = {0};
+    uint8_t bytes[16];
+    if (info && SUCCEEDED(StringCchCopyW(ip, ARRAYSIZE(ip), (const wchar_t *)info))) {
+        if ((InetPtonW(AF_INET, ip, bytes) == 1 && !ipv4_is_private(bytes)) ||
+            (InetPtonW(AF_INET6, ip, bytes) == 1 && !ipv6_is_private(bytes))) {
+            return;
+        }
     }
-    pc_free(wide_agent);
-    if (status != PC_OK) {
-        return status;
+    AcquireSRWLockShared(&http_lock);
+    for (http_call *c = http_active; c; c = c->next) {
+        if (c->id == id) {
+            InterlockedExchange(&c->denied, 1);
+            break;
+        }
     }
-
-    if (!WinHttpSetTimeouts(call->session, phase_timeout, phase_timeout, phase_timeout,
-                            phase_timeout)) {
-        return http_fail(os_error);
-    }
-    DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
-    if (!WinHttpSetOption(call->session, WINHTTP_OPTION_DECOMPRESSION, &decompression,
-                          sizeof(decompression))) {
-        return http_fail(os_error);
-    }
-    call->deadline = GetTickCount64() + timeout;
-    return PC_OK;
+    ReleaseSRWLockShared(&http_lock);
 }
 
 static pc_status http_connect(http_call *call, const pc_http_options *options, uint32_t *os_error)
@@ -407,7 +555,7 @@ static pc_status http_connect(http_call *call, const pc_http_options *options, u
     }
     memcpy(host, parts.lpszHostName, (size_t)parts.dwHostNameLength * sizeof(*host));
     if (!options->allow_private_addresses) {
-        status = http_check_host_is_public(host, os_error);
+        status = http_check_host_is_public(call, host, os_error);
         if (status != PC_OK) {
             goto cleanup;
         }
@@ -427,9 +575,24 @@ static pc_status http_connect(http_call *call, const pc_http_options *options, u
         goto cleanup;
     }
 
+    /* A status callback is a notification, NOT a veto. The shared session uses NO_PROXY and
+     * we pin the validated public address before sending so WinHTTP does not re-resolve DNS. */
+    if (!options->allow_private_addresses) {
+        DWORD bytes = (DWORD)((wcslen(call->numeric) + 1) * sizeof(wchar_t));
+        if (!WinHttpSetOption(call->request, WINHTTP_OPTION_RESOLUTION_HOSTNAME, call->numeric, bytes) ||
+            WinHttpSetStatusCallback(call->request, http_connected, WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER,
+                                     0) == WINHTTP_INVALID_STATUS_CALLBACK) {
+            status = http_fail(os_error);
+            goto cleanup;
+        }
+    }
     /* WinHTTP would resend custom headers, including Authorization, to any redirect target. */
     /* Cookies too: the only ones that leave are those in the caller's own header. */
     DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    if (options->allow_private_addresses) {
+        /* An opt-in local request must not populate the public connection pool. */
+        disabled |= WINHTTP_DISABLE_KEEP_ALIVE;
+    }
     if (!WinHttpSetOption(call->request, WINHTTP_OPTION_DISABLE_FEATURE, &disabled,
                           sizeof(disabled))) {
         status = http_fail(os_error);
@@ -444,7 +607,14 @@ cleanup:
 
 static pc_status http_send(http_call *call, const pc_http_options *options, uint32_t *os_error)
 {
+    bool has_range = false;
+    bool has_accept_encoding = false;
     for (size_t i = 0; i < options->header_count; i++) {
+        if (_strnicmp(options->headers[i], "Range:", 6) == 0) {
+            has_range = true;
+        } else if (_strnicmp(options->headers[i], "Accept-Encoding:", 16) == 0) {
+            has_accept_encoding = true;
+        }
         wchar_t *header = NULL;
         pc_status status = pc_internal_utf8_to_wide(options->headers[i], &header);
         if (status != PC_OK) {
@@ -459,12 +629,43 @@ static pc_status http_send(http_call *call, const pc_http_options *options, uint
             return status;
         }
     }
+    if (has_range && !has_accept_encoding) {
+        DWORD none = 0;
+        (void)WinHttpSetOption(call->request, WINHTTP_OPTION_DECOMPRESSION, &none, sizeof(none));
+        if (!WinHttpAddRequestHeaders(call->request, L"Accept-Encoding: identity", (DWORD)-1,
+                                      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+            return http_fail(os_error);
+        }
+    }
 
+    wchar_t *agent = NULL;
+    pc_status status = pc_internal_utf8_to_wide(options->user_agent ? options->user_agent : "PlayCaddy", &agent);
+    if (status != PC_OK) {
+        return status;
+    }
+    wchar_t line[280];
+    HRESULT formatted = StringCchPrintfW(line, ARRAYSIZE(line), L"User-Agent: %ls", agent);
+    pc_free(agent);
+    if (FAILED(formatted)) {
+        return PC_ERR_INVALID_ARG;
+    }
+    if (!WinHttpAddRequestHeaders(call->request, line, (DWORD)-1,
+                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+        return http_fail(os_error);
+    }
+    status = http_remaining(call, os_error);
+    if (status != PC_OK) {
+        return status;
+    }
     /* WinHTTP takes a non-const pointer but only reads the body. */
     if (!WinHttpSendRequest(call->request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             (void *)(uintptr_t)options->body, options->body_size,
-                            options->body_size, 0)) {
+                            options->body_size, call->id)) {
         return http_fail(os_error);
+    }
+    status = http_remaining(call, os_error);
+    if (status != PC_OK) {
+        return status;
     }
     if (!WinHttpReceiveResponse(call->request, NULL)) {
         return http_fail(os_error);
@@ -481,14 +682,44 @@ static pc_status http_read_head(http_call *call, pc_http_response *response, uin
                              WINHTTP_NO_HEADER_INDEX)) {
         return http_fail(os_error);
     }
+    if (status_code < 100 || status_code > 599) {
+        return PC_ERR_NETWORK;
+    }
     response->status_code = status_code;
+    DWORD protocol = 0;
+    size = sizeof(protocol);
+    if (WinHttpQueryOption(call->request, WINHTTP_OPTION_HTTP_PROTOCOL_USED, &protocol, &size)) {
+        if (protocol & WINHTTP_PROTOCOL_FLAG_HTTP2) {
+            response->http_protocol = 2;
+        } else if (protocol == 0) {
+            response->http_protocol = 1;
+        }
+    }
 
+    WINHTTP_CONNECTION_INFO connection = {0};
+    connection.cbSize = sizeof(connection);
+    size = sizeof(connection);
+    if (WinHttpQueryOption(call->request, WINHTTP_OPTION_CONNECTION_INFO, &connection, &size)) {
+        /* Reused connections need not trigger another CONNECTED notification. */
+        if (call->public_only && address_is_private((const struct sockaddr *)&connection.RemoteAddress)) {
+            return PC_ERR_DENIED;
+        }
+        const SOCKADDR_STORAGE *local = &connection.LocalAddress;
+        if (local->ss_family == AF_INET) {
+            response->local_port = ntohs(((const struct sockaddr_in *)local)->sin_port);
+        } else if (local->ss_family == AF_INET6) {
+            response->local_port = ntohs(((const struct sockaddr_in6 *)local)->sin6_port);
+        }
+    }
     size = 0;
     if (!WinHttpQueryHeaders(call->request, WINHTTP_QUERY_RAW_HEADERS_CRLF,
                              WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER, &size,
                              WINHTTP_NO_HEADER_INDEX) &&
         GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
         return http_fail(os_error);
+    }
+    if (size > 64u * 1024u) {
+        return PC_ERR_TOO_LARGE;
     }
     wchar_t *raw = pc_internal_alloc((size_t)size + sizeof(*raw));
     if (raw == NULL) {
@@ -506,58 +737,79 @@ static pc_status http_read_head(http_call *call, pc_http_response *response, uin
 }
 
 static pc_status http_read_body(http_call *call, uint32_t limit, pc_http_response *response,
-                                uint32_t *os_error)
+                                HANDLE file, uint32_t *os_error)
 {
-    size_t capacity = HTTP_INITIAL_CAPACITY;
-    response->body = pc_internal_alloc(capacity);
-    if (response->body == NULL) {
-        return PC_ERR_OUT_OF_MEMORY;
+    size_t maximum = (size_t)limit + 1;
+    size_t capacity = maximum < HTTP_INITIAL_CAPACITY ? maximum : HTTP_INITIAL_CAPACITY;
+    uint8_t chunk[HTTP_READ_CHUNK];
+    if (file == INVALID_HANDLE_VALUE) {
+        response->body = pc_internal_alloc(capacity);
+        if (!response->body) {
+            return PC_ERR_OUT_OF_MEMORY;
+        }
     }
-
     for (;;) {
-        if (GetTickCount64() > call->deadline) {
-            return PC_ERR_TIMEOUT;
+        pc_status status = http_remaining(call, os_error);
+        if (status != PC_OK) {
+            return status;
         }
-        /* One byte always stays free for the terminating NUL. */
-        size_t space = capacity - response->body_size - 1;
-        if (space == 0) {
-            uint8_t *grown =
-                HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, response->body, capacity * 2);
-            if (grown == NULL) {
-                return PC_ERR_OUT_OF_MEMORY;
-            }
-            response->body = grown;
-            space = capacity * 2 - response->body_size - 1;
-            capacity *= 2;
-        }
-
-        DWORD wanted = space > HTTP_READ_CHUNK ? HTTP_READ_CHUNK : (DWORD)space;
+        /* Probe one extra byte at the limit: exact-size EOF is success, not truncation. */
+        size_t left = maximum - response->body_size;
+        DWORD wanted = left > sizeof(chunk) ? sizeof(chunk) : (DWORD)left;
         DWORD received = 0;
-        if (!WinHttpReadData(call->request, response->body + response->body_size, wanted,
-                             &received)) {
+        if (!WinHttpReadData(call->request, chunk, wanted, &received)) {
             return http_fail(os_error);
         }
-        if (received == 0) {
-            response->body[response->body_size] = 0;
+        if (GetTickCount64() >= call->deadline) {
+            return PC_ERR_TIMEOUT;
+        }
+        if (!received) {
             return PC_OK;
         }
-        response->body_size += received;
-        if (response->body_size > limit) {
+        if (received >= left) {
             return PC_ERR_TOO_LARGE;
         }
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            if (!WriteFile(file, chunk, received, &written, NULL) || written != received) {
+                return fail_with(os_error, GetLastError());
+            }
+        } else {
+            size_t needed = response->body_size + received + 1;
+            if (needed > capacity) {
+                while (needed > capacity) {
+                    capacity = capacity * 2 < maximum ? capacity * 2 : maximum;
+                }
+                uint8_t *grown = HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, response->body, capacity);
+                if (!grown) {
+                    return PC_ERR_OUT_OF_MEMORY;
+                }
+                response->body = grown;
+            }
+            memcpy(response->body + response->body_size, chunk, received);
+            response->body[needed - 1] = 0;
+        }
+        response->body_size += received;
     }
 }
 
 static void http_close(http_call *call)
 {
     if (call->request != NULL) {
+        WinHttpSetStatusCallback(call->request, NULL, 0, 0);
         WinHttpCloseHandle(call->request);
     }
     if (call->connection != NULL) {
         WinHttpCloseHandle(call->connection);
     }
     if (call->session != NULL) {
-        WinHttpCloseHandle(call->session);
+        AcquireSRWLockExclusive(&http_lock);
+        http_call **slot = &http_active;
+        while (*slot != call) {
+            slot = &(*slot)->next;
+        }
+        *slot = call->next;
+        ReleaseSRWLockExclusive(&http_lock);
     }
 }
 
@@ -586,10 +838,42 @@ pc_status pc_http_request(const pc_http_options *options, pc_http_response *resp
     if (status == PC_OK) {
         status = http_read_head(&call, response, os_error);
     }
+    wchar_t *path = NULL;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    FILE_DISPOSITION_INFO disposition = {TRUE};
+    if (status == PC_OK && options->output_file_path) {
+        status = pc_internal_full_path(options->output_file_path, true, &path, os_error);
+        if (status == PC_OK) {
+            file = CreateFileW(path, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            /* Even process exit during a synchronous read must discard the partial file. */
+            if (file == INVALID_HANDLE_VALUE ||
+                !SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition))) {
+                status = fail_with(os_error, GetLastError());
+            }
+        }
+    }
     if (status == PC_OK) {
-        status = http_read_body(&call, limit, response, os_error);
+        status = http_read_body(&call, limit, response, file, os_error);
     }
     http_close(&call);
+    if (call.denied) {
+        status = PC_ERR_DENIED;
+    } else if (call.deadline && GetTickCount64() >= call.deadline) {
+        status = PC_ERR_TIMEOUT;
+    }
+    if (file != INVALID_HANDLE_VALUE) {
+        disposition.DeleteFile = FALSE;
+        if (status == PC_OK && !SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition))) {
+            status = fail_with(os_error, GetLastError());
+        }
+        if (!CloseHandle(file) && status == PC_OK) {
+            status = fail_with(os_error, GetLastError());
+        }
+        if (status != PC_OK) {
+            DeleteFileW(path);
+        }
+    }
+    pc_free(path);
     if (status != PC_OK) {
         pc_http_response_free(response);
     }

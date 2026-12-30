@@ -237,27 +237,34 @@ priv fn parse_github_release_json(json: str, channel: UpdateChannel, sums: str =
 }
 
 /// The API origin is fixed; only assets can redirect, and every new destination is checked.
-@derive(Copy)
-priv struct UpdateTransfer { ticket: u64, limit: u32, redirects: u64 = 0, api: bool = false }
+priv struct UpdateTransfer { file: Option<str> = .None, ticket: u64, limit: u32, redirects: u64 = 0, api: bool = false }
 
-priv fn fetch_update_asset(url: str, limit: u32) -> UpdateTransfer needs { PluginWeb } fails { UpdateError } {
+priv fn fetch_update_asset(url: str, limit: u32, file: Option<str> = .None) -> UpdateTransfer needs { PluginWeb } fails { UpdateError } {
     if !update_url(url) { fail .Failed("untrusted update URL") }
-    let ticket = PluginWeb.ask(WebRequest { url: url.clone(), max_bytes: limit, timeout_ms: 60_000 })
-    UpdateTransfer { ticket, limit }
+    let ticket = PluginWeb.ask(WebRequest { url: url.clone(), max_bytes: limit, timeout_ms: 60_000, class: .Interactive, output_file: file.clone() })
+    if ticket == std.u64.MAX { fail .Failed("update service busy") }
+    UpdateTransfer { ticket, limit, file: file.clone() }
 }
 
-priv fn poll_transfer(mut transfer: UpdateTransfer) -> Option<Vec<u8>> needs { PluginWeb } fails { UpdateError } {
+priv fn poll_transfer(mut transfer: UpdateTransfer) -> Option<Vec<u8>> needs { PluginWeb, std.sys.Fs } fails { UpdateError } {
+    if transfer.ticket == std.u64.MAX { fail .Failed("update service busy") }
     let .Some(reply) = PluginWeb.answer(transfer.ticket) else { return .None }
     if reply is .TooLarge { fail .Failed("update response too large") }
     let .Answer { status, headers, body } = move reply else { fail .Failed("update service unavailable") }
+    if status != 200 { discard_download(transfer.file) }
     if !transfer.api && status is 301 | 302 | 303 | 307 | 308 {
         let .Some(i) = headers.find_index({ h => h.0 == "location" }) else { fail .Failed("missing redirect URL") }
         if transfer.redirects >= MAX_REDIRECTS { fail .Failed("too many update redirects") }
-        transfer.ticket = fetch_update_asset(headers[i].1, transfer.limit)?.ticket
+        transfer.ticket = fetch_update_asset(headers[i].1, transfer.limit, transfer.file)?.ticket
         transfer.redirects += 1
         return .None
     }
     if status != 200 { fail .Failed("update HTTP $status") }
+    if transfer.file is .Some(path) {
+        defer { discard_download(transfer.file) }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, transfer.limit.to_u64()) catch { _ => fail UpdateError.Failed("invalid staged download") }
+        return .Some(std.bytes.Bytes.into_vec(move bytes))
+    }
     if body.len() > transfer.limit { fail .Failed("update response too large") }
     .Some(move body)
 }
@@ -271,13 +278,13 @@ pub fn AppRuntime.check_for_updates(app: AppRuntime) -> UpdateCheck needs { Plug
 
 priv fn start_check(channel: UpdateChannel) -> UpdateCheck needs { PluginWeb } {
     let url = if channel == .Stable { "$UPDATE_API/latest" } else { "$UPDATE_API?per_page=30" }
-    let ticket = PluginWeb.ask(WebRequest { url, accept: "application/vnd.github+json", max_bytes: MAX_RELEASE_JSON })
+    let ticket = PluginWeb.ask(WebRequest { url, class: .Interactive, accept: "application/vnd.github+json", max_bytes: MAX_RELEASE_JSON })
     UpdateCheck { channel, transfer: UpdateTransfer { ticket, limit: MAX_RELEASE_JSON, api: true } }
 }
 
 pub fn UpdateCheck.cancel(move check: UpdateCheck) needs { PluginWeb } { PluginWeb.forget(check.transfer.ticket) }
 
-priv fn check_release(mut check: UpdateCheck) -> Option<ReleaseManifest> needs { PluginWeb } fails { UpdateError } {
+priv fn check_release(mut check: UpdateCheck) -> Option<ReleaseManifest> needs { PluginWeb, std.sys.Fs } fails { UpdateError } {
     let .Some(bytes) = poll_transfer(mut check.transfer)? else { return .None }
     let text = std.text.from_utf8_slice(bytes) catch { _ => fail UpdateError.Failed("invalid update response text") }
     if !check.transfer.api {
@@ -336,17 +343,22 @@ pub fn AppRuntime.download_update(app: AppRuntime, current: str, release: Releas
     needs { PluginWeb, std.sys.Fs, std.sys.Clock } fails { AppError, UpdateError } {
     if app.read_only { fail AppError.InvalidAction }
     if !(update_decision(current, app.update_preferences()?, release) is .Available { .. }) { fail UpdateError.Failed("update no longer wanted") }
-    start_download(release)?
+    let file: Option<str> = .None
+    if PluginWeb.streams() && release.byte_size > MAX_REPLY_BODY.to_u64() {
+        file = media_temp(app.root)
+        if file.is_none() { fail UpdateError.Failed("no staging directory") }
+    }
+    start_download(release, file)?
 }
 
-priv fn start_download(release: ReleaseManifest) -> UpdateDownload needs { PluginWeb } fails { UpdateError } {
+priv fn start_download(release: ReleaseManifest, file: Option<str> = .None) -> UpdateDownload needs { PluginWeb } fails { UpdateError } {
     if !release.asset_name.ascii_lower_str().ends_with(".exe") || release_version(release.tag, release.channel)? != release.version {
         fail .Failed("invalid update manifest")
     }
     validate_asset(GithubAsset { name: release.asset_name.clone(), browser_download_url: release.download_url.clone(),
         size: release.byte_size }, release.tag, MAX_UPDATE)?
     let _ = checked_digest(release.sha256)?
-    let transfer = fetch_update_asset(release.download_url, release.byte_size.to_u32())?
+    let transfer = fetch_update_asset(release.download_url, release.byte_size.to_u32(), file)?
     UpdateDownload { transfer, release: release.clone() }
 }
 

@@ -36,13 +36,16 @@ typedef struct pc_http_options {
      * or otherwise not public. Turn it on only for a local server that the user configured.
      */
     bool allow_private_addresses;
+    const char *output_file_path; /* Optional new file. Never truncates an existing path. */
 } pc_http_options;
 
 typedef struct pc_http_response {
     uint32_t status_code;
     char *headers; /* Raw status line and headers, CRLF separated, NUL-terminated. */
     uint8_t *body; /* NUL-terminated for convenience; the NUL is not counted in body_size. */
-    size_t body_size;
+    size_t body_size; /* Bytes written when streaming; body is then NULL. */
+    uint16_t local_port; /* Smoke telemetry only; zero if unavailable. */
+    uint32_t http_protocol; /* 0 unknown, 1 HTTP/1.x, 2 HTTP/2 */
 } pc_http_response;
 
 /*
@@ -53,16 +56,11 @@ typedef struct pc_http_response {
  * broker must check that host against the manifest, drop Authorization and Cookie when the
  * origin changes, and then make a new request.
  *
- * The address check resolves the host before WinHTTP resolves it again, so a DNS server that
- * changes its answer in between can still cause a connection to a private address. No request
- * data is sent there unless that server has a trusted certificate for the host name. Behind a
- * proxy, the proxy resolves the host, so the check covers only what this PC resolves.
- *
- * timeout_ms limits each WinHTTP phase (resolve, connect, send, each receive) and is also
- * checked against total elapsed time between body reads. A stalled request can therefore
- * outlast it by the phases that were still within their own limit. The DNS lookup of the
- * address check uses the system's own time limits.
+ * Public calls pin a checked address and use a direct route (requires Windows 10 21H1+).
+ * All phases share one elapsed-time budget. A synchronous OS call can return late;
+ * its result is discarded, never interrupted by closing handles on another thread.
  */
+void pc_http_shutdown(void); /* Idle only; a subsequent request initializes a new session. */
 pc_status pc_http_request(const pc_http_options *options, pc_http_response *response,
                           uint32_t *os_error);
 

@@ -121,6 +121,57 @@ static int child_steal_focus(void)
 
 /* ---- Platform checks ------------------------------------------------------------------ */
 
+static DWORD WINAPI http_thread(void *arg)
+{
+    pc_http_response reply;
+    uint32_t error;
+    pc_status status = pc_http_request(arg, &reply, &error);
+    bool ok = status == PC_OK && reply.status_code == 200 && reply.body_size > 0;
+    pc_http_response_free(&reply);
+    return ok ? 0 : 1;
+}
+
+static void test_http_pool(pc_http_options options)
+{
+    HANDLE threads[4];
+    for (size_t i = 0; i < ARRAYSIZE(threads); ++i) {
+        threads[i] = CreateThread(NULL, 0, http_thread, &options, 0, NULL);
+    }
+    for (size_t i = 0; i < ARRAYSIZE(threads); ++i) {
+        DWORD result = 1;
+        if (threads[i]) {
+            WaitForSingleObject(threads[i], INFINITE);
+            GetExitCodeThread(threads[i], &result);
+            CloseHandle(threads[i]);
+        }
+        check(result == 0, "http.concurrent", "worker=%zu", i);
+    }
+}
+
+static void test_http_stream(pc_http_options options)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "playcaddy-stream-%lu-%llu.tmp", GetCurrentProcessId(), GetTickCount64());
+    options.output_file_path = path;
+    pc_http_response reply;
+    uint32_t error;
+    pc_status status = pc_http_request(&options, &reply, &error);
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    check(status == PC_OK && reply.status_code == 200 && !reply.body && reply.body_size > 0 &&
+          GetFileAttributesExA(path, GetFileExInfoStandard, &info) && info.nFileSizeLow == reply.body_size,
+          "http.stream", "status=%d bytes=%zu", (int)status, reply.body_size);
+    pc_http_response_free(&reply);
+    if (status != PC_OK || !DeleteFileA(path)) {
+        check(false, "http.stream.remove", "error=%lu", GetLastError());
+        return;
+    }
+    options.max_response_bytes = 1;
+    status = pc_http_request(&options, &reply, &error);
+    check(status == PC_ERR_TOO_LARGE && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES &&
+          GetLastError() == ERROR_FILE_NOT_FOUND, "http.stream.limit", "status=%d", (int)status);
+    pc_http_response_free(&reply);
+}
+
 static void test_http(const char *url)
 {
     const char *headers[] = {"Accept: */*"};
@@ -132,11 +183,33 @@ static void test_http(const char *url)
 
     uint32_t error = 0;
     pc_http_response response;
-    pc_status status = pc_http_request(&options, &response, &error);
-    check(status == PC_OK && response.status_code == 200 && response.body_size > 0, "http.get",
-          "%s status=%" PRId32 " http=%" PRIu32 " bytes=%zu os_error=%" PRIu32, url, status,
-          response.status_code, response.body_size, error);
+    pc_status status;
+    for (int i = 0; i < 4; ++i) {
+        ULONGLONG start = GetTickCount64();
+        status = pc_http_request(&options, &response, &error);
+        check(status == PC_OK && response.status_code == 200 && response.body_size > 0, "http.get",
+              "request=%d status=%d http=%u http_protocol=%u local_port=%u ms=%llu os_error=%u", i + 1,
+              (int)status, response.status_code, response.http_protocol,
+              (unsigned)response.local_port, GetTickCount64() - start, error);
+        pc_http_response_free(&response);
+    }
     pc_http_response_free(&response);
+    check(!response.headers && !response.body && !response.body_size, "http.free.twice", "zeroed");
+    test_http_pool(options);
+    test_http_stream(options);
+    options.method = "HEAD";
+    status = pc_http_request(&options, &response, &error);
+    check(status == PC_OK && response.status_code == 200 && !response.body_size, "http.head",
+          "http=%u", response.status_code);
+    pc_http_response_free(&response);
+    options.method = "GET";
+    headers[0] = "Range: bytes=0-0";
+    status = pc_http_request(&options, &response, &error);
+    check(status == PC_OK && ((response.status_code == 206 && response.body_size == 1) ||
+          (response.status_code == 200 && response.body_size > 0)), "http.range",
+          "http=%u bytes=%zu (200 means Range ignored)", response.status_code, response.body_size);
+    pc_http_response_free(&response);
+    headers[0] = "Accept: */*";
 
     options.max_response_bytes = 4; /* Some api.github.com/zen replies have only 15 bytes. */
     status = pc_http_request(&options, &response, &error);
@@ -172,6 +245,7 @@ static void test_http_private_addresses(void)
         "https://172.16.0.1/",  "https://192.168.0.1/",     "https://0.0.0.0/",
         "https://[::1]/",       "https://[::]/",            "https://[::ffff:7f00:1]/",
         "https://[fe80::1]/",   "https://[fc00::1]/",       "https://localhost/",
+        "https://192.0.2.1/", "https://[2001:db8::1]/",
     };
     pc_http_options options = {0};
     pc_http_response response;
@@ -639,7 +713,9 @@ int wmain(int argc, wchar_t **argv)
     }
 
     test_http(url != NULL ? url : "https://api.github.com/zen");
+    pc_http_shutdown();
     test_http_private_addresses();
+    pc_http_shutdown();
     test_dpapi();
     test_worker_echo(self);
     test_worker_kill_on_close(self);
