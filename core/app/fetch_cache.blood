@@ -1,0 +1,101 @@
+namespace playcaddy.app
+
+/// One replaceable row per game or game/role, never a history of signed URLs.
+/// The digest binds the entry to the exact input, not to the cache's lifetime.
+priv const FETCH_NAMESPACE: str = "core/refresh_cache"
+priv const DAY_SECONDS: i64 = 86_400
+
+@derive(std.Json)
+priv struct FetchEntry {
+    fingerprint: str, verified_at: i64, location: str = "", ids: Map<str, str> = [],
+}
+
+priv struct FetchCache { recent: Map<str, FetchEntry> = [] }
+
+priv fn remember_fetch(mut cache: FetchCache, key: str, entry: FetchEntry) {
+    let _ = cache.recent.shift_remove(key)
+    if cache.recent.len() >= 256 {
+        let oldest = cache.recent.keys_view()[0].clone()
+        let _ = cache.recent.shift_remove(oldest)
+    }
+    cache.recent.insert(key.clone(), entry.clone())
+}
+
+priv fn cached_fetch(mut cache: FetchCache, mut db: playcaddy.db.Database, key: str, fingerprint: str, now: i64)
+    -> Option<FetchEntry> needs { std.sys.Fs } {
+    let entry = cache.recent.shift_remove(key) ?? {
+        let row = (playcaddy.db.get_plugin_kv(mut db, FETCH_NAMESPACE, key) ?? .None)?
+        (try std.json.decode<FetchEntry>(row.value_json)).ok()?
+    }
+    let ttl = if entry.location.is_empty() && entry.ids.is_empty() { DAY_SECONDS } else { 30 * DAY_SECONDS }
+    if entry.fingerprint != fingerprint || entry.verified_at < 0 || now < entry.verified_at || now - entry.verified_at >= ttl { return .None }
+    remember_fetch(mut cache, key, entry)
+    .Some(entry)
+}
+
+priv fn save_fetch(mut cache: FetchCache, mut db: playcaddy.db.Database, key: str, entry: FetchEntry) needs { std.sys.Fs, std.sys.Clock } {
+    remember_fetch(mut cache, key, entry)
+    // Disposable acceleration only: a full cache must not invalidate committed media.
+    if (try playcaddy.db.set_plugin_kv(mut db, FETCH_NAMESPACE, key, std.json.encode(entry))).is_err() {
+        let _ = cache.recent.shift_remove(key)
+    }
+}
+
+/// Resolve only identifiers already present in the public game projection.
+/// No credentials, cross-plugin KV reads or extra store authority.
+priv fn known_ids(game: std.json.Cursor) -> Map<str, str> {
+    let ids: Map<str, str> = []
+    if field_of(game, "external_ids") is .Some(known) {
+        let igdb = known.str_or("igdb", "") ?? ""
+        if (std.num.parse_u64(igdb) ?? 0) > 0 { ids.insert("igdb_id", igdb) }
+    }
+    if field_of(game, "sources") is .Some(found) {
+        let array = found
+        while (array.next_elem() ?? .None) is .Some(source) {
+            let id = source.str_or("store_game_id", "") ?? ""
+            if (std.num.parse_u64(id) ?? 0) == 0 { continue }
+            match source.str_or("plugin_id", "") ?? "" {
+                "steam-library" => ids.insert("steam_appid", id),
+                "gog-library" => ids.insert("gog_id", id),
+                _ => (),
+            }
+        }
+    }
+    if field_of(game, "links") is .Some(found) {
+        let array = found
+        while (array.next_elem() ?? .None) is .Some(link) {
+            let url = link.str_or("url", "") ?? ""
+            for (prefix, key) in [("https://www.igdb.com/games/", "igdb_slug"), ("https://www.pcgamingwiki.com/wiki/", "pcgw_page"),
+                ("https://www.steamgriddb.com/game/", "sgdb_id"), ("https://store.steampowered.com/app/", "steam_appid")] {
+                if !url.starts_with(prefix) { continue }
+                let end = url.len()
+                for sep in ["/", "?", "#"] { end = std.num.min(end, url.find_from(sep, prefix.len()) ?? end) }
+                let value = url[prefix.len()..end].clone()
+                if value.is_empty() || value.len() > 256 { continue }
+                if (key is "steam_appid" | "sgdb_id") && (std.num.parse_u64(value) ?? 0) == 0 { continue }
+                if !ids.contains(key) { ids.insert(key.clone(), value) }
+            }
+        }
+    }
+    ids
+}
+
+priv fn refresh_identity(mut cache: FetchCache, mut db: playcaddy.db.Database, id: i64, game: std.json.Cursor, now: i64)
+    -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let key = "identity/$id"
+    let inputs = [json_field(game, k) for k in ["name", "platforms", "sources", "links", "external_ids"]]
+    let fingerprint = std.enc.hex_32(std.crypto.sha256(std.json.encode(inputs)))
+    if cached_fetch(mut cache, mut db, key, fingerprint, now) is .Some(hit) { return hit.ids }
+    let entry = FetchEntry { fingerprint, verified_at: now, ids: known_ids(game) }
+    save_fetch(mut cache, mut db, key, entry)
+    entry.ids
+}
+
+priv fn asset_hit(mut cache: FetchCache, mut db: playcaddy.db.Database, root: str, ask: MediaAsk) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(hit) = cached_fetch(mut cache, mut db, "asset/${ask.game_id}/${ask.role}", ask.asset, std.time.wall_ns() / 1_000_000_000) else { return false }
+    let .Ok(rows) = (try playcaddy.db.list_game_media(mut db, ask.game_id)) else { return false }
+    if !rows.any({ m => m.role == ask.role && m.storage == "file" && m.location == hit.location }) { return false }
+    let .Ok(path) = (try playcaddy.media.resolve_media(root, hit.location)) else { return false }
+    (std.sys.Fs.exists(path) ?? false) && (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File
+}

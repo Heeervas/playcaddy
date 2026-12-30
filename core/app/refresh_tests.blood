@@ -570,7 +570,10 @@ test "pr39b runner fills three refresh slots immediately, reserves an action and
         defer { let _ = Mutex.into_inner(move crowd) }
         provide { Answering(crowd) } {
             turns(mut app, mut runner, 1)?
-            assert runner.runs.len() == 3 && app.drawer.header().active == 3
+            assert runner.runs.len() == 3 && app.waiting == 0
+            // turns advanced the clock past the first publication deadline.
+            refresh_progress(mut app)?
+            assert app.drawer.header().active == 3
             let games: Vec<i64> = []
             for run in runner.runs {
                 let .Some(step) = run.refresh else { fail NotFound {} }
@@ -755,5 +758,30 @@ test "pr39b refresh resumes a legacy lane and skips the unassigned tail on inval
         assert end.lanes.is_empty() && end.auth_failed == ["steam-metadata"] && end.status.completed == 2
         assert end.status.updated == 1 && end.status.skipped == 1 && end.status.errors[0].game_id == 7
         assert playcaddy.jobs.count_queued(mut db)? == 0
+    }
+}
+
+@tag("db_native")
+test "runner refresh: waiting follows claims immediately while activity coalesces until deadline, finish or cancel" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys } {
+        let app = refresh_profile()?
+        let req = facts_request(.Games([7, 8]), .RefreshEligible)
+        app.save_settings([("metadata.concurrency", "1")])?
+        let _ = app.enqueue_refresh_batch(req)?
+        let started = app.activity_revision
+        let .Some(first) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+        finish_claim(mut app, 0, .None)?
+        assert app.waiting == 0 && app.activity_revision == started
+        finish_claim(mut app, 0, .Some((first.plugin_id, first.job, .Success)))?
+        assert app.waiting == 1 && app.activity_revision == started
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+        refresh_progress(mut app)?
+        assert app.activity_revision == started + 1 && app.drawer.header().refresh_progress == .Some(0.5)
+        let .Some(last) = next_claim(mut app, false, 0)? else { fail NotFound {} }
+        finish_claim(mut app, 0, .Some((last.plugin_id, last.job, .Success)))?
+        assert app.waiting == 0 && app.activity_revision == started + 2 && app.drawer.header().completed == 1
+        let again = app.enqueue_refresh_batch(req)?
+        app.cancel_refresh_batch(again.batch_id)?
+        assert app.waiting == 0 && app.activity_revision == started + 4 && app.drawer.header().queued == 0
     }
 }

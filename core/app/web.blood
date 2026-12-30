@@ -61,7 +61,7 @@ pub service PluginWeb {
     fn forget(ticket: u64);
 }
 
-priv struct MediaAsk { game_id: i64, role: str, key: str }
+priv struct MediaAsk { game_id: i64, role: str, key: str, asset: str = "" }
 
 priv enum WebUse { Text, Media(MediaAsk) }
 
@@ -199,7 +199,7 @@ priv fn web_call_event(app: AppRuntime, run: PluginRun, method: str, params: str
 }
 
 priv fn media_result(result: str) -> str {
-    if std.json.Cursor.new(result).bool_or("kept", false) ?? false { "kept=true" } else { "placed=true" }
+    if std.json.Cursor.new(result).bool_or("kept", false) ?? false { "skipped_before_fetch bytes=0 kept=true" } else { "placed=true" }
 }
 
 priv fn refuse_web(app: AppRuntime, mut run: PluginRun, wait: WebWait, reason: playcaddy.plugins.Refusal)
@@ -296,7 +296,8 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
     if reply is .TooLarge { return refuse_web(app, mut run, wait, .TooLarge) }
     // Taken apart by moving it: a `match` would copy the whole video.
     let .Answer { status, headers, body } = move reply else { return }
-    defer { discard_download(wait.outgoing.output_file) }
+    let staged = wait.outgoing.output_file.clone()
+    defer { discard_download(staged) }
     let pause = retry_seconds(status, headers, std.time.wall_ns() / 1_000_000_000)
     if pause > 0 {
         let o = origin(run.manifest.id, wait.outgoing.url, wait.pace_ms)
@@ -337,21 +338,25 @@ priv fn take_web(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner) 
             run.talk.reply(wait.id, web_text(status, told, if forms.is_empty() { body } else { blanked(body, forms) }))
         },
         .Media(ask) => {
-            let lock = try media_locked(app, ask.game_id, ask.role)
-            if lock.is_err() { return refuse_web(app, mut run, wait, .Failed) }
-            if lock is .Ok(true) {
-                web_event(app, run, wait.wanted, wait.request.url, media_result(KEPT), false)
-                return run.talk.reply(wait.id, KEPT)
+            let bytes = transfer_size(body, staged)
+            if pause > 0 || status != 200 {
+                let reason: playcaddy.plugins.Refusal = if pause > 0 { .RateLimited } else {
+                    match status { 404 | 410 => .NotFound, 429 => .RateLimited, _ => .ServerError }
+                }
+                return media_reply(app, mut run, wait.id, ask, wait.request.url, bytes, .Refuse(reason), false)
             }
-            if pause > 0 { return refuse_web(app, mut run, wait, .RateLimited) }
-            if status != 200 { return refuse_web(app, mut run, wait, match status { 404 | 410 => .NotFound, 429 => .RateLimited, _ => .ServerError }) }
-            match store_media(app, run, mut runner, ask, move body, wait.outgoing.output_file)? {
-                .Reply(result) => {
-                    web_event(app, run, wait.wanted, wait.request.url, media_result(result), false)
-                    run.talk.reply(wait.id, result)
-                },
-                .Refuse(reason) => refuse_web(app, mut run, wait, reason),
+            if !moving(ask.role) {
+                run.optimizing = .Some(OptimizeWait {
+                    id: wait.id.clone(), ask: ask.clone(), url: wait.request.url.clone(), bytes,
+                    decode: DecodeWait { input: .Some(MediaInput { role: ask.role.clone(), enabled: app.optimize_downloaded_media,
+                        bytes: move body, file: std.mem.take(mut staged) }) },
+                })
+                return
             }
+            let before = runner.pictures.len()
+            let result = if media_locked(app, ask.game_id, ask.role)? { HostAnswer.Reply(KEPT.clone()) }
+                else { store_media(app, run, mut runner, ask, move body, staged)? }
+            media_reply(app, mut run, wait.id, ask, wait.request.url, bytes, result, runner.pictures.len() > before)
         },
     }
 }
@@ -463,6 +468,11 @@ priv fn import_media(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunn
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     let c = std.json.Cursor.new(params)
     let ask = MediaAsk { game_id: c.i64_or("game_id", 0) ?? 0, role: c.str_or("role", "") ?? "", key: c.str_or("idempotency_key", "") ?? "" }
+    let scope = c.str_or("scope", "") ?? ""
+    let url = c.str_or("url", "") ?? ""
+    if !url.is_empty() && scope.is_empty() && playcaddy.plugins.authorize_https(run.manifest, url).is_some() {
+        ask.asset = std.enc.hex_32(std.crypto.sha256(url))
+    }
     if !media_role(ask.role) { return .Some(.Refuse(.Unsupported)) }
     if ask.key.len() > MAX_KEY { return .Some(.Refuse(.InvalidParams)) }
     {
@@ -473,15 +483,29 @@ priv fn import_media(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunn
             let _ = db_problem(app.root, "may_place_media game_id=${ask.game_id}", e)
             return .Some(.Refuse(.NotFound))
         } }
-        if !free { return .Some(.Reply("{\"ok\":true,\"accepted\":true,\"kept\":true}")) }
-    }
-    let scope = c.str_or("scope", "") ?? ""
-    let url = c.str_or("url", "") ?? ""
-    if !scope.is_empty() && url.is_empty() {
-        return match own_media(app.root, run.manifest, scope, c.str_or("path", "") ?? "", moving(ask.role)) {
-            .Ok(bytes) => .Some(store_media(app, run, mut runner, ask, bytes.clone())?),
-            .Err(why) => .Some(.Refuse(why)),
+        if !free { return .Some(.Reply(KEPT.clone())) }
+        if !ask.asset.is_empty() && !(c.bool_or("force", false) ?? false) && asset_hit(mut runner.fetch, mut db, app.root, ask) {
+            if !w.refresh_batch.is_empty() {
+                db.with_transaction({ mut tx: playcaddy.db.Database =>
+                    last_look(mut tx, run.manifest, w)?
+                    playcaddy.db.claim_cached_media(mut tx, w, ask.game_id, ask.role)?
+                }) catch { e => {
+                    let _ = db_problem(app.root, "claim_cached_media", e)
+                    return .Some(.Refuse(.Failed))
+                } }
+            }
+            web_event(app, run, .Media(ask), url, "cache_hit bytes=0 kept=true", false)
+            run.talk.reply(id, KEPT)
+            return .None
         }
+    }
+    if !scope.is_empty() && url.is_empty() {
+        let local = own_media(app.root, run.manifest, scope, c.str_or("path", "") ?? "", moving(ask.role))
+        let bytes = match move local { .Ok(data) => move data, .Err(why) => return .Some(.Refuse(why)) }
+        if moving(ask.role) { return .Some(store_media(app, run, mut runner, ask, move bytes)?) }
+        let input = MediaInput { role: ask.role.clone(), enabled: app.optimize_downloaded_media, bytes: move bytes }
+        run.optimizing = .Some(OptimizeWait { id: id.clone(), ask, url: "", bytes: input.bytes.len(), decode: DecodeWait { input: .Some(move input) } })
+        return .None
     }
     if url.is_empty() || !scope.is_empty() { return .Some(.Refuse(.Unsupported)) }
     if begin_web(app, mut run, runner, id, params, .Media(ask))? is .Some(reason) { return .Some(.Refuse(reason)) }
@@ -528,35 +552,75 @@ priv fn staged_video(path: str) -> Option<(str, str, i64)> needs { std.sys.Fs } 
     .Some((ext, std.enc.hex_32(hash.finish())[..24].clone(), stat.len.to_i64()))
 }
 
-priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, move body: Vec<u8>, file: Option<str> = .None) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let .Job(job) = run.purpose else { return .Refuse(.NotNow) }
-    let digest = ""
-    let byte_size = body.len().to_i64()
-    let extension = ""
-    if moving(ask.role) {
-        if file is .Some(path) {
-            let .Some((ext, hash, size)) = staged_video(path) else { return .Refuse(.BadMedia) }
-            extension = ext
-            digest = hash
-            byte_size = size
-        } else {
-            let .Some(ext) = video_extension(body) else { return .Refuse(.BadMedia) }
-            extension = ext
-        }
-    } else {
-        if file is .Some(path) {
-            let .Ok(bytes) = move (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PICTURE_BYTES.to_u64())) else { return .Refuse(.BadMedia) }
-            body = std.bytes.Bytes.into_vec(move bytes)
-        }
-        let .Some(opt) = move playcaddy.media.optimize_for_role(ask.role, body, app.optimize_downloaded_media) else { return .Refuse(.BadMedia) }
-        if opt.resized { diag(app.root, "media", "role=${ask.role} resized=${opt.width}x${opt.height}") }
-        extension = opt.extension
-        body = move opt.bytes
-        byte_size = body.len().to_i64()
+priv struct OptimizeWait {
+    id: jsonrpc.Id, ask: MediaAsk, url: str, bytes: u64, decode: DecodeWait,
+}
+
+priv fn transfer_size(body: Vec<u8>, file: Option<str>) -> u64 needs { std.sys.Fs } {
+    if file is .Some(path) && (try std.sys.Fs.lstat(path)) is .Ok(info) { return info.len }
+    body.len()
+}
+
+priv fn media_reply(app: AppRuntime, mut run: PluginRun, id: jsonrpc.Id, ask: MediaAsk, url: str, bytes: u64, result: HostAnswer, placed: bool)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let outcome = if placed { "placed" } else { "downloaded_discarded" }
+    let detail = match result {
+        .Reply(reply) => if reply == KEPT { "kept=true" } else { "placed=$placed" },
+        .Refuse(why) => "error=$why",
     }
-    if digest.is_empty() { digest = std.enc.hex_32(std.crypto.sha256(body))[..24].clone() }
+    web_event(app, run, .Media(ask.clone()), url, "$outcome bytes=$bytes $detail", result is .Refuse(_))
+    match result {
+        .Reply(reply) => run.talk.reply(id, reply),
+        .Refuse(why) => run.talk.refuse(id, why),
+    }
+}
+
+priv fn cancel_optimization(app: AppRuntime, run: PluginRun) needs { std.sys.Fs, std.sys.Clock, MediaOptimize } {
+    if run.optimizing is .Some(wait) {
+        cancel_decode(wait.decode)
+        web_event(app, run, .Media(wait.ask.clone()), wait.url, "downloaded_discarded bytes=${wait.bytes} cancelled=true", false)
+    }
+}
+
+priv fn poll_optimization(app: AppRuntime, mut run: PluginRun, mut runner: PluginRunner)
+    needs { std.sys.Fs, std.sys.Clock, MediaOptimize } {
+    let .Some(wait) = move std.mem.take(mut run.optimizing) else { return }
+    let .Some(result) = move poll_decode(mut wait.decode) else {
+        run.optimizing = .Some(move wait)
+        return
+    }
+    let before = runner.pictures.len()
+    let answer = try {
+        if media_locked(app, wait.ask.game_id, wait.ask.role)? { HostAnswer.Reply(KEPT.clone()) }
+        else if move result.picture is .Some(opt) {
+            if opt.resized { diag(app.root, "media", "role=${wait.ask.role} resized=${opt.width}x${opt.height}") }
+            let size = opt.bytes.len().to_i64()
+            publish_media(app, run, mut runner, wait.ask, move opt.bytes, .None, opt.extension, result.digest, size)?
+        } else { HostAnswer.Refuse(.BadMedia) }
+    }
+    media_reply(app, mut run, wait.id, wait.ask, wait.url, wait.bytes, answer.ok() ?? .Refuse(.Failed), runner.pictures.len() > before)
+}
+
+/// Videos retain their streaming, content-addressed atomic publication path.
+priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, move body: Vec<u8>, file: Option<str> = .None)
+    -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let (extension, digest, size) = if file is .Some(path) {
+        let .Some(staged) = staged_video(path) else { return .Refuse(.BadMedia) }
+        staged
+    } else {
+        let .Some(ext) = video_extension(body) else { return .Refuse(.BadMedia) }
+        (ext, std.enc.hex_32(std.crypto.sha256(body))[..24].clone(), body.len().to_i64())
+    }
+    publish_media(app, run, mut runner, ask, move body, file, extension, digest, size)?
+}
+
+priv fn publish_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, ask: MediaAsk, move body: Vec<u8>,
+    file: Option<str>, extension: str, digest: str, byte_size: i64) -> HostAnswer needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let .Job(job) = run.purpose else { return .Refuse(.NotNow) }
+    let w = job_writer(app, run, job)
     let db = app.database()?
     defer playcaddy.db.Database.close(move db)
+    if (try last_look(mut db, run.manifest, w)).is_err() { return .Refuse(.NotNow) }
     let game = playcaddy.db.get_game(mut db, ask.game_id) catch { e => {
         let _ = db_problem(app.root, "media.get_game game_id=${ask.game_id}", e)
         return .Refuse(.NotFound)
@@ -574,7 +638,6 @@ priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, a
         }
         if written.is_none() { return .Refuse(.Failed) }
     }
-    let w = job_writer(app, run, job)
     let target = "media.import/${ask.role}/${ask.game_id}${if ask.role == "screenshot" { "/${ask.key}" } else { "" }}"
     // Stays so when this was answered before, or when his own picture is there: then this file is nobody's.
     let placed = false
@@ -590,6 +653,11 @@ priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, a
     }
     let .Ok(result) = done else { return .Refuse(.Failed) }
     if !placed { return .Reply(result) }
+    if !ask.asset.is_empty() {
+        save_fetch(mut runner.fetch, mut db, "asset/${ask.game_id}/${ask.role}", FetchEntry {
+            fingerprint: ask.asset.clone(), verified_at: std.time.wall_ns() / 1_000_000_000, location,
+        })
+    }
     runner.stale = true
     runner.about = .None
     if !runner.changed.contains(ask.game_id) { runner.changed.push(ask.game_id) }
@@ -600,6 +668,7 @@ priv fn store_media(app: AppRuntime, run: PluginRun, mut runner: PluginRunner, a
 // A picker transfer never goes through add_keys or inherits lookup headers.
 // One outstanding image per session, using the reserved interactive slot.
 priv struct ArtTransfer {
+    decode: Option<DecodeWait> = .None,
     token: u64, apply: bool, url: str, max_bytes: u32, ticket: u64 = 0, redirects: u64 = 0,
     submitted: bool = false, retried: bool = false, file: Option<str> = .None,
 }
@@ -686,6 +755,15 @@ priv fn poll_artwork(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork
             }
         }
         if status == 200 && body.len() <= t.max_bytes.to_u64() {
+            if t.apply {
+                let input = MediaInput { role: step.role, enabled: app.optimize_downloaded_media, picker: true,
+                    width: item.width, height: item.height, bytes: move body, file: std.mem.take(mut file) }
+                t.decode = .Some(DecodeWait { input: .Some(move input) })
+                t.submitted = false
+                t.file = .None
+                p.transfer = .Some(move t)
+                return
+            }
             if file is .Some(path) {
                 if move (try std.sys.Fs.read_regular_bounded_nofollow(path, t.max_bytes.to_u64())) is .Ok(data) { bytes = std.bytes.Bytes.into_vec(move data) }
             } else { bytes = move body }
@@ -695,7 +773,24 @@ priv fn poll_artwork(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork
         r.preview = .Some(PickerPreview { token: t.token, role: step.role, bytes })
         return
     }
-    let path = apply_picked_artwork(app, p, t.token, bytes) catch { e => {
+    finish_pick(mut app, mut r, mut p, t.token, MediaOptimizeResult {})
+}
+
+priv fn poll_pick(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork) needs { std.sys.Fs, std.sys.Clock, MediaOptimize } {
+    let .Some(t) = move std.mem.take(mut p.transfer) else { return }
+    let .Some(wait) = move std.mem.take(mut t.decode) else { return }
+    let .Some(result) = move poll_decode(mut wait) else {
+        t.decode = .Some(move wait)
+        p.transfer = .Some(move t)
+        return
+    }
+    finish_pick(mut app, mut r, mut p, t.token, move result)
+}
+
+priv fn finish_pick(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork, token: u64, move result: MediaOptimizeResult)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(step) = p.session.current() else { return }
+    let path = apply_picked_artwork(app, p, token, move result) catch { e => {
         diag(app.root, "media", "picker game_id=${step.game_id} role=${step.role} error=$e", true)
         p.session.counts.failed += 1
         let reason = "No se pudo guardar la imagen. Se conserva la anterior."

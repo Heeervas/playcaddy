@@ -1,0 +1,107 @@
+namespace playcaddy.app
+
+/// Hold one page of ids and one shared waterfall, never a library of game
+/// records. Individual v1 steps use the visits in order (including repeats).
+/// Candidate resolvers can combine the visits for one provider before dispatch.
+priv struct RefreshPlanner {
+    ids: Vec<i64> = [], visits: Vec<RefreshVisit> = [], mode: RefreshMode = .MissingOnly,
+}
+
+priv fn plan_window(mut planner: RefreshPlanner, ids: Vec<i64>, start: u64) -> bool {
+    if start >= ids.len() {
+        planner.ids.clear()
+        return false
+    }
+    planner.ids = ids.slice(start, std.num.min(start + PAGE_SIZE, ids.len()))
+    true
+}
+
+priv fn refresh_planner(req: RefreshKind, eligible: Vec<str>) -> RefreshPlanner fails { AppError } {
+    let planner = RefreshPlanner {}
+    if req is .Metadata { priority, mode, .. } | .ImagesOnly { priority, mode, .. } {
+        planner.mode = mode
+        let wanted = requested(req)
+        if priority.is_empty() {
+            planner.visits = [provider_visit(id, wanted.fields, wanted.roles) for id in eligible]
+        } else {
+            planner.visits = refresh_visits(priority, eligible, wanted) catch { _ => fail AppError.Jobs }
+            if planner.visits.is_empty() { fail AppError.InvalidAction }
+        }
+    }
+    planner
+}
+
+priv fn pending_refresh(planner: RefreshPlanner, game: i64, existing: RefreshExisting, media: Vec<str>) -> Map<str, RefreshProposal> {
+    let pending: Map<str, RefreshProposal> = []
+    if !planner.ids.contains(game) { return pending }
+    for visit in planner.visits {
+        let fields = pending.remove(visit.provider) ?? RefreshProposal {}
+        let wanted = RefreshProposal { fields: visit.fields.clone(), roles: visit.roles.clone() }
+        let gaps = filter_proposal_for_refresh(existing, media, planner.mode, false, visit.roles, wanted)
+        fields.fields.append_move(move gaps.fields)
+        fields.roles.append_move(move gaps.roles)
+        if !fields.fields.is_empty() || !fields.roles.is_empty() { pending.insert(visit.provider.clone(), move fields) }
+    }
+    pending
+}
+
+@derive(Copy)
+priv enum CandidateStatus { Ok, Skip, Error, Deferred }
+
+/// One validated response per (batch, generation, game, provider). Facts stay
+/// encoded so lists, numeric scores (including zero) and strings retain type.
+priv struct MetadataCandidate {
+    batch_id: str, generation: u64, game_id: i64, provider: str, status: CandidateStatus,
+    facts: str = "{}", pictures: Map<str, str> = [],
+}
+
+priv struct ArbitrationLedger { batch_id: str, generation: u64, cancelled: bool = false }
+
+@derive(Eq)
+priv struct RefreshWinners {
+    facts: Map<str, str> = [], pictures: Map<str, str> = [], owners: Map<str, str> = [],
+    skipped_before_fetch: u64 = 0,
+}
+
+/// Reduce a closed set, not a stream of writes. Only winning URLs leave this
+/// boundary for fetch. Live claim and editor guards still apply at commit.
+priv fn arbitrate_game_candidates(ledger: ArbitrationLedger, planner: RefreshPlanner, game: i64,
+    existing: RefreshExisting, media: Vec<str>, responses: Vec<MetadataCandidate>) -> RefreshWinners {
+    let out = RefreshWinners {}
+    if ledger.cancelled || !planner.ids.contains(game) { return out }
+    let pending = pending_refresh(planner, game, existing, media)
+    let by_provider: Map<str, u64> = []
+    for i in 0..responses.len() {
+        let c = responses[i]
+        if c.game_id != game || c.batch_id != ledger.batch_id || c.generation != ledger.generation { continue }
+        out.skipped_before_fetch += c.pictures.len()
+        if c.status is .Error | .Skip { continue }
+        // Conflicting duplicate responses are not a tie to resolve by arrival.
+        let index = if by_provider.contains(c.provider) { responses.len() } else { i }
+        by_provider.insert(c.provider.clone(), index)
+    }
+    for visit in planner.visits {
+        let .Some(gaps) = pending.get_view(visit.provider) else { continue }
+        let .Some(index) = by_provider.lookup(visit.provider) else { continue }
+        let .Some(candidate) = responses.get_view(index) else { continue }
+        let facts = std.json.Cursor.new(candidate.facts)
+        for field in visit.fields {
+            if !gaps.fields.contains(field) || out.facts.contains(field) { continue }
+            let value = json_field(facts, field)
+            if value is "null" | "{}" { continue }
+            if value.starts_with("[") && field_of(facts, field) is .Some(array) && (try array.index(0)).is_err() { continue }
+            if value.starts_with("\"") && (std.json.decode<str>(value) ?? "").trim().is_empty() { continue }
+            out.facts.insert(field.clone(), value)
+            out.owners.insert(owner_field(field), visit.provider.clone())
+        }
+        for role in visit.roles {
+            if !gaps.roles.contains(role) || out.pictures.contains(role) { continue }
+            let .Some(url) = candidate.pictures.lookup(role) else { continue }
+            if !url.starts_with("https://") { continue }
+            out.pictures.insert(role.clone(), url)
+            out.owners.insert("media/$role", visit.provider.clone())
+            out.skipped_before_fetch -= 1
+        }
+    }
+    out
+}

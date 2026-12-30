@@ -95,3 +95,77 @@ test "store web: transient failure and wrong identity preserve the sealed sessio
         }
     }
 }
+
+priv layer StagedPicture: PluginWeb needs { std.sys.Fs } {
+    fn streams() -> bool { true }
+    fn ask(request: WebRequest) -> u64 {
+        let .Some(path) = request.output_file else { return 0 }
+        if (try std.sys.Fs.write(path, refresh_png())).is_err() { return 0 }
+        1
+    }
+    fn answer(ticket: u64) -> Option<WebReply> {
+        if ticket == 0 { return .Some(.NoAnswer) }
+        .Some(.Answer { status: 200, headers: [], body: [] })
+    }
+    fn forget(_ticket: u64) {}
+}
+
+priv struct DecodeProbe { input: Option<MediaInput> = .None, release: bool = false, cancelled: u64 = 0 }
+
+priv layer DelayedDecode(probe: view Mutex<DecodeProbe>): MediaOptimize needs { std.sys.Fs } {
+    fn submit(mut input: Option<MediaInput>) -> u64 {
+        probe.with { p => p.input = std.mem.take(mut input) }
+        42
+    }
+    fn poll(_ticket: u64) -> Option<MediaOptimizeResult> {
+        let ready: Option<MediaInput> = probe.with { p => if p.release { std.mem.take(mut p.input) } else { .None } }
+        let .Some(input) = move ready else { return .None }
+        .Some(optimize_media_input(move input))
+    }
+    fn cancel(ticket: u64) {
+        probe.with { p =>
+            p.cancelled = ticket
+            if p.input is .Some(job) { discard_download(job.file) }
+            p.input = .None
+        }
+    }
+}
+
+@tag("db_native")
+test "runner web media: staged ownership survives a delayed decode, rechecks locks and cancels forgotten work" {
+    for action in ["publish", "lock", "cancel"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPrograms, NoPlaces } {
+            let app = web_profile()?
+            let script = Mutex.new(Script { says: [READY, bring("cover", "stage"), WORKED] })
+            defer { let _ = Mutex.into_inner(move script) }
+            let probe = Mutex.new(DecodeProbe {})
+            defer { let _ = Mutex.into_inner(move probe) }
+            let runner = PluginRunner.new()
+            app.invoke("lootlog", "lootlog.add", .Some(7))?
+            provide { Scripted(script), StagedPicture, DelayedDecode(probe) } {
+                for _ in 0..6 { app.run_plugins_with_media(mut runner)? }
+                let .Some(input) = probe.with({ p => p.input.clone() }) else { fail NotFound {} }
+                let .Some(path) = input.file else { fail NotFound {} }
+                assert input.bytes.is_empty() && std.sys.Fs.exists(path)? && script.with({ s => s.told.len() }) == 2
+                if action == "cancel" {
+                    app.stop_plugins_with_media(mut runner)
+                    assert probe.with({ p => p.cancelled }) == 42
+                } else {
+                    if action == "lock" {
+                        let prefs = default_refresh_prefs()
+                        toggle_field_lock(mut prefs, "cover")
+                        app.save_settings([(REFRESH_DEFAULTS_KEY.clone(), std.json.encode(prefs))])?
+                    }
+                    probe.with { p => p.release = true }
+                    for _ in 0..6 { app.run_plugins_with_media(mut runner)? }
+                    assert script.with({ s => s.told[2].contains(if action == "lock" { "kept" } else { "imported" }) })
+                }
+                assert !std.sys.Fs.exists(path)?
+                let log = std.sys.Fs.read_text(std.path.join(app.root, "logs/playcaddy.log"))?
+                let outcome = if action == "publish" { "placed" } else { "downloaded_discarded" }
+                assert log.contains("$outcome bytes=${refresh_png().len()}")
+                assert app.metadata(7)?.game.cover_path.ends_with(".png") == (action == "publish")
+            }
+        }
+    }
+}

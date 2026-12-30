@@ -436,19 +436,17 @@ priv fn begin_refresh(mut db: bsqlite.Database, req: RefreshKind, plan: RefreshB
     let batch = "refresh-$next"
     let total = if store_refresh(req) { providers.len() } else { plan.total }
     let cursor = RefreshCursor { status: RefreshBatchStatus { batch_id: batch.clone(), kind_label: refresh_label(req), total }, providers, first_job: next, first_roles: first_roles.clone() }
+    let planner = refresh_planner(req, cursor.providers)?
     let start: u64 = 0
-    while start < plan.game_ids.len() {
-        let end = std.num.min(start + PAGE_SIZE, plan.game_ids.len())
-        put_refresh(mut db, batch, "${start / PAGE_SIZE}", std.json.encode(plan.game_ids.slice(start, end)))?
-        start = end
+    while plan_window(mut planner, plan.game_ids, start) {
+        put_refresh(mut db, batch, "${start / PAGE_SIZE}", std.json.encode(planner.ids))?
+        start += planner.ids.len()
     }
     let wanted = requested(req)
-    if req is .Metadata { priority, .. } | .ImagesOnly { priority, .. } {
-        if !priority.is_empty() {
-            cursor.visits = refresh_visits(priority, cursor.providers, wanted) catch { _ => fail AppError.Jobs }
-            if cursor.visits.is_empty() { fail AppError.InvalidAction }
-            cursor.providers = [v.provider.clone() for v in cursor.visits]
-        }
+    // Keep the compact legacy step shape when the whole selection is shared.
+    if req is .Metadata { priority, .. } | .ImagesOnly { priority, .. } && !priority.is_empty() {
+        cursor.visits = move planner.visits
+        cursor.providers = [v.provider.clone() for v in cursor.visits]
     }
     let missing = req is .ImagesOnly { mode: .MissingOnly, .. } | .Metadata { mode: .MissingOnly, .. }
     let step = RefreshStep { refresh_batch: batch.clone(), game_id: plan.game_ids.get(0) ?? 0, fields: wanted.fields, roles: wanted.roles,
@@ -554,11 +552,12 @@ priv fn reject_provider(mut db: bsqlite.Database, mut cursor: RefreshCursor, plu
 }
 
 /// Claim and successor change together. Delayed claims keep their lane and key.
-priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome, step: RefreshStep, changed: bool, limit: u64)
+priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord, outcome: playcaddy.jobs.Outcome, step: RefreshStep, changed: bool, limit: u64) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, AppError, playcaddy.jobs.Error, std.Overflow } {
     let _ = db.exec("BEGIN")?
     errdefer { let _ = try db.exec("ROLLBACK") }
     playcaddy.jobs.finish(mut db, job, outcome, std.time.wall_ns())?
+    let finished = false
     // A manual retry of a terminal step has no key; it cannot rewind the batch.
     if !job.idempotency_key.is_empty() {
         let cursor = cursor_for(mut db, step.refresh_batch)?
@@ -581,8 +580,10 @@ priv fn finish_refresh(mut db: bsqlite.Database, job: playcaddy.model.JobRecord,
             advance_lane(mut db, mut cursor, move lane, step, key)?
         }
         fill_refresh(mut db, mut cursor, step, key, limit)?
+        finished = cursor.lanes.is_empty()
     }
     let _ = db.exec("COMMIT")?
+    finished
 }
 
 priv fn drop_targets(mut db: bsqlite.Database, batch: str) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -641,8 +642,9 @@ priv fn prepare_refresh(app: AppRuntime, job: playcaddy.model.JobRecord) -> Opti
     }
     if step.game_id <= 0 { fail AppError.Jobs }
     // Unprioritized and already-queued batches can still carry the whole selection.
-    step.fields.retain { key => refresh_supplies(job.plugin, key) }
-    step.roles.retain { role => refresh_supplies(job.plugin, role) }
+    let visit = provider_visit(job.plugin, step.fields, step.roles)
+    step.fields = move visit.fields
+    step.roles = move visit.roles
     // Older versions supply the other three roles but have no icon support.
     if step.roles.contains("icon") {
         let capable = installed(app, job.plugin) is .Ready(m) && offers_search(m, "icon")

@@ -1,0 +1,74 @@
+namespace playcaddy.app
+
+@tag("db_native")
+test "fetch_cache web: a new runner reuses the current file, not a missing or displaced one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = web_profile()?
+        let png = refresh_png()
+        let (_, first, change) = brought(mut app, bring("cover", "first"), png, false)?
+        let .Some(saved) = change else { fail NotFound {} }
+        assert first == 1
+        let (reply, count, _) = brought(mut app, bring("cover", "again"), png, false)?
+        assert count == 0 && reply.contains("\"kept\":true")
+        let forced = bring("cover", "force").replace("\"url\":", "\"force\":true,\"url\":")
+        assert brought(mut app, forced, png, false)?.1 == 1
+        std.sys.Fs.remove(saved.pictures[0].2)?
+        assert brought(mut app, bring("cover", "repair"), png, false)?.1 == 1
+        let other = bring("cover", "replace").replace("example/p", "example/other")
+        assert brought(mut app, other, png, false)?.1 == 1
+        assert brought(mut app, bring("cover", "old"), png, false)?.1 == 1
+        let log = std.sys.Fs.read_text(std.path.join(app.root, "logs/playcaddy.log"))?
+        assert log.contains("cache_hit bytes=0") && log.contains("placed bytes=${png.len()}")
+    }
+}
+
+@tag("db_native")
+test "fetch_cache identity: persisted hits, positive and negative expiry, name and platform invalidation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = runner_profile()?
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let cache = FetchCache {}
+        let raw = r#"{"name":"One","external_ids":{"igdb":"78"},"platforms":["Linux"],"sources":[{"plugin_id":"steam-library","store_game_id":"12"},{"plugin_id":"gog-library","store_game_id":"34"}],"links":[{"url":"https://www.igdb.com/games/one"},{"url":"https://www.pcgamingwiki.com/wiki/One"},{"url":"https://www.steamgriddb.com/game/56"}]}"#
+        let ids = refresh_identity(mut cache, mut db, 7, std.json.Cursor.new(raw), 0)
+        assert ids.get("steam_appid")? == "12" && ids.get("gog_id")? == "34" && ids.get("igdb_slug")? == "one"
+        assert ids.get("igdb_id")? == "78" && ids.get("pcgw_page")? == "One" && ids.get("sgdb_id")? == "56"
+        let fingerprint = cache.recent.get("identity/7")?.fingerprint
+        cache = FetchCache {}
+        assert cached_fetch(mut cache, mut db, "identity/7", fingerprint, DAY_SECONDS) is .Some(hit) && hit.ids == ids
+        assert cached_fetch(mut cache, mut db, "identity/7", fingerprint, 30 * DAY_SECONDS).is_none()
+        let _ = refresh_identity(mut cache, mut db, 7, std.json.Cursor.new(raw.replace("\"One\"", "\"Two\"")), 1)
+        assert cache.recent.get("identity/7")?.fingerprint != fingerprint
+        let _ = refresh_identity(mut cache, mut db, 7, std.json.Cursor.new(raw.replace("Linux", "Windows")), 2)
+        assert cache.recent.get("identity/7")?.fingerprint != fingerprint
+        assert refresh_identity(mut cache, mut db, 8, std.json.Cursor.new("{}"), 0).is_empty()
+        let miss = cache.recent.get("identity/8")?.fingerprint
+        assert cached_fetch(mut cache, mut db, "identity/8", miss, DAY_SECONDS - 1).is_some()
+        assert cached_fetch(mut cache, mut db, "identity/8", miss, DAY_SECONDS).is_none()
+    }
+}
+
+@tag("db_native")
+test "fetch_cache refresh: a preferred cache hit claims the role before the fallback provider can fetch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces } {
+        let app = refresh_profile()?
+        app.save_settings([("plugins.enabled_plugins", r#"["steam-metadata","gog-metadata"]"#)])?
+        let script = Mutex.new(Script { says: [READY, bring("cover", "winner"), WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let picture = WebReply.Answer { status: 200, headers: [], body: refresh_png() }
+        let web = Mutex.new(WebScript { replies: [picture.clone(), picture] })
+        defer { let _ = Mutex.into_inner(move web) }
+        let runner = PluginRunner.new()
+        let req = RefreshKind.ImagesOnly { scope: .Game(7), mode: .RefreshEligible, roles: ["cover"], providers: ["steam-metadata", "gog-metadata"] }
+        provide { Scripted(script), Served(web) } {
+            for i in 0..2 {
+                let batch = app.enqueue_refresh_batch(req)?
+                turns(mut app, mut runner, 12)?
+                let status = app.refresh_batch_status(batch.batch_id)?
+                assert status.completed == 1 && status.skipped == i
+            }
+        }
+        assert script.with({ s => s.started == 2 && s.told[2].contains("kept") })
+        assert web.with({ w => w.asked.len() }) == 1
+    }
+}

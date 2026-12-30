@@ -1,0 +1,57 @@
+namespace playcaddy.gui
+
+/// One credit covers queued, decoding AND uncollected data. Backpressured
+/// transfers keep only their staged path in the library service on Windows.
+priv struct MediaDesk {
+    next: u64 = 0, ticket: u64 = 0, forgotten: bool = false,
+    input: Option<playcaddy.app.MediaInput> = .None,
+    ready: Option<playcaddy.app.MediaOptimizeResult> = .None,
+}
+
+priv layer MediaDoor(wake: view std.sync.Channel<u64>, desk: view Shared<Mutex<MediaDesk>>): playcaddy.app.MediaOptimize needs { std.sys.Fs } {
+    fn submit(mut input: Option<playcaddy.app.MediaInput>) -> u64 {
+        let ticket = desk.with_mutex { d =>
+            if d.ticket != 0 || input.is_none() { return 0u64 }
+            d.next += 1
+            d.ticket = d.next
+            d.forgotten = false
+            d.input = std.mem.take(mut input)
+            d.ticket
+        }
+        // Coalescing wakeups is safe: the slot, not the channel, owns input.
+        if ticket != 0 { let _ = wake.try_send(ticket) }
+        ticket
+    }
+    fn poll(ticket: u64) -> Option<playcaddy.app.MediaOptimizeResult> {
+        desk.with_mutex { d =>
+            if d.ticket != ticket || d.ready.is_none() { return .None }
+            d.ticket = 0
+            std.mem.take(mut d.ready)
+        }
+    }
+    fn cancel(ticket: u64) {
+        let pending: Option<playcaddy.app.MediaInput> = desk.with_mutex { d =>
+            if d.ticket != ticket { return .None }
+            if d.input.is_none() && d.ready.is_none() {
+                // Do not release a live raster's reservation early.
+                d.forgotten = true
+                return .None
+            }
+            d.ticket = 0
+            d.ready = .None
+            std.mem.take(mut d.input)
+        }
+        if pending is .Some(job) { playcaddy.app.discard_download(job.file) }
+    }
+}
+
+priv fn serve_media(wake: std.sync.Channel<u64>, desk: Shared<Mutex<MediaDesk>>) needs { std.sys.Fs } {
+    while (try wake.recv()).is_ok() {
+        let .Some(job) = move desk.with_mutex({ d => std.mem.take(mut d.input) }) else { continue }
+        let result: Option<playcaddy.app.MediaOptimizeResult> = .Some(playcaddy.app.optimize_media_input(move job))
+        desk.with_mutex { d =>
+            if d.forgotten { d.ticket = 0 }
+            else { d.ready = std.mem.take(mut result) }
+        }
+    }
+}

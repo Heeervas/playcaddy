@@ -1,0 +1,100 @@
+namespace playcaddy.app
+
+priv fn candidate(id: str, facts: str, status: CandidateStatus = .Ok) -> MetadataCandidate {
+    let c = MetadataCandidate { batch_id: "batch", generation: 3, game_id: 7, provider: id.clone(), status, facts: facts.clone() }
+    for role in ["cover", "logo", "background", "icon"] { c.pictures.insert(role.clone(), "https://example.org/$id/$role") }
+    c
+}
+
+test "refresh_planner: exact waterfall owners, JSON and URLs survive shuffled and reversed arrivals" {
+    let prefs = default_refresh_prefs()
+    prefs.fields[3].enabled = true
+    let existing = RefreshExisting { nonempty: ["critic_score"], manual: ["genre", "media/icon"] }
+    let ledger = ArbitrationLedger { batch_id: "batch", generation: 3 }
+    let providers: Vec<str> = ["steamgriddb", "steam-metadata", "igdb-metadata"]
+    let grid = candidate("steamgriddb", "{}")
+    let steam = candidate("steam-metadata", r#"{"description":" ","genres":["RPG"],"critic_score":0}"#)
+    let igdb = candidate("igdb-metadata", r#"{"description":"Fallback","critic_score":85}"#)
+    for missing in [true, false] {
+        prefs.missing_only = missing
+        let plan = refresh_planner(build_refresh_request(prefs, .AllLibrary), providers)?
+        assert plan_window(mut plan, [7], 0)
+        // Independent expected result of the ordered v1 waterfall. Hand-cleared
+        // genres and icon are absent, even when revalidating existing fields.
+        let expected = RefreshWinners { skipped_before_fetch: if missing { 10 } else { 9 } }
+        expected.facts.insert("description", "\"Fallback\"")
+        expected.owners.insert("description", "igdb-metadata")
+        expected.pictures.insert("cover", "https://example.org/steamgriddb/cover")
+        expected.owners.insert("media/cover", "steamgriddb")
+        expected.pictures.insert("logo", "https://example.org/steam-metadata/logo")
+        expected.owners.insert("media/logo", "steam-metadata")
+        if !missing {
+            expected.pictures.insert("background", "https://example.org/steamgriddb/background")
+            expected.owners.insert("media/background", "steamgriddb")
+            expected.facts.insert("critic_score", "0")
+            expected.owners.insert("critic_score", "steam-metadata")
+        }
+        // All six permutations, including reverse, plus seeded shuffles.
+        let seed = 41u64
+        let rows: Vec<MetadataCandidate> = [grid.clone(), steam.clone(), igdb.clone()]
+        for i in 0..18 {
+            seed = (seed * 48271) % 2147483647
+            let a = if i < 6 { i / 2 } else { seed % 3 }
+            let b = (a + 1 + (if i < 6 { i } else { seed }) % 2) % 3
+            let arrivals: Vec<MetadataCandidate> = [rows[a].clone(), rows[b].clone(), rows[3 - a - b].clone()]
+            assert arbitrate_game_candidates(ledger, plan, 7, existing, ["background"], arrivals) == expected
+        }
+    }
+}
+
+test "refresh_planner: a window fences games, generations and cancellation; unlock restores priority" {
+    let ids = [i.to_i64() for i in 1..131]
+    let prefs = default_refresh_prefs()
+    let providers: Vec<str> = ["steam-metadata", "steamgriddb"]
+    let ledger = ArbitrationLedger { batch_id: "batch", generation: 3 }
+    let existing = RefreshExisting {}
+    let grid = candidate("steamgriddb", "{}")
+    let fallback = candidate("steam-metadata", "{}")
+    toggle_field_lock(mut prefs, "cover")
+    let plan = refresh_planner(build_refresh_request(prefs, .AllLibrary), providers)?
+    assert plan_window(mut plan, ids, 0) && plan.ids.len() == 128
+    assert arbitrate_game_candidates(ledger, plan, 7, existing, [], [grid.clone()]).pictures.get_view("cover").is_none()
+    toggle_field_lock(mut prefs, "cover")
+    plan = refresh_planner(build_refresh_request(prefs, .AllLibrary), providers)?
+    assert plan_window(mut plan, ids, 0)
+    let pending = pending_refresh(plan, 7, existing, [])
+    assert pending.get("steamgriddb")?.roles == ["cover", "background", "logo"]
+    for status in [CandidateStatus.Error, .Skip, .Deferred] {
+        let failed = candidate("steamgriddb", "{}", status)
+        if status is .Deferred { failed.pictures.clear() }
+        let result = arbitrate_game_candidates(ledger, plan, 7, existing, [], [fallback.clone(), failed])
+        assert result.owners.get("media/cover")? == "steam-metadata"
+    }
+    let both: Vec<MetadataCandidate> = [fallback.clone(), grid.clone()]
+    assert arbitrate_game_candidates(ledger, plan, 7, existing, [], both).owners.get("media/cover")? == "steamgriddb"
+    ledger.batch_id = "other"
+    assert arbitrate_game_candidates(ledger, plan, 7, existing, [], both) == RefreshWinners {}
+    ledger.batch_id = "batch"
+    ledger.cancelled = true
+    assert arbitrate_game_candidates(ledger, plan, 7, existing, [], both) == RefreshWinners {}
+    ledger.cancelled = false
+    ledger.generation += 1
+    assert arbitrate_game_candidates(ledger, plan, 7, existing, [], both) == RefreshWinners {}
+    ledger.generation -= 1
+    assert plan_window(mut plan, ids, 128) && plan.ids == [129, 130]
+    assert arbitrate_game_candidates(ledger, plan, 7, existing, [], both) == RefreshWinners {}
+}
+
+
+test "refresh_planner: legacy order and deferred partial data fill only concrete fields" {
+    let providers: Vec<str> = ["steam-metadata", "igdb-metadata"]
+    let req = RefreshKind.Metadata { scope: .Game(7), mode: .RefreshEligible, fields: ["description", "genres"], providers: providers.clone() }
+    let plan = refresh_planner(req, providers)?
+    assert plan_window(mut plan, [7], 0)
+    let first = candidate("steam-metadata", r#"{"description":"Ready","genres":[ ]}"#, .Deferred)
+    let second = candidate("igdb-metadata", r#"{"description":"Other","genres":["Puzzle"]}"#)
+    let ledger = ArbitrationLedger { batch_id: "batch", generation: 3 }
+    let won = arbitrate_game_candidates(ledger, plan, 7, RefreshExisting {}, [], [second, first])
+    assert won.owners.get("description")? == "steam-metadata" && won.owners.get("genre")? == "igdb-metadata"
+    assert won.facts.get("genres")? == r#"["Puzzle"]"# && won.pictures.is_empty()
+}

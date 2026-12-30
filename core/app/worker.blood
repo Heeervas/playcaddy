@@ -62,9 +62,25 @@ priv fn enqueue_work(mut app: AppRuntime, request: playcaddy.jobs.Request) -> i6
 }
 
 priv fn read_jobs(mut app: AppRuntime, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let jobs = app.queue.snapshot(mut db, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
+    maybe_refresh_activity(mut app, mut db, true)?
+}
+
+priv fn sync_waiting(mut app: AppRuntime, mut db: bsqlite.Database) needs { std.sys.Fs } fails { AppError } {
     // The list he sees ends at the newest ones; the work that waits does not.
     app.waiting = playcaddy.jobs.count_queued(mut db) catch { _ => fail AppError.Jobs }
+}
+
+/// The claim loop cannot wait for the next presentation deadline. A final
+/// completion must also replace the last progress row, even on a frozen clock.
+priv fn maybe_refresh_activity(mut app: AppRuntime, mut db: bsqlite.Database, force: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    sync_waiting(mut app, mut db)?
+    if !force && std.sys.Clock.now() < app.next_progress {
+        if app.waiting > 0 { return }
+        let active = db.query("SELECT 1 FROM jobs WHERE status IN ('Running','Paused') LIMIT 1") catch { _ => fail AppError.Jobs }
+        if !active.rows.is_empty() { return }
+    }
+    let jobs = app.queue.snapshot(mut db, std.time.wall_ns()) catch { _ => fail AppError.Jobs }
     let drawer = playcaddy.activity_drawer.ActivityDrawerState.new()
     // An older lane can outlive every sibling. Project the committed cursor once
     // per batch, not the count captured when this particular step was queued.
@@ -94,7 +110,8 @@ priv fn read_jobs(mut app: AppRuntime, mut db: bsqlite.Database) needs { std.sys
         }
     }
     app.drawer = move drawer
-    app.next_progress = std.sys.Clock.now() + 1_000_000_000
+    app.activity_revision += 1
+    app.next_progress = std.sys.Clock.now() + 250_000_000
 }
 
 priv fn live_refresh_count(mut db: bsqlite.Database, step: RefreshStep) -> u64 needs { std.sys.Fs } fails { AppError } {
@@ -134,12 +151,16 @@ priv fn batch_detail(status: RefreshBatchStatus) -> str {
     if parts.is_empty() { "Sin cambios" } else { std.text.join(parts, " · ") }
 }
 
-/// The renderer never polls SQL. Refresh outstanding claims at most once per
+/// The renderer never polls SQL. Refresh outstanding claims at most four times per
 /// second, and force a snapshot after the gameplay pause overlay changes.
+pub fn AppRuntime.flush_game_activity(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if !app.read_only && app.next_progress == 0 { refresh_progress(mut app)? }
+}
+
 priv fn refresh_progress(mut app: AppRuntime) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if std.sys.Clock.now() < app.next_progress { return }
     let header = app.drawer.header()
-    if header.active == 0 && app.waiting == 0 { return }
+    if header.active == 0 && header.queued == 0 && app.waiting == 0 { return }
     let db = raw_connection(app.root)?
     defer bsqlite.Database.close(move db)
     read_jobs(mut app, mut db)?

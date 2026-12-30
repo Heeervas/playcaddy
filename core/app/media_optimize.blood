@@ -1,0 +1,67 @@
+namespace playcaddy.app
+
+/// The producer owns the staged file until submit takes the input. After
+/// admission only the worker (or its queue on cancellation) may unlink it.
+pub struct MediaInput {
+    pub role: str, pub enabled: bool, pub bytes: Vec<u8> = [], pub file: Option<str> = .None,
+    pub picker: bool = false, pub width: u32 = 0, pub height: u32 = 0,
+}
+
+pub struct MediaOptimizeResult {
+    pub picture: Option<playcaddy.media.OptimizedPicture> = .None,
+    pub digest: str = "",
+}
+
+pub service MediaOptimize {
+    /// A zero ticket leaves input untouched. Retry on the next service turn.
+    fn submit(mut input: Option<MediaInput>) -> u64;
+    fn synchronous() -> bool { false }
+    fn poll(ticket: u64) -> Option<MediaOptimizeResult>;
+    fn cancel(ticket: u64);
+}
+
+pub fn optimize_media_input(move input: MediaInput) -> MediaOptimizeResult needs { std.sys.Fs } {
+    defer { discard_download(input.file) }
+    let bad = MediaOptimizeResult {}
+    if input.file is .Some(path) {
+        let .Ok(data) = move (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PICTURE_BYTES.to_u64())) else { return bad }
+        input.bytes = std.bytes.Bytes.into_vec(move data)
+    }
+    if input.bytes.len() > MAX_PICTURE_BYTES.to_u64() { return bad }
+    if input.picker {
+        let .Some((w, h, _)) = playcaddy.media.validate_artwork_bytes(input.role, input.bytes) else { return bad }
+        if input.width != 0 && (input.width != w || input.height != h) { return bad }
+    }
+    let .Some(pic) = move playcaddy.media.optimize_for_role(input.role, input.bytes, input.enabled) else { return bad }
+    let digest = std.enc.hex_32(std.crypto.sha256(pic.bytes))[..24].clone()
+    MediaOptimizeResult { picture: .Some(move pic), digest }
+}
+
+/// Test and headless hosts consume the answer in the submitting turn.
+pub layer InlineMediaOptimize: MediaOptimize needs { std.sys.Fs } {
+    let slot: Mutex<Option<MediaOptimizeResult>> = Mutex.new(.None)
+    fn submit(mut input: Option<MediaInput>) -> u64 {
+        let .Some(job) = move std.mem.take(mut input) else { return 0 }
+        let ready: Option<MediaOptimizeResult> = .Some(optimize_media_input(move job))
+        slot.with { s => s = std.mem.take(mut ready) }
+        1
+    }
+    fn synchronous() -> bool { true }
+    fn poll(_ticket: u64) -> Option<MediaOptimizeResult> { slot.with { s => std.mem.take(mut s) } }
+    fn cancel(_ticket: u64) { slot.with { s => s = .None } }
+}
+
+priv struct DecodeWait { input: Option<MediaInput>, ticket: u64 = 0 }
+
+priv fn poll_decode(mut wait: DecodeWait) -> Option<MediaOptimizeResult> needs { MediaOptimize } {
+    if wait.ticket == 0 {
+        wait.ticket = MediaOptimize.submit(mut wait.input)
+        if wait.ticket == 0 || !MediaOptimize.synchronous() { return .None }
+    }
+    MediaOptimize.poll(wait.ticket)
+}
+
+priv fn cancel_decode(wait: DecodeWait) needs { std.sys.Fs, MediaOptimize } {
+    if wait.input is .Some(job) { discard_download(job.file) }
+    if wait.ticket != 0 { MediaOptimize.cancel(wait.ticket) }
+}
