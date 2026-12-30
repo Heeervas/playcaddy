@@ -173,6 +173,11 @@ pub struct SimpleImportEntry {
     pub source: str = "",
     pub tags: Vec<str> = [],
     pub line: u64 = 0,
+    pub identity: str = "",
+    pub install_directory: str = "",
+    pub executable: str = "",
+    pub play_uri: str = "",
+    pub minutes: i64 = 0,
 }
 
 pub enum MatchKind {
@@ -181,12 +186,14 @@ pub enum MatchKind {
     SimilarExisting { existing_id: i64, existing_name: str, score_pct: u64 },
 }
 
-pub struct SimpleImportPreview { pub entry: SimpleImportEntry, pub kind: MatchKind }
+pub struct SimpleImportPreview { pub entry: SimpleImportEntry, pub kind: MatchKind, pub known: bool = false }
 
 pub struct SimpleImportReport {
     pub created_ids: Vec<i64> = [],
     pub skipped_duplicates: u64 = 0,
     pub similar_matches: Vec<SimpleImportPreview> = [],
+    pub rows: u64 = 0,
+    pub notes: Vec<str> = [],
     pub invalid_lines: Vec<u64> = [],
     pub enrichment: Vec<RefreshKind> = [],
 }
@@ -206,32 +213,6 @@ priv fn strip_marker(line: str) -> str {
         return line[i + 2..].trim()
     }
     line.clone()
-}
-
-priv fn parse_import(raw: str, mut report: SimpleImportReport) -> Vec<SimpleImportEntry> fails { AppError } {
-    if raw.len() > 65_536 { fail AppError.InvalidAction }
-    let entries: Vec<SimpleImportEntry> = []
-    let seen: Set<str> = []
-    let lines = raw.lines()
-    if lines.len() > 500 { fail AppError.InvalidAction }
-    for i in 0..lines.len() {
-        let line = lines[i].trim()
-        if line.is_empty() || line.starts_with("#") || line.starts_with("//") { continue }
-        let parts = strip_marker(line).split("|")
-        let name = (parts.get(0) ?? "").trim()
-        let key = import_key(name)
-        if parts.len() > 4 || key.is_empty() || !title_allowed(name) || has_control(line) {
-            report.invalid_lines.push(i + 1)
-            continue
-        }
-        if !seen.insert(key) {
-            report.skipped_duplicates += 1
-            continue
-        }
-        let tags = manual_terms((parts.get(3) ?? "").split(","))?
-        entries.push(SimpleImportEntry { name, line: i + 1, platform: (parts.get(1) ?? "").trim(), source: (parts.get(2) ?? "").trim(), tags })
-    }
-    entries
 }
 
 /// Refuse the whole paste over either limit, never silently import a prefix.
@@ -307,10 +288,17 @@ priv fn build_enrichment_plan(created_ids: Vec<i64>) -> Vec<RefreshKind> {
 
 priv fn simple_form(entry: SimpleImportEntry, options: SimpleImportOptions) -> playcaddy.model.GameForm fails { AppError } {
     let system = if entry.platform.is_empty() { options.default_platform.trim() } else { entry.platform.clone() }
-    manual_form(ManualGameInput {
+    let form = manual_form(ManualGameInput {
+        install_directory: entry.install_directory.clone(), executable_path: entry.executable.clone(),
         name: entry.name.clone(), source: if entry.source.is_empty() { options.default_source.clone() } else { entry.source.clone() },
         platforms: if system.is_empty() { [] } else { [system] }, tags: if entry.tags.is_empty() { options.default_tags.clone() } else { entry.tags.clone() },
     })?
+    if !entry.play_uri.is_empty() {
+        let file_actions = std.mem.take(mut form.actions)
+        form.actions.push(playcaddy.model.ActionForm { name: "Jugar", kind: "URL", path: entry.play_uri.clone(), is_play: true })
+        for action in move file_actions { form.actions.push(action) }
+    }
+    form
 }
 
 pub struct SimpleImportOptions {
@@ -321,16 +309,48 @@ pub struct SimpleImportOptions {
     pub auto_enrich: bool = true,
 }
 
+// A source identity survives a later title edit, even for a hidden game. Never
+// treat a display label (Steam, GOG, ...) as the provider of these records.
+priv fn list_matches(mut db: playcaddy.db.Database, entries: Vec<SimpleImportEntry>) -> Vec<SimpleImportPreview>
+    needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+    let titles = playcaddy.db.library_titles(mut db)?
+    let bound: Map<str, i64> = []
+    for (id, provider, key) in playcaddy.db.load_store_products(mut db)? {
+        if provider == SIMPLE_LISTS { bound.insert(key.clone(), id) }
+    }
+    let previews = import_preview(titles, entries)
+    for preview in mut previews {
+        if bound.lookup(preview.entry.identity) is .Some(id) {
+            preview.known = true
+            preview.kind = .ExactDuplicate { existing_id: id, existing_name: preview.entry.name.clone() }
+        }
+    }
+    previews
+}
+
+pub fn AppRuntime.check_simple_list(app: AppRuntime, raw: str) -> (Vec<SimpleImportPreview>, SimpleImportReport)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let report = SimpleImportReport {}
+    let entries = parse_import(raw, mut report)?
+    if entries.is_empty() { return ([], report) }
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let matches = list_matches(mut db, entries) catch { _ => fail AppError.Database }
+    (matches, report)
+}
+
+priv struct ListedGame { form: playcaddy.model.GameForm, identity: str, seconds: i64 }
+
 priv fn import_forms(previews: Vec<SimpleImportPreview>, options: SimpleImportOptions, mut report: SimpleImportReport)
-    -> Vec<playcaddy.model.GameForm> fails { AppError } {
-    let forms: Vec<playcaddy.model.GameForm> = []
+    -> Vec<ListedGame> fails { AppError } {
+    let forms: Vec<ListedGame> = []
     for preview in previews {
-        if options.skip_duplicates && preview.kind is .ExactDuplicate { .. } {
+        if preview.known || (options.skip_duplicates && preview.kind is .ExactDuplicate { .. }) {
             report.skipped_duplicates += 1
             continue
         }
         if preview.kind is .SimilarExisting { .. } { report.similar_matches.push(preview.clone()) }
-        forms.push(simple_form(preview.entry, options)?)
+        forms.push(ListedGame { form: simple_form(preview.entry, options)?, identity: preview.entry.identity.clone(), seconds: preview.entry.minutes * 60 })
     }
     forms
 }
@@ -339,22 +359,30 @@ priv fn import_forms(previews: Vec<SimpleImportPreview>, options: SimpleImportOp
 /// never look like an import failure and prompt the caller to insert twice.
 pub fn AppRuntime.import_simple_list(mut app: AppRuntime, raw: str, options: SimpleImportOptions = SimpleImportOptions {}) -> SimpleImportReport
     needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    import_list(mut app, raw, options, "")?
+}
+
+priv fn import_list(mut app: AppRuntime, raw: str, options: SimpleImportOptions, format: str) -> SimpleImportReport
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if app.read_only { fail AppError.InvalidAction }
     let report = SimpleImportReport {}
-    let entries = parse_import(raw, mut report)?
+    let entries = parse_import(raw, mut report, format)?
     if entries.is_empty() { return report }
     {
         let db = app.database()?
         defer playcaddy.db.Database.close(move db)
         db.with_transaction({ mut tx: playcaddy.db.Database =>
-            let titles = playcaddy.db.library_titles(mut tx)?
-            let forms = import_forms(import_preview(titles, entries), options, mut report)?
-            for form in forms {
-                report.created_ids.push(playcaddy.db.insert_manual_game(mut tx, form)?)
+            let forms = import_forms(list_matches(mut tx, entries)?, options, mut report)?
+            for game in forms {
+                let id = playcaddy.db.insert_manual_game(mut tx, game.form, game.seconds)?
+                playcaddy.db.upsert_game_source(mut tx, playcaddy.db.GameSource {
+                    game_id: id, plugin_id: SIMPLE_LISTS, store_game_id: game.identity.clone(), origin: SIMPLE_LISTS,
+                })?
+                report.created_ids.push(id)
             }
         }) catch { AppError.InvalidAction => fail AppError.InvalidAction, _ => fail AppError.Database }
     }
-    if !report.created_ids.is_empty() { reload_library(mut app) }
+    if format.is_empty() && !report.created_ids.is_empty() { reload_library(mut app) }
     if options.auto_enrich { report.enrichment = build_enrichment_plan(report.created_ids) }
     report
 }

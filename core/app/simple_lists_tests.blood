@@ -1,0 +1,74 @@
+namespace playcaddy.app
+
+test "absorb_e simple-game-import keeps the Lua digest and recognizes lists, BOM, aliases and RFC quoting" {
+    let csv = "\u{feff}title,platform,source\r\nPortal™  2,PC,Disc\r\n"
+    assert parse_simple_list("Title\n\"Game, Deluxe\"")[0].name == "Game, Deluxe"
+    assert parse_simple_list("Nova\n{\"title\":\"Nova\"}").len() == 1
+    assert parse_simple_list("title,platform\nDoom,PC\nDoom,Switch").len() == 2
+    assert parse_simple_list(csv)[0].identity == "sgi:32753edf066255ee"
+    let semis = parse_simple_list("name;tags;playtime\n\"One; \"\"Two\"\"\";a|b;12")
+    assert semis.len() == 1 && semis[0].name == "One; \"Two\"" && semis[0].minutes == 12 && semis[0].tags == ["a", "b"]
+    assert parse_simple_list("name\tplatform\nNova\tPC")[0].platform == "PC"
+    let array = parse_simple_list(r#"[{"name":"Nova","tags":["x","X"],"platform":null,"playtime":5}]"#)
+    assert array.len() == 1 && array[0].tags == ["x"] && array[0].minutes == 5
+    assert parse_simple_list("A\n{\"title\":\"B\"}\n{\"name\":\"C\"}").len() == 3
+    for bad in ["title,name\na,b", "platform,source\na,b", "title,source\na,b\n\"b,c", "name,platform\na\"b,e", "[{]"] {
+        let report = SimpleImportReport {}
+        assert parse_import(bad, mut report)?.is_empty() && !report.notes.is_empty()
+    }
+}
+
+test "absorb_e simple-game-import refuses launcher escapes without dropping good rows" {
+    for bin in ["cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "bash", "sh", "python", "node", "java", "rundll32", "regsvr32", "msiexec"] {
+        assert parse_simple_list("title,exe\nBad,C:/$bin.exe").is_empty()
+    }
+    for path in ["C:/../run.exe", "//host/share/run.exe", "C:/a:b.exe", "C:/a&b.exe", "C:/COM0/run.exe", "C:/NUL.exe", "C:/Lpt8.exe", "bin.exe"] {
+        assert parse_simple_list("title,executable\nBad,$path").is_empty()
+    }
+    for uri in ["http://x", "itch://games/5", "playcaddy://x", "steam:foo&&x", "steam:run?x&&y", "steam:foo;bar", "steam:"] {
+        let report = SimpleImportReport {}
+        let rows = parse_import("title,uri\nBad,$uri\nGood,steam://run/3", mut report)?
+        assert rows.len() == 1 && rows[0].name == "Good" && report.invalid_lines == [2] && report.notes[0].contains("Enlace")
+    }
+}
+
+@tag("db_native")
+test "absorb_e folder batch preserves old identities across renames and reimports, tags, actions and playtime" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        let folder = "/profile/plugin-files/simple-game-import"
+        std.sys.Fs.make_dir_all(folder)?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            playcaddy.db.upsert_game_source(mut db, playcaddy.db.GameSource { game_id: 7, plugin_id: SIMPLE_LISTS, store_game_id: "sgi:32753edf066255ee", origin: SIMPLE_LISTS })?
+        }
+        let raw = "name,platform,source,install_directory,exe,uri,tags,playtime\nPortal 2,PC,Disc\nQuest,PC,Local,D:/Quest,bin/game.exe,steam://run/3,one;two,90"
+        std.sys.Fs.write("$folder/A.CSV", std.bytes.of_str(raw))?
+        std.sys.Fs.write("$folder/B.txt", std.bytes.of_str("Nova\nOrbit"))?
+        std.sys.Fs.write("$folder/C.jsonl", std.bytes.of_str("{\"name\":\"Snow\"}\nbad"))?
+        std.sys.Fs.write("$folder/D.txt", [65u8 for _ in 0..65537])?
+        std.sys.Fs.write("/profile/away.txt", std.bytes.of_str("Outside"))?
+        std.sys.Fs.symlink("/profile/away.txt", "$folder/link.txt")?
+        let report = app.import_folder_lists()?
+        assert report.files.len() == 4 && report.created == 3
+        assert report.files[0].1.skipped_duplicates == 1 && report.files[1].1.skipped_duplicates == 1
+        assert report.files[2].1.invalid_lines == [2] && !report.files[3].1.notes.is_empty()
+        let id = report.files[0].1.created_ids[0]
+        assert app.import_folder_lists()?.created == 0
+        assert app.import_simple_list(raw, SimpleImportOptions { skip_duplicates: false })?.created_ids.is_empty()
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert playcaddy.db.get_game(mut db, id)?.imported_playtime_s == 5400
+            let form = playcaddy.db.load_game_form(mut db, id)?
+            assert form.names("tag").len() == 2 && form.actions.len() == 2
+            assert form.actions[0].kind == "URL" && form.actions[1].path == r"D:\Quest\bin\game.exe"
+            let sources = playcaddy.db.list_game_sources(mut db, id)?
+            assert sources.len() == 1 && sources[0].plugin_id == SIMPLE_LISTS && sources[0].store_game_id.starts_with("sgi:")
+        }
+        for i in 0..7 { std.sys.Fs.write("$folder/$i.txt", std.bytes.of_str("Too many"))? }
+        assert (try app.import_folder_lists()).is_err()
+    }
+}

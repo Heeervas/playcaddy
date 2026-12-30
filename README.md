@@ -4,10 +4,14 @@ PlayCaddy is a local-first game library and launcher for Windows x64. Browse a c
 
 **Alpha:** This is a source build, not a supported release. Store sign-in and several integrations are incomplete. The redesigned UI still needs Windows performance, controller and focus testing. Use a disposable profile and a backed-up snapshot for import experiments. See [current status](STATE.md).
 
+## Local imports
+
+Use **+ Añadir → Importar títulos** to preview pasted titles, CSV/TSV or JSON, or to import up to ten lists from `plugin-files/simple-game-import/` in your data folder. See the [formats and limits](docs/contracts/manual-library-v1.md). **Ajustes → Biblioteca y fuentes** scans `plugin-files/extra-metadata/games/<legacy_guid>/` for Playnite logos, trailers and music. **Gestionar** rescans one Playnite game. Music is indexed only. Neither operation moves your files.
+
 ## How it works
 
 - **One UI and library.** Blood powers a native D3D12 renderer with DirectWrite. Desktop and fullscreen share SQLite (`bsqlite`), search, jobs and [declarative TOML themes](docs/contracts/theme-v1.md).
-- **28 independent plugin packages.** Each lives in `plugins/<slug>/`. The 25 Lua packages run in a restricted child process. Three external workers require explicit trust and are **not sandboxed**. Both use JSON-RPC 2.0 over stdio. Background work reports to the Activity Drawer instead of opening dialogs.
+- **26 independent plugin packages.** La Poda is complete: 13 stores, 2 public sources and 11 optional plugins. Each lives in `plugins/<slug>/`. The 23 Lua packages run in a restricted child process. Three external workers require explicit trust and are **not sandboxed**. Both use JSON-RPC 2.0 over stdio. Background work reports to the Activity Drawer instead of opening dialogs.
 - **Optional Playnite migration.** The [.NET importer](importer/) reads a closed-library snapshot. It copies mutable extension data and can reuse immutable media via NTFS hardlinks. See the [migration contract](docs/contracts/import-v1.md) before importing.
 - **Flow Launcher.** The [C# integration](flow-launcher-plugin/README.md) searches a local index using `pc`, `!fav` and `!installed`, and opens games via deep links. It doesn't write to the database. Live IPC is not required for index search.
 
@@ -60,7 +64,7 @@ scripts/win-ui.sh shot scenes.txt scratch/shots
 
 ## Write a plugin
 
-1. Create `plugins/<slug>/` with `plugin.toml`, `src/main.lua`, `tests/`, `README.md` and a license. See [Simple Game Import](plugins/simple-game-import/) for an example without network access.
+1. Create `plugins/<slug>/` with `plugin.toml`, `src/main.lua`, `tests/`, `README.md` and a license. See [the archived Simple Game Import](archived-plugins/simple-game-import/) for an example without network access.
 2. Declare `protocol = 1`, `runtime = "lua"`, the entry point, minimal permissions, actions and UI slots. Manifests are discovered automatically; there is no central registration file.
 3. Implement only the handlers you need with the host-provided `caddy` kit. The [plugin contract](docs/contracts/plugin-v1.md) includes complete Lua examples and the broker's error responses. Add tests and run `scripts/test.sh --plugins` on Linux.
 

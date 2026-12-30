@@ -26,7 +26,7 @@ priv fn safe_component(part: str) -> bool {
     true
 }
 
-priv fn guid_shape(s: str) -> bool {
+pub fn guid_shape(s: str) -> bool {
     if s.len() != 36 { return false }
     for i in 0..s.len() {
         if i is 8 | 13 | 18 | 23 {
@@ -58,11 +58,7 @@ pub fn resolve_media(data_dir: str, relative: str) -> str fails { UnsafePath } {
     std.path.join(std.path.join(data_dir, "media"), path)
 }
 
-/// The profile must already exist and be under the single writer's control.
-/// Reject symlink parents before descending. Never open the destination for
-/// writing: Fs.write_atomic uses exclusive sibling creation + close + rename,
-/// cleaning the sibling on failure. No delete-first or in-place fallback.
-pub fn replace_media_atomic(data_dir: str, relative: str, bytes: [u8]) needs { std.sys.Fs } fails { UnsafePath, std.sys.IoError } {
+priv fn media_target(data_dir: str, relative: str) -> str needs { std.sys.Fs } fails { UnsafePath, std.sys.IoError } {
     let target = resolve_media(data_dir, relative)?
     let parent = data_dir.clone()
     if std.sys.Fs.lstat(parent)?.kind != .Dir { fail UnsafePath {} }
@@ -74,5 +70,56 @@ pub fn replace_media_atomic(data_dir: str, relative: str, bytes: [u8]) needs { s
         }
         if std.sys.Fs.lstat(parent)?.kind != .Dir { fail UnsafePath {} }
     }
+    target
+}
+
+/// The profile must already exist and be under the single writer's control.
+/// Reject symlink parents before descending. Never open the destination for
+/// writing: Fs.write_atomic uses exclusive sibling creation + close + rename,
+/// cleaning the sibling on failure. No delete-first or in-place fallback.
+pub fn replace_media_atomic(data_dir: str, relative: str, bytes: [u8]) needs { std.sys.Fs } fails { UnsafePath, std.sys.IoError } {
+    let target = media_target(data_dir, relative)?
     std.sys.Fs.write_atomic(target, bytes)?
+}
+
+pub struct VideoSource { pub path: str, pub size: u64, pub modified: i64 }
+
+/// The same publication rule for multi-GiB trailers, without allocating a whole video.
+/// The digest names the bytes actually copied, even if a source changes during a scan.
+pub fn import_mp4(data_dir: str, guid: str, role: str, source: VideoSource) -> str
+    needs { std.sys.Fs } fails { UnsafePath, std.sys.IoError } {
+    let size = source.size
+    if !guid_shape(guid) || !(role is "trailer" | "microtrailer") || size <= 12 { fail UnsafePath {} }
+    let input = std.sys.Fs.open(source.path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    let info = std.sys.Fs.stat_fd(input)?
+    if info.kind != .File || info.len != size || info.modified.ns != source.modified { fail UnsafePath {} }
+    let prefix = "library/$guid/$role"
+    let stage = media_target(data_dir, "$prefix.part")?
+    let hash = std.crypto.Sha256.new()
+    let target = std.sys.Fs.open(stage, .ReadWriteCreateNew)?
+    errdefer { let _ = try std.sys.Fs.remove(stage) }
+    {
+        defer std.sys.Fs.close_quiet(move target)
+        let chunk = std.bytes.Bytes.new()
+        let offset = 0u64
+        while offset < size {
+            chunk.clear()
+            let n = std.sys.Fs.read_at(input, offset, std.num.min(262144u64, size - offset), mut chunk)?
+            if n == 0 { fail UnsafePath {} }
+            if offset == 0 && (n < 8 || chunk.view_of()[4..8].to_vec() != ['f', 't', 'y', 'p']) { fail UnsafePath {} }
+            hash.update(chunk.view_of())
+            let at = 0u64
+            while at < n {
+                let written = std.sys.Fs.write_at(target, offset + at, chunk.view_of()[at..])?
+                if written == 0 { fail UnsafePath {} }
+                at += written
+            }
+            offset += n
+        }
+        std.sys.Fs.sync(target, .Stable)?
+    }
+    let relative = "$prefix-${std.enc.hex_32(hash.finish())[..24]}.mp4"
+    std.sys.Fs.rename(stage, resolve_media(data_dir, relative)?)?
+    relative
 }

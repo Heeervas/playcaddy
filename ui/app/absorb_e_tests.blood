@@ -1,0 +1,89 @@
+namespace playcaddy.gui
+
+@tag("gui_native")
+test "absorb_e Importar títulos folder controls are fast_hover and send only one import" {
+    let live = shell_fixture()?
+    settings_load(mut live, [("appearance.reduced_motion", "true")])
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    tool_menu(mut live, 6)
+    let root = playcaddy.renderer.library_scroll(.Import).child("form").child("folder")
+    let button = root.child("import")
+    sweep(mut live, mut scene, [button, root.child("open")])?
+    click_node(mut live, mut scene, button)?
+    tool_click(mut live, .ImportFolder)
+    assert live.pending.len() == 1 && live.pending[0] is .Library(.Folder(_))
+    drawer_update(mut live, .Library(.Folder("1 añadido", ["titles.csv: 1 añadido"])))
+    assert live.state.chrome.drawer.tools.files == ["titles.csv: 1 añadido"]
+    click_node(mut live, mut scene, root.child("open"))?
+    assert live.pending[1] is .Library(.OpenFolder)
+}
+
+@tag("gui_native")
+test "absorb_e ExtraMetadata in Biblioteca stays fast_hover and displays the worker result" {
+    let live = shell_fixture()?
+    settings_load(mut live, [("appearance.reduced_motion", "true")])
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: WIDE.h })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, WIDE.h)
+    dispatch_click(mut live, .Settings, 1)
+    dispatch_click(mut live, .Drawer(.Category(3)), 2)
+    let root = playcaddy.renderer.drawer_scroll_id(live.state.chrome.drawer).child("group-library")
+    let scan = root.child("line-library.extra_metadata").child("scan")
+    sweep(mut live, mut scene, [root.child("line-library.duplicates").child("scan"), scan])?
+    click_node(mut live, mut scene, scan)?
+    assert live.pending.any({ w => w is .Drawer(.ExtraMetadata(.None)) }) && live.quiet.extra_busy
+    drawer_update(mut live, .ExtraScanned(false, .Some(playcaddy.app.ExtraMetadataReport { games: 5, found: 7, imported: 3, at: "today" })))
+    assert !live.quiet.extra_busy && live.quiet.extra_summary == "Juegos con carpeta: 5 · Archivos encontrados: 7 · Importados: 3"
+}
+
+test "absorb_e only Playnite games have an ExtraMetadata action inside Gestionar" {
+    for valid in [false, true] {
+        let live = cascade_fixture()?
+        let row = live.rows.lookup(3) ?? fail NotFound {}
+        row.legacy_guid = if valid { "aaaaaaaa-0000-4000-8000-000000000001" } else { "manual-3" }
+        live.rows.insert(3, row)
+        assert menu_items(live).len() <= 8 && !menu_items(live).any({ line => line.0 == .ExtraMetadata })
+        menu_press(mut live, 0, "into-manage", 2)
+        assert menu_items(live).any({ line => line.0 == .ExtraMetadata }) == valid
+        menu_press(mut live, 1, "extra-metadata", 3)
+        assert live.pending.any({ w => w is .Drawer(.ExtraMetadata(.Some(3))) }) == valid
+    }
+}
+
+@tag("gui_native")
+test "absorb_e import worker counts repeated lines and rejected launch paths and reports each list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoKeys, NoGames } {
+        std.sys.Fs.make_dir_all("/profile/plugin-files/simple-game-import")?
+        let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        let raw = "title,exe\nAlpha,\nAlpha,\nOther,C:/cmd.exe"
+        let .Preview(7, p) = library_work(mut app, .Preview(7, raw.clone())) else { fail NotFound {} }
+        assert p.rows == 3 && p.exact == 1 && p.fresh == 1 && p.rejected == 1 && p.notes[0].contains("Ejecutable")
+        std.sys.Fs.write("/profile/plugin-files/simple-game-import/list.csv", std.bytes.of_str(raw))?
+        let .Folder(_, rows) = library_work(mut app, .Folder(playcaddy.app.SimpleImportOptions { auto_enrich: false })) else { fail NotFound {} }
+        assert rows.len() == 1 && rows[0].starts_with("list.csv: 1 añadido") && rows[0].contains("Ejecutable")
+        let .Preview(8, next) = library_work(mut app, .Preview(8, raw)) else { fail NotFound {} }
+        assert next.exact == 2 && next.fresh == 0
+    }
+}
+
+@tag("gui_native")
+test "absorb_e ExtraMetadata service publishes the committed trailer to the running UI before the summary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, NoGames, NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc } {
+        let dir = "/profile/plugin-files/extra-metadata/games/aaaaaaaa-0000-4000-8000-000000000001"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/VideoTrailer.mp4", "1234ftypmp42....")?
+        let app = playcaddy.app.AppRuntime.open("/profile", playcaddy.app.Startup {}, "locales")?
+        {
+            let db = playcaddy.db.open_raw_ready("/profile/playcaddy.sqlite")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO games(id,legacy_guid,name) VALUES(3,'AAAAAAAA-0000-4000-8000-000000000001','Quest')")?
+        }
+        let updates = std.sync.Channel.new<Update>(4)
+        defer std.sync.Channel.release(move updates)
+        service_command(mut app, .Drawer(.ExtraMetadata(.None)), updates, std.sys.EnvMap.empty())?
+        let .PluginWrote(change) = updates.try_recv()? else { fail NotFound {} }
+        assert change.games == [3] && change.pictures.len() == 1 && change.pictures[0].1 == "trailer"
+        assert std.sys.Fs.read_text(change.pictures[0].2)? == "1234ftypmp42...."
+        assert updates.try_recv()? is .Drawer(.ExtraScanned(false, .Some(report))) && report.imported == 1
+    }
+}

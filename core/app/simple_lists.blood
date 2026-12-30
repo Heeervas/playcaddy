@@ -1,0 +1,305 @@
+namespace playcaddy.app
+
+priv const SIMPLE_LISTS: str = "simple-game-import"
+
+// The original plugin hashes UTF-8 bytes (not code points), in little-endian triples.
+priv fn list_word(s: str, i: u64) -> u64 {
+    s.byte(i).to_u64() + s.byte(i + 1).to_u64() * 256 + s.byte(i + 2).to_u64() * 65536 + s.byte(i + 3).to_u64() * 16777216
+}
+
+priv fn list_hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..8u64 {
+        let d = (n >> ((7 - i) * 4)) % 16
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+priv fn list_identity(entry: SimpleImportEntry) -> str {
+    let s = "$SIMPLE_LISTS/2:id"
+    for part in [entry.name.clone(), entry.platform.clone(), entry.source.clone()] {
+        let folded = std.text.join(part.replace("™", "").replace("®", "").ascii_lower_str().split_whitespace(), " ")
+        s.push("/${folded.len()}:$folded")
+    }
+    let h1 = (2166136261 + s.len() * 2654435761) % 2147483647
+    let h2 = (1735928559 + s.len() * 2246822519) % 2147483629
+    let i = 0u64
+    while i + 12 <= s.len() {
+        let a = list_word(s, i)
+        let b = list_word(s, i + 4)
+        let c = list_word(s, i + 8)
+        h1 = (((h1 * 131 + a) * 131 + b) * 131 + c) % 2147483647
+        h2 = (((h2 * 137 + c) * 137 + b) * 137 + a) % 2147483629
+        i += 12
+    }
+    while i < s.len() {
+        h1 = (h1 * 131 + s.byte(i).to_u64() + 1) % 2147483647
+        h2 = (h2 * 137 + s.byte(i).to_u64() + 3) % 2147483629
+        i += 1
+    }
+    h1 = (h1 * 65521 + h2 + s.len()) % 2147483647
+    h2 = (h2 * 65519 + h1 + s.len() * 17) % 2147483629
+    "sgi:${list_hex(h1)}${list_hex(h2)}"
+}
+
+priv fn list_column(raw: str) -> str {
+    let name = raw.trim().ascii_lower_str().replace("-", "_").replace(" ", "_")
+    match name {
+        "name" => "title", "install_directory" => "install_dir", "exe" => "executable",
+        "uri" => "play_uri", "playtime" => "playtime_minutes", _ => name,
+    }
+}
+
+priv fn list_uri(uri: str) -> bool {
+    if uri.is_empty() { return true }
+    if uri.len() > 2048 || !only(uri, { b => b >= 33 && b <= 126 }) { return false }
+    let scheme = playcaddy.launch.validate_uri(uri) ?? return false
+    scheme is "steam" | "com.epicgames.launcher" | "uplay" | "origin" | "origin2" | "ea" | "battlenet" | "goggalaxy" | "xbox" | "ms-windows-store"
+}
+
+priv struct ListRow { fields: Map<str, str> = [], tags: Vec<str> = [] }
+
+priv fn normalize_list_row(row: ListRow, line: u64) -> Result<SimpleImportEntry, str> {
+    let name = row.fields.lookup("title") ?? ""
+    let source = row.fields.lookup("source") ?? ""
+    let platform = row.fields.lookup("platform") ?? ""
+    if !title_allowed(name) || import_key(name).is_empty() || name.len() > 256 { return .Err("Título no válido") }
+    if has_control(source) || has_control(platform) || source.len() > 64 || platform.len() > 64 { return .Err("Plataforma u origen no válido") }
+    let tags = row.tags.clone()
+    if row.fields.lookup("tags") is .Some(text) { tags = text.replace(";", ",").replace("|", ",").split(",") }
+    if tags.any({ t => t.len() > 64 || has_control(t) }) { return .Err("Etiqueta no válida") }
+    tags = manual_terms(tags) ?? return .Err("Etiqueta no válida")
+    if tags.len() > 32 { return .Err("Máximo 32 etiquetas") }
+    let time = (row.fields.lookup("playtime_minutes") ?? "").trim()
+    let minutes = if time.is_empty() { 0i64 } else { std.num.parse_i64(time) ?? return .Err("Minutos no válidos") }
+    if minutes < 0 || minutes > 52560000 || (!time.is_empty() && !only(time, std.text.is_ascii_digit)) { return .Err("Minutos no válidos") }
+    let uri = row.fields.lookup("play_uri") ?? ""
+    if !list_uri(uri) { return .Err("Enlace de inicio no permitido") }
+    let dir = launch_path(row.fields.lookup("install_dir") ?? "", true) ?? return .Err("Carpeta no válida")
+    if dir.len() == 3 { return .Err("Se necesita una carpeta de instalación") }
+    let exe = row.fields.lookup("executable") ?? ""
+    if !exe.is_empty() {
+        if !drive_absolute(exe) {
+            if dir.is_empty() { return .Err("Falta la carpeta de instalación") }
+            exe = "$dir\\$exe"
+        }
+        exe = launch_path(exe, false) ?? return .Err("Ruta no válida")
+        if unsafe_program(exe) { return .Err("Ejecutable no permitido") }
+    }
+    .Ok(SimpleImportEntry { name: name.trim(), source: source.trim(), platform: platform.trim(), line, tags,
+        install_directory: dir, executable: exe, play_uri: uri, minutes })
+}
+
+priv fn json_list_row(item: std.json.Value, line: u64) -> Result<SimpleImportEntry, str> {
+    let .Object { keys, .. } = item else { return .Err("Se esperaba un objeto JSON") }
+    let row = ListRow {}
+    let seen: Set<str> = []
+    for key in keys.view_of() {
+        let col = list_column(key)
+        if !(col is "title" | "source" | "platform" | "tags" | "playtime_minutes" | "install_dir" | "executable" | "play_uri") { continue }
+        if !seen.insert(col.clone()) { return .Err("Campo repetido") }
+        let .Some(value) = item.get_view(key) else { continue }
+        if value is .Null { continue }
+        if value.as_str() is .Some(text) { row.fields.insert(col, text.clone()) }
+        else if col == "tags" {
+            row.tags = std.json.decode<Vec<str>>(std.json.encode(value)) ?? return .Err("Etiqueta no válida")
+        } else if col == "playtime_minutes" { row.fields.insert(col, std.json.encode(value)) }
+        else { return .Err("Se esperaba texto en $key") }
+    }
+    normalize_list_row(row, line)
+}
+
+priv fn SimpleImportReport.reject(mut report: SimpleImportReport, line: u64, reason: str) {
+    report.invalid_lines.push(line)
+    if report.notes.len() < 10 { report.notes.push("Fila $line: $reason") }
+}
+
+priv struct ListBatch { seen: Set<str> = [], plain_titles: Set<str> = [], entries: Vec<SimpleImportEntry> = [] }
+
+priv fn ListBatch.accept(mut batch: ListBatch, mut report: SimpleImportReport, line: u64, move result: Result<SimpleImportEntry, str>, plain: bool = false) fails { AppError } {
+    report.rows += 1
+    if report.rows > 1000 { fail AppError.InvalidAction }
+    match move result {
+        .Err(reason) => report.reject(line, reason),
+        .Ok(entry) => {
+            entry.identity = list_identity(entry)
+            // The old pipe paste groups by title. Structured lists can legitimately
+            // contain the same title on two platforms, but never the same identity.
+            if (plain && !batch.plain_titles.insert(import_key(entry.name))) || !batch.seen.insert(entry.identity.clone()) {
+                report.skipped_duplicates += 1
+            } else { batch.entries.push(entry) }
+        },
+    }
+}
+
+// A quote is special only at field start. After its closing quote only a record
+// or field boundary is legal. Scan bytes but slice only at ASCII boundaries.
+priv fn csv_record(s: str, mut pos: u64, delimiter: u8) -> Option<Vec<str>> {
+    let fields: Vec<str> = []
+    loop {
+        let field = ""
+        if pos < s.len() && s.byte(pos) == '"' {
+            pos += 1
+            loop {
+                let end = s.find_from("\"", pos) ?? return .None
+                field.push(s[pos..end])
+                pos = end + 1
+                if pos == s.len() || s.byte(pos) != '"' { break }
+                field.push("\"")
+                pos += 1
+            }
+        } else {
+            let start = pos
+            while pos < s.len() && s.byte(pos) != delimiter && s.byte(pos) != '\n' {
+                if s.byte(pos) == '"' { return .None }
+                pos += 1
+            }
+            field = s[start..pos].clone()
+        }
+        fields.push(field)
+        if pos == s.len() { return .Some(fields) }
+        let c = s.byte(pos)
+        pos += 1
+        if c == '\n' { return .Some(fields) }
+        if c != delimiter { return .None }
+    }
+}
+
+priv fn parse_csv_list(s: str, delimiter: u8, mut report: SimpleImportReport) -> Vec<SimpleImportEntry> fails { AppError } {
+    let pos = 0u64
+    let .Some(header) = csv_record(s, mut pos, delimiter) else {
+        report.reject(1, "Comillas mal cerradas")
+        return []
+    }
+    let names = [list_column(h) for h in header]
+    let seen: Set<str> = []
+    for name in names {
+        if !seen.insert(name.clone()) {
+            report.reject(1, "Columna repetida")
+            return []
+        }
+    }
+    if !seen.contains("title") {
+        report.reject(1, "Falta la columna title o name")
+        return []
+    }
+    let batch = ListBatch {}
+    let line = 1u64
+    while pos < s.len() {
+        line += 1
+        let .Some(fields) = csv_record(s, mut pos, delimiter) else {
+            report.reject(line, "Comillas mal cerradas; lista descartada")
+            return []
+        }
+        if fields.len() == 1 && fields[0].trim().is_empty() { continue }
+        let row = ListRow {}
+        if fields.len() > names.len() {
+            batch.accept(mut report, line, .Err("Sobran columnas"))?
+            continue
+        }
+        for i in 0..fields.len() { row.fields.insert(names[i].clone(), fields[i].clone()) }
+        batch.accept(mut report, line, normalize_list_row(row, line))?
+    }
+    batch.entries
+}
+
+priv fn parse_import(raw: str, mut report: SimpleImportReport, format: str = "") -> Vec<SimpleImportEntry> fails { AppError } {
+    if raw.len() > 65536 { fail AppError.InvalidAction }
+    let s = raw[if raw.starts_with("\u{feff}") { 3 } else { 0 }..].clone().replace("\r\n", "\n").replace("\r", "\n")
+    let batch = ListBatch {}
+    if format == "json" || (format.is_empty() && s.trim().starts_with("[")) {
+        let .Ok(items) = (try std.json.decode<Vec<std.json.Value>>(s)) else {
+            report.reject(1, "Lista JSON no válida")
+            return []
+        }
+        for i in 0..items.len() { batch.accept(mut report, i + 1, json_list_row(items[i], i + 1))? }
+        return batch.entries
+    }
+    let start = 0u64
+    while start < s.len() && s.byte(start) == '\n' { start += 1 }
+    let first = s[start..s.find_from("\n", start) ?? s.len()].trim()
+    let single = s.contains("\n") && first.ascii_lower_str() is "name" | "title" | "\"name\"" | "\"title\""
+    let separated = first.contains("\t") || first.contains(";") || first.contains(",")
+    if format is "csv" | "tsv" || (format.is_empty() && !first.starts_with("{") && !first.contains("|") && (separated || single)) {
+        let delimiter = if first.contains("\t") { '\t' } else if first.contains(";") && !first.contains(",") { ';' } else { ',' }
+        return parse_csv_list(s[start..].clone(), delimiter, mut report)?
+    }
+    let lines = s.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        if line.starts_with("{") || format is "jsonl" | "ndjson" {
+            let result: Result<SimpleImportEntry, str> = match try std.json.decode<std.json.Value>(line) {
+                .Ok(item) => json_list_row(item, i + 1), .Err(_) => .Err("JSON no válido"),
+            }
+            batch.accept(mut report, i + 1, result)?
+            continue
+        }
+        if format.is_empty() && (line.starts_with("#") || line.starts_with("//")) { continue }
+        let parts: Vec<str> = if format == "txt" { [line.clone()] } else { strip_marker(line).split("|") }
+        let row = ListRow {}
+        let names = ["title", "platform", "source", "tags"]
+        if parts.len() > names.len() || has_control(line) {
+            batch.accept(mut report, i + 1, .Err("Formato de título no válido"))?
+            continue
+        }
+        for j in 0..parts.len() { row.fields.insert(names[j].clone(), parts[j].trim()) }
+        batch.accept(mut report, i + 1, normalize_list_row(row, i + 1), true)?
+    }
+    batch.entries
+}
+
+pub struct FolderImportReport {
+    pub files: Vec<(str, SimpleImportReport)> = [],
+    pub created: u64 = 0,
+}
+
+pub fn AppRuntime.open_list_folder(app: AppRuntime) needs { std.sys.Fs, GameHost } fails { AppError } {
+    if app.read_only || !own_way(app.root, SIMPLE_LISTS) { fail AppError.InvalidAction }
+    let folder = std.path.resolve(own_folder(app.root, SIMPLE_LISTS)) catch { _ => fail AppError.InvalidAction }
+    show_folder(folder, false)?
+}
+
+priv fn import_list_file(mut app: AppRuntime, path: str, format: str, options: SimpleImportOptions) -> SimpleImportReport
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let info = std.sys.Fs.lstat(path) catch { _ => fail AppError.InvalidAction }
+    if info.kind != .File || info.len > 65536 { fail AppError.InvalidAction }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) catch { _ => fail AppError.InvalidAction }
+    let raw = bytes.to_str() catch { _ => fail AppError.InvalidAction }
+    import_list(mut app, raw, options, format)?
+}
+
+/// One transaction per list, in stable order. Never import an arbitrary directory prefix.
+pub fn AppRuntime.import_folder_lists(mut app: AppRuntime, options: SimpleImportOptions = SimpleImportOptions { auto_enrich: false }) -> FolderImportReport
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only || !own_way(app.root, SIMPLE_LISTS) { fail AppError.InvalidAction }
+    let folder = own_folder(app.root, SIMPLE_LISTS)
+    if !real_folder(folder) { fail AppError.InvalidAction }
+    let entries = std.sys.Fs.list(folder) catch { _ => fail AppError.InvalidAction }
+    let lists: Vec<(str, str)> = []
+    for entry in entries {
+        if entry.kind != .File || !import_filename(entry.name) { continue }
+        let dot = entry.name.rfind(".") ?? continue
+        let ext = entry.name[dot + 1..].clone().ascii_lower_str()
+        if ext is "csv" | "tsv" | "txt" | "json" | "jsonl" | "ndjson" {
+            lists.push((entry.name.clone(), ext))
+            if lists.len() > 10 { fail AppError.InvalidAction }
+        }
+    }
+    lists.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let report = FolderImportReport {}
+    for (name, format) in lists {
+        let path = std.path.join(folder, name)
+        let result = match try import_list_file(mut app, path, format, options) {
+            .Ok(result) => result.clone(),
+            .Err(.Database) => SimpleImportReport { notes: ["No se pudo guardar la lista"] },
+            .Err(_) => SimpleImportReport { notes: ["Revisa el formato y los límites: 1.000 filas, 64 KiB"] },
+        }
+        report.created += result.created_ids.len()
+        report.files.push((name.clone(), result))
+    }
+    if report.created > 0 { reload_library(mut app) }
+    report
+}

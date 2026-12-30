@@ -1,0 +1,193 @@
+namespace playcaddy.app
+
+priv const EXTRA_METADATA: str = "extra-metadata"
+
+pub struct ExtraMetadataReport {
+    pub pictures: Vec<(i64, str, str)> = [],
+    pub legacy: bool = false,
+    pub games: u64 = 0,
+    pub found: u64 = 0,
+    pub imported: u64 = 0,
+    pub unchanged: u64 = 0,
+    pub failed: u64 = 0,
+    pub rejected: u64 = 0,
+    pub at: str = "",
+}
+
+@derive(Eq, std.Json)
+priv struct ExtraStamp { role: str, path: str, stamp: str = "", imported: bool = false }
+@derive(std.Json)
+priv struct ExtraIndex { files: Vec<ExtraStamp> = [] }
+priv struct ExtraFile { mark: ExtraStamp, size: u64, modified: i64 }
+
+pub fn playnite_guid(guid: str) -> bool { playcaddy.media.guid_shape(guid) }
+
+priv fn import_filename(name: str) -> bool {
+    local_component(name) && !has_control(name) && !name.contains("..") && only(name, { c => !(c is '&' | ';' | '`' | '$' | '^') })
+}
+
+priv fn extra_role(name: str, music: bool) -> str {
+    if !music {
+        if name == "logo.png" { return "logo" }
+        if name == "videotrailer.mp4" { return "trailer" }
+        if name == "videomicrotrailer.mp4" { return "microtrailer" }
+    }
+    let dot = name.rfind(".") ?? return ""
+    if !music && !(name[..dot] is "soundtrack" | "music" | "theme") { return "" }
+    if name[dot + 1..] is "mp3" | "ogg" | "flac" | "wav" | "m4a" { "soundtrack" } else { "" }
+}
+
+priv fn collect_extra(base: str, folder: str, music: bool, mut files: Vec<ExtraFile>, mut report: ExtraMetadataReport)
+    needs { std.sys.Fs } fails { AppError } {
+    let dir = std.path.join(base, folder)
+    if !real_folder(dir) { fail AppError.InvalidAction }
+    let entries = std.sys.Fs.list(dir) catch { _ => fail AppError.InvalidAction }
+    for entry in entries {
+        if !import_filename(entry.name) { continue }
+        let name = entry.name.ascii_lower_str()
+        let path = "$folder/${entry.name}"
+        let file = std.path.join(dir, entry.name)
+        if !music && name == "music files" {
+            if real_folder(file) { collect_extra(base, path, true, mut files, mut report)? }
+            else { report.rejected += 1 }
+            continue
+        }
+        let role = extra_role(name, music)
+        if role.is_empty() { continue }
+        let max_mib: u64 = match role { "logo" => 32, "trailer" => 4096, _ => 512 }
+        let info = std.sys.Fs.lstat(file) catch { _ => fail AppError.InvalidAction }
+        if info.kind != .File || info.len == 0 || info.len > max_mib * 1048576 {
+            report.rejected += 1
+            continue
+        }
+        // fs.read list_dir exposed whole seconds; keep the Lua length-prefixed stamp.
+        let size = "${info.len}"
+        let time = "${info.modified.ns / 1_000_000_000}"
+        let stamp = "$EXTRA_METADATA/${size.len()}:$size/${time.len()}:$time"
+        files.push(ExtraFile { mark: ExtraStamp { role, path, stamp }, size: info.len, modified: info.modified.ns })
+    }
+}
+
+priv fn publish_extra(mut db: playcaddy.db.Database, root: str, guid: str, id: i64, file: ExtraFile) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError, std.sys.IoError, playcaddy.media.UnsafePath } {
+    let writer = playcaddy.db.PluginWriter { plugin: EXTRA_METADATA, interactive: true }
+    let role = file.mark.role.clone()
+    if !playcaddy.db.may_place_media(mut db, writer, id, role)? { return .None }
+    let path = std.path.join(own_folder(root, EXTRA_METADATA), file.mark.path)
+    let location = if role == "logo" {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, file.size)?
+        if bytes.len() != file.size || playcaddy.media.picture_extension(bytes) != .Some("png") { return .None }
+        let picture = NewPicture { role: role.clone(), extension: "png", bytes }
+        let relative = picture_location(guid, id, picture)
+        playcaddy.media.replace_media_atomic(root, relative, picture.bytes)?
+        relative
+    } else {
+        playcaddy.media.import_mp4(root, guid, role, playcaddy.media.VideoSource { path, size: file.size, modified: file.modified })?
+    }
+    let published = playcaddy.media.resolve_media(root, location)?
+    let change = playcaddy.db.MediaChange { role, location, byte_size: file.size.to_i64() }
+    let reply = db.with_transaction({ mut tx: playcaddy.db.Database => playcaddy.db.place_media(mut tx, writer, id, change)? })?
+    if reply.contains("\"imported\":true") { .Some(published) } else { .None }
+}
+
+priv fn reconcile_extra(mut db: playcaddy.db.Database, root: str, id: i64, guid: str, folder: str, force: bool, mut report: ExtraMetadataReport)
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    let key = "index:$id"
+    let previous = personal_value<ExtraIndex>(mut db, EXTRA_METADATA, key, ExtraIndex {})?
+    let files: Vec<ExtraFile> = []
+    collect_extra(own_folder(root, EXTRA_METADATA), "games/$folder", false, mut files, mut report)?
+    files.sort_by { a, b => std.text.cmp(a.mark.path, b.mark.path) }
+    let index = ExtraIndex {}
+    let tracks = 0u64
+    for file in files {
+        let mark = file.mark.clone()
+        if mark.role == "soundtrack" {
+            if tracks >= 25 {
+                report.rejected += 1
+                continue
+            }
+            tracks += 1
+            mark.imported = true
+        } else if !force && previous.files.any({ old => old.imported && old.path == mark.path && old.stamp == mark.stamp }) {
+            report.unchanged += 1
+            mark.imported = true
+        } else {
+            if (publish_extra(mut db, root, guid, id, file) ?? .None) is .Some(path) {
+                report.pictures.push((id, mark.role.clone(), path.clone()))
+                report.imported += 1
+                mark.imported = true
+            } else { report.failed += 1 }
+        }
+        index.files.push(mark)
+    }
+    report.found += index.files.len()
+    if previous.files != index.files {
+        let _ = playcaddy.db.set_plugin_kv(mut db, EXTRA_METADATA, key, std.json.encode(index))?
+    }
+}
+
+priv fn scan_extra(mut app: AppRuntime, game: Option<i64>, force: bool) -> ExtraMetadataReport
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if app.read_only || !own_way(app.root, EXTRA_METADATA) { fail AppError.InvalidAction }
+    let dir = std.path.join(own_folder(app.root, EXTRA_METADATA), "games")
+    let folders: Map<str, str> = []
+    if !not_links([dir.clone()]) { fail AppError.InvalidAction }
+    if real_folder(dir) {
+        let entries = std.sys.Fs.list(dir) catch { _ => fail AppError.InvalidAction }
+        for entry in entries {
+            if playnite_guid(entry.name) && real_folder(std.path.join(dir, entry.name)) {
+                folders.insert(entry.name.ascii_lower_str(), entry.name.clone())
+            }
+        }
+    }
+    let report = ExtraMetadataReport { at: playcaddy.db.now_rfc3339() }
+    {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        let games: Vec<(i64, str)> = if game is .Some(id) {
+            let row = playcaddy.db.get_game(mut db, id) catch { _ => fail AppError.Database }
+            if !playnite_guid(row.legacy_guid) { fail AppError.InvalidAction }
+            [(id, row.legacy_guid)]
+        } else { playcaddy.db.legacy_folders(mut db) catch { _ => fail AppError.Database } }
+        for (id, guid) in games {
+            if !playnite_guid(guid) { continue }
+            let .Some(folder) = folders.lookup(guid.ascii_lower_str()) else { continue }
+            report.games += 1
+            let done: Option<bool> = try {
+                reconcile_extra(mut db, app.root, id, guid, folder, force, mut report)?
+                true
+            }
+            if done.is_none() { report.failed += 1 }
+        }
+        if game.is_none() {
+            let summary = ExtraSummary { games: report.games, found: report.found, imported: .Some(report.imported), failed: report.failed,
+                rejected: report.rejected, unchanged: report.unchanged, at: .Str(report.at.clone()) }
+            if (try playcaddy.db.set_plugin_kv(mut db, EXTRA_METADATA, "last_scan", std.json.encode(summary))).is_err() { report.failed += 1 }
+        }
+    }
+    report
+}
+
+pub fn AppRuntime.scan_extra_metadata_game(mut app: AppRuntime, game_id: i64, force: bool = true) -> ExtraMetadataReport
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } { scan_extra(mut app, .Some(game_id), force)? }
+
+pub fn AppRuntime.scan_extra_metadata_library(mut app: AppRuntime) -> ExtraMetadataReport
+    needs { std.sys.Fs, std.sys.Clock } fails { AppError } { scan_extra(mut app, .None, false)? }
+
+/// The Lua summary has no imported count, and its timestamp can be numeric.
+@derive(std.Json)
+priv struct ExtraSummary {
+    games: u64 = 0, found: u64 = 0, imported: Option<u64> = .None, failed: u64 = 0,
+    rejected: u64 = 0, unchanged: u64 = 0, at: std.json.Value,
+    @std.Json(omit_empty) code: Option<str> = .None,
+}
+
+pub fn AppRuntime.last_extra_scan(app: AppRuntime) -> Option<ExtraMetadataReport> needs { std.sys.Fs, std.sys.Clock } {
+    let db = app.database() ?? return .None
+    defer playcaddy.db.Database.close(move db)
+    let .Some(saved) = (playcaddy.db.get_plugin_kv(mut db, EXTRA_METADATA, "last_scan") ?? return .None) else { return .None }
+    let last = std.json.decode<ExtraSummary>(saved.value_json) ?? return .None
+    if last.code.is_some() { return .None }
+    .Some(ExtraMetadataReport { games: last.games, found: last.found, imported: last.imported ?? 0, failed: last.failed,
+        rejected: last.rejected, unchanged: last.unchanged, legacy: last.imported.is_none(), at: recorded_at(last.at) })
+}

@@ -20,7 +20,7 @@ let id = app.create_manual_game(ManualGameInput {
 
 ## Paste, preview, import
 
-`app.preview_simple_list(raw)` uses the current game summaries without I/O. Inside the package, `parse_simple_list(raw)` and `preview_simple_import(existing, entries)` are the pure steps. Input is LF or CRLF, at most 500 physical lines and 65,536 UTF-8 bytes. An oversized paste gives an empty preview and fails import as a whole. Blank lines and lines beginning with `#` or `//` are ignored. Examples:
+`app.preview_simple_list(raw)` uses the current game summaries without I/O. Inside the package, `parse_simple_list(raw)` and `preview_simple_import(existing, entries)` are the pure steps. The worker preview also checks persisted identities, hidden games and secondary copies. Input is at most 1,000 data rows and 65,536 UTF-8 bytes, with optional UTF-8 BOM. An oversized paste gives an empty preview and fails import as a whole. Blank lines and lines beginning with `#` or `//` are ignored. Examples:
 
 ```text
 1. Hades II
@@ -28,7 +28,11 @@ let id = app.create_manual_game(ManualGameInput {
 • C++
 ```
 
-The `- ` and `* ` bullets also work. There is no pipe quoting. Missing platform, source and tags use `SimpleImportOptions.default_platform`, `default_source` and `default_tags` respectively. A nonempty tag column replaces the default list.
+The same drawer accepts CSV/TSV (comma, semicolon or tab; double embedded quotes), JSON arrays of objects, or one JSON object per line. Use `title` or `name`, optionally `platform`, `source`, `install_dir`/`install_directory`, `executable`/`exe`, `play_uri`/`uri`, `tags`, `playtime_minutes`/`playtime`. A relative executable requires an absolute install directory. Only approved launcher URIs are accepted. Minutes initialize the imported baseline; existing sessions are never changed.
+
+`app.import_folder_lists()` processes up to ten regular TXT, CSV, TSV, JSON, JSONL or NDJSON files by name under `plugin-files/simple-game-import/`. Each file is a separate transaction with its own result. Re-imports use `game_sources` with provider `simple-game-import` and the original `sgi:` identity over title, platform and source, not a binding to the store named in `source`. A known identity is always skipped, even after a rename.
+
+For plain pastes the `- ` and `* ` bullets also work. There is no pipe quoting. Missing platform, source and tags use `SimpleImportOptions.default_platform`, `default_source` and `default_tags` respectively. A nonempty tag column replaces the default list.
 
 The first occurrence in the paste wins. Matching lowercases Unicode, collapses whitespace and removes `™` and `®`, but keeps punctuation. An exact match wins over any suggestion. Similarity uses substring length ratio ≥80% or bounded Damerau–Levenshtein distance ≤2 for titles of at least six characters. The highest percentage wins; ties keep the first candidate. A similar title is a warning, **not** permission to overwrite or merge games.
 

@@ -1,0 +1,71 @@
+namespace playcaddy.app
+
+@tag("db_native")
+test "absorb_e extra-metadata retains the Lua index, skips unchanged files and publishes new immutable media" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        let dir = "/profile/plugin-files/extra-metadata/games/aaaaaaaa-0000-4000-8000-000000000001"
+        std.sys.Fs.make_dir_all("$dir/Music Files")?
+        let png = std.enc.hex_decode_vec("89504e470d0a1a0a0000000d49484452000006400000001008000000006b39ecb60000003049444154789cedc13101000000c2a0f54f6d094fa0000000000000000000000000000000000000000000000000809701641000017e383ba60000000049454e44ae426082")?
+        std.sys.Fs.write("$dir/LOGO.png", png)?
+        for name in ["VideoTrailer.mp4", "videomicrotrailer.MP4"] { std.sys.Fs.write("$dir/$name", std.bytes.of_str("1234ftypmp42...."))? }
+        for name in ["Music Files/Z.ogg", "Music Files/A.mp3", "Theme.flac", "Music.wav", "Soundtrack.m4a", "other.wav", "Music Files/NUL.mp3"] {
+            std.sys.Fs.write("$dir/$name", std.bytes.of_str("audio"))?
+        }
+        std.sys.Fs.symlink("$dir/Theme.flac", "$dir/Music Files/link.wav")?
+        let first = app.scan_extra_metadata_library()?
+        assert first.games == 1 && first.found == 8 && first.imported == 3 && first.failed == 0
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let media = playcaddy.db.list_game_media(mut db, 7)?
+            assert media.len() == 3
+            for row in media {
+                assert row.location.starts_with("library/") && row.origin == EXTRA_METADATA
+                if row.role == "logo" { assert std.sys.Fs.read(playcaddy.media.resolve_media(app.root, row.location)?)? == png }
+            }
+            let index = personal_value<ExtraIndex>(mut db, EXTRA_METADATA, "index:7", ExtraIndex {})?
+            assert index.files[1].path.ends_with("Music Files/A.mp3") && index.files[1].role == "soundtrack"
+            assert index.files[2].path.ends_with("Music Files/Z.ogg")
+        }
+        let next = app.scan_extra_metadata_library()?
+        assert next.imported == 0 && next.unchanged == 3
+        std.sys.Fs.write("$dir/VideoTrailer.mp4", std.bytes.of_str("1234ftypmp42.changed"))?
+        assert app.scan_extra_metadata_game(7, false)?.imported == 1
+        assert app.scan_extra_metadata_game(7)?.imported == 3
+        assert std.sys.Fs.read("$dir/LOGO.png")? == png && std.sys.Fs.read_text("$dir/VideoTrailer.mp4")? == "1234ftypmp42.changed"
+        assert (try app.scan_extra_metadata_game(8)).is_err()
+        for name in ["../theme.mp3", "COM0.wav", "lpt9.A", "aux", "NUL .mp3", "prn", "Con", "x\n.mp3"] { assert !import_filename(name) }
+    }
+}
+
+@tag("db_native")
+test "absorb_e honors the legacy stamp, caps sorted tracks and refuses a redirected plugin directory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        editor_profile()?
+        let app = AppRuntime.open("/profile", Startup {}, "locales")?
+        let guid = "aaaaaaaa-0000-4000-8000-000000000001"
+        let base = "/profile/plugin-files/extra-metadata"
+        let dir = "$base/games/$guid"
+        std.sys.Fs.make_dir_all("$dir/Music Files")?
+        for i in 10..37 { std.sys.write_text("$dir/Music Files/$i.wav", "track")? }
+        std.sys.write_text("$dir/Logo.png", "bad")?
+        let seconds = "${std.sys.Fs.lstat("$dir/Logo.png")?.modified.ns / 1000000000}"
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            let legacy = "{\"files\":[{\"role\":\"logo\",\"path\":\"games/$guid/Logo.png\",\"stamp\":\"extra-metadata/1:3/${seconds.len()}:$seconds\",\"imported\":true}]}"
+            let _ = playcaddy.db.set_plugin_kv(mut db, EXTRA_METADATA, "index:7", legacy)?
+            let _ = playcaddy.db.set_plugin_kv(mut db, EXTRA_METADATA, "last_scan", r#"{"at":1700000000,"games":2,"found":9,"failed":0}"#)?
+        }
+        assert app.last_extra_scan() is .Some(old) && old.legacy && old.found == 9
+        let result = app.scan_extra_metadata_library()?
+        assert result.found == 26 && result.unchanged == 1 && result.failed == 0 && result.rejected == 2
+        assert app.scan_extra_metadata_game(7)?.failed == 1
+        assert app.last_extra_scan() is .Some(last) && !last.legacy && last.found == 26 && last.failed == 0
+        std.sys.Fs.rename(base, "/away")?
+        std.sys.Fs.symlink("/away", base)?
+        assert (try app.scan_extra_metadata_library()).is_err()
+    }
+}

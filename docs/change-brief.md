@@ -61,7 +61,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
  └──────────────────────────┴───────────────────┬──────────────────┘
                                                 │ JSON-RPC 2.0 / stdio (v1)
                                   ┌─────────────┴──────────────┐
-                                  │ Sandboxed Lua Hosts (25)   │ (playcaddy.exe --plugin-host,
+                                  │ Sandboxed Lua Hosts (23)   │ (playcaddy.exe --plugin-host,
                                   │ Trusted Ext Workers (3)    │  spawned on demand, 0 idle)
                                   └────────────────────────────┘
   Playnite Snapshot ──(one-time C# importer)──► PlayCaddy
@@ -71,7 +71,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
 ### Key Architectural Contracts (Frozen After W3 Five-Pilot Dogfood)
 1. **Plugin Protocol v1 (`docs/contracts/plugin-v1.md`)**:
    - **One wire protocol (JSON-RPC 2.0 over stdio), two trust classes**:
-     - `lua` (25 plugins): sandboxed `pkg/lua` running **out-of-process** via `playcaddy.exe --plugin-host` (spawned on demand, terminated when idle → `0` idle processes). No raw `io`/`os`/FFI/sockets; host broker enforces every declared capability (`games.read/propose`, `hltb.write`, `achievements.write`, `media.import`, `net:https:<host>`, `fs.read/write:<scope>`, `auth:<provider>`, `run:<tool>`, `ui.contribute`).
+     - `lua` (23 plugins): sandboxed `pkg/lua` running **out-of-process** via `playcaddy.exe --plugin-host` (spawned on demand, terminated when idle → `0` idle processes). No raw `io`/`os`/FFI/sockets; host broker enforces every declared capability (`games.read/propose`, `hltb.write`, `achievements.write`, `media.import`, `net:https:<host>`, `fs.read/write:<scope>`, `auth:<provider>`, `run:<tool>`, `ui.contribute`).
      - `trusted-worker` (3 plugins: `ludusavi`, `sunshine`, `xbox-library`): external executables over the same JSON-RPC protocol, explicitly labeled **"full access / trusted"** (Job Objects provide resource/cleanup containment, never mislabeled as a security sandbox).
    - **Declarative UI only**: Plugins contribute typed data & action IDs into named slots (`details.<section>`, `home.sections`, `sidebar.items`, `game.badges`, `game.context_actions`, `fullscreen.home`, `fullscreen.game`, `settings.<plugin>`). **No modal dialogs, no plugin windows, no HTML injection, no private APIs for first-party plugins.**
 2. **Theme Spec v1 (`docs/contracts/theme-v1.md`)**:
@@ -85,7 +85,7 @@ Build **PlayCaddy**, a standalone, local-first Windows game launcher and library
 
 ## 4. Extension capability mapping
 
-The original wave plan below is historical. The current bundle has **28 packages** (25 Lua, 3 trusted workers). See [archived packages](../archived-plugins/) for retirements. Core now writes optional OBS text, F3 tidies links, and the Hub breaks down the selected year. The Dossier finds related games and company credits from local facets; image refresh can target games missing artwork. Mi partida reads acquisition, moods and ordered lists directly; library settings unify duplicate terms and review repeated games. Core groups copies and the Dossier manages the primary.
+The original wave plan below is historical. The current bundle has **26 packages** (23 Lua, 3 trusted workers). See [archived packages](../archived-plugins/) for retirements. Core now writes optional OBS text, F3 tidies links, and the Hub breaks down the selected year. The Dossier finds related games and company credits from local facets; image refresh can target games missing artwork. Mi partida reads acquisition, moods and ordered lists directly; library settings unify duplicate terms and review repeated games. Core groups copies and the Dossier manages the primary. La Poda ends with native Playnite media reconciliation and structured list import, leaving 13 stores, 2 public sources and 11 optional plugins.
 
 The design assigns features to Core, the theme engine or independent packages. This is a scope map, not a guarantee of working store authentication or complete feature parity.
 
@@ -113,7 +113,7 @@ playcaddy/
 ├── themes/                # customnovax/, aniki-remake/ (theme.toml + clean assets)
 ├── core/winhost/shims/    # Thin C ABI shims: media-foundation, controller (XInput), webview2, platform (WinHTTP/DPAPI/JobObjects)
 ├── importer/              # Disposable C#/.NET CLI using Playnite's LiteDB version + reconciliation report
-├── plugins/<slug>/        # 28 independent mini-packages (each: plugin.toml, src/, tests/, README.md, LICENSE)
+├── plugins/<slug>/        # 26 independent mini-packages (each: plugin.toml, src/, tests/, README.md, LICENSE)
 ├── flow-launcher-plugin/  # Upgraded Flow Launcher C# plugin (live IPC + atomic fallback, HLTB, !fav, !installed)
 ├── tests/                 # contracts, integration, migration, performance, fixtures
 ├── docs/                  # Design brief, patterns and contracts/{plugin,theme,import,flow}-v1.md

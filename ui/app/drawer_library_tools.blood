@@ -10,6 +10,7 @@ priv struct LibraryToolState {
 
 priv enum LibraryAsk {
     Preview(u64, str),
+    Folder(playcaddy.app.SimpleImportOptions), OpenFolder,
     Create(playcaddy.app.ManualGameInput),
     Import(str, playcaddy.app.SimpleImportOptions),
     Export { path: str, format: playcaddy.app.ExportFormat, scope: playcaddy.app.ExportScope, options: playcaddy.app.ExportOptions },
@@ -17,6 +18,7 @@ priv enum LibraryAsk {
 
 priv enum LibraryAnswer {
     Preview(u64, playcaddy.renderer.ListPreview),
+    Folder(str, Vec<str>), Opened,
     Created(i64, str),
     Imported(str),
     Exported(str),
@@ -107,7 +109,12 @@ priv fn change_format(mut d: playcaddy.renderer.LibraryTools, index: u64) {
 
 priv fn library_message(mut live: Live, msg: playcaddy.renderer.LibraryMsg) {
     if drawer_tab(live) != .Some(4) || live.state.chrome.drawer.tools.busy { return }
-    if msg == .Submit { return submit_library(mut live) }
+    if msg is .ImportFolder | .OpenFolder {
+        if live.state.chrome.drawer.tools.tool != .Import { return }
+        if msg == .ImportFolder { live.state.chrome.drawer.tools.files = [] }
+        return submit_library(mut live, msg)
+    }
+    if msg == .Submit { return submit_library(mut live, msg) }
     change_library_form(mut live.state.chrome.drawer.tools, msg)
 }
 
@@ -130,7 +137,7 @@ priv fn change_library_form(mut d: playcaddy.renderer.LibraryTools, msg: playcad
         .Filtered(on) => { d.filtered = on },
         .Hidden => { d.hidden = !d.hidden },
         .Paths => { d.paths = !d.paths },
-        .Submit => {},
+        .Submit | .ImportFolder | .OpenFolder => {},
     }
 }
 
@@ -157,15 +164,16 @@ priv fn import_area(mut live: Live, edit: playcaddy.renderer.AreaEdit) {
     }
     let .Some(raw) = live.state.chrome.drawer.tools.area.edit(live.state.chrome.drawer.tools.raw, edit) else { return }
     live.drawer.library.version += 1
-    let over = raw.lines().len() > 500
-    live.state.chrome.drawer.tools.preview = playcaddy.renderer.ListPreview { loading: !over && !raw.trim().is_empty() }
-    live.state.chrome.drawer.tools.result = if over { library_error("Reduce la lista a 500 líneas y 65 536 bytes como máximo.") } else { playcaddy.renderer.DrawerNote {} }
+    live.state.chrome.drawer.tools.preview = playcaddy.renderer.ListPreview { loading: !raw.trim().is_empty() }
+    live.state.chrome.drawer.tools.result = playcaddy.renderer.DrawerNote {}
     live.state.chrome.drawer.tools.raw = move raw
     preview_request(mut live)
 }
 
-priv fn library_preview(version: u64, rows: Vec<playcaddy.app.SimpleImportPreview>) -> LibraryAnswer {
-    let preview = playcaddy.renderer.ListPreview {}
+priv fn library_preview(version: u64, rows: Vec<playcaddy.app.SimpleImportPreview>,
+    report: playcaddy.app.SimpleImportReport = playcaddy.app.SimpleImportReport {}) -> LibraryAnswer {
+    let preview = playcaddy.renderer.ListPreview { rows: report.rows, exact: report.skipped_duplicates,
+        rejected: report.invalid_lines.len(), notes: report.notes.clone() }
     for row in rows {
         match row.kind {
             .New => { preview.fresh += 1 },
@@ -178,7 +186,7 @@ priv fn library_preview(version: u64, rows: Vec<playcaddy.app.SimpleImportPrevie
     .Preview(version, preview)
 }
 
-priv fn submit_library(mut live: Live) {
+priv fn submit_library(mut live: Live, msg: playcaddy.renderer.LibraryMsg = .Submit) {
     let d = live.state.chrome.drawer.tools
     if live.offscreen || d.preview.loading { return }
     if live.drawer.library.writing {
@@ -195,15 +203,17 @@ priv fn submit_library(mut live: Live) {
             }
             .Create(input)
         },
+        .Import if msg == .OpenFolder => .OpenFolder,
         .Import => {
-            if d.preview.fresh == 0 && d.preview.exact == 0 && d.preview.similar.is_empty() {
-                live.state.chrome.drawer.tools.result = library_error("Pega al menos un título válido. Máximo: 500 líneas y 65 536 bytes.")
+            if msg != .ImportFolder && d.preview.fresh == 0 && d.preview.exact == 0 && d.preview.similar.is_empty() {
+                live.state.chrome.drawer.tools.result = library_error("Pega al menos un título válido. Máximo: 1.000 filas y 65 536 bytes.")
                 return
             }
-            .Import(d.raw.clone(), playcaddy.app.SimpleImportOptions {
+            let options = playcaddy.app.SimpleImportOptions {
                 default_platform: d.value(.DefaultPlatform).trim(), default_source: d.value(.DefaultSource).trim(),
                 default_tags: d.value(.DefaultTags).split(","), skip_duplicates: d.skip, auto_enrich: d.enrich,
-            })
+            }
+            if msg == .ImportFolder { .Folder(options) } else { .Import(d.raw.clone(), options) }
         },
         .Export => {
             let path = d.value(.Destination).trim()
@@ -239,10 +249,30 @@ priv fn import_result(report: playcaddy.app.SimpleImportReport,
 }
 
 priv fn library_work(mut app: playcaddy.app.AppRuntime, ask: LibraryAsk) -> LibraryAnswer
-    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.PluginKeys } {
+    needs { std.sys.Fs, std.sys.Clock, playcaddy.app.PluginKeys, playcaddy.app.GameHost } {
     match ask {
-        .Preview(version, raw) => library_preview(version, app.preview_simple_list(raw)),
-        .Create(_) | .Import(_, _) if app.read_only => .Failed("La biblioteca está en modo de solo lectura."),
+        .Preview(version, raw) => match try app.check_simple_list(raw) {
+            .Ok(result) => library_preview(version, result.0, result.1),
+            .Err(.InvalidAction) => .Preview(version, playcaddy.renderer.ListPreview { notes: ["Máximo: 1.000 filas y 64 KiB"] }),
+            .Err(_) => library_preview(version, app.preview_simple_list(raw), playcaddy.app.SimpleImportReport {
+                notes: ["Sin acceso a la base de datos. Solo se compararon los títulos visibles."],
+            }),
+        },
+        .Create(_) | .Import(_, _) | .Folder(_) | .OpenFolder if app.read_only => .Failed("La biblioteca está en modo de solo lectura."),
+        .OpenFolder => if (try app.open_list_folder()).is_ok() { .Opened } else { .Failed("No se pudo abrir la carpeta de listas.") },
+        .Folder(options) => match try app.import_folder_lists(options) {
+            .Err(_) => .Failed("Abre la carpeta de listas y comprueba que haya como máximo 10 archivos."),
+            .Ok(batch) => {
+                if batch.files.is_empty() { return .Failed("Pon archivos TXT, CSV, TSV, JSON, JSONL o NDJSON en la carpeta.") }
+                let lines: Vec<str> = []
+                for (name, report) in batch.files {
+                    let .Imported(text) = import_result(report, { request => try app.enqueue_refresh_batch(request) }) else { continue }
+                    let reason = report.notes.get(0) ?? ""
+                    lines.push("$name: $text $reason")
+                }
+                .Folder("Archivos: ${lines.len()} · Juegos añadidos: ${batch.created}", lines)
+            },
+        },
         .Create(input) => match try app.create_manual_game(input) {
             .Ok(id) => .Created(id, "Juego añadido: ${input.name}."),
             .Err(.InvalidAction) if !input.emulator_path.is_empty() => .Failed("Revisa las rutas completas del emulador y la ROM. Usa {ImagePath} o * una sola vez, separado por espacios."),
@@ -281,11 +311,12 @@ priv fn library_answer(mut live: Live, answer: LibraryAnswer) {
     live.drawer.library.writing = false
     let here = open && live.state.chrome.drawer.tools.busy
     let message = match answer {
-        .Created(_, text) | .Imported(text) | .Exported(text) | .Failed(text) => text.clone(),
+        .Opened => "Carpeta abierta.",
+        .Folder(text, _) | .Created(_, text) | .Imported(text) | .Exported(text) | .Failed(text) => text.clone(),
         .Preview(_, _) => return,
     }
     live.state.chrome.drawer.refresh_report = message.clone()
-    if answer is .Created(_, _) | .Imported(_) { read_again(mut live) }
+    if answer is .Created(_, _) | .Imported(_) | .Folder(_, _) { read_again(mut live) }
     if !here {
         if !live.state.chrome.drawer.open { live.message = message }
         return
@@ -297,6 +328,14 @@ priv fn library_answer(mut live: Live, answer: LibraryAnswer) {
         let _ = reveal(mut live, id)
         live.message = message
         return
+    }
+    if answer is .Folder(_, lines) && live.state.chrome.drawer.tools.tool == .Import {
+        live.state.chrome.drawer.tools.files = lines.clone()
+        let d = live.state.chrome.drawer.tools
+        if !d.raw.is_empty() {
+            live.state.chrome.drawer.tools.preview.loading = true
+            preview_request(mut live)
+        }
     }
     if answer is .Imported(_) { live.state.chrome.drawer.tools.clear_list() }
     live.state.chrome.drawer.tools.result = playcaddy.renderer.DrawerNote { text: message, bad: answer is .Failed(_) }
