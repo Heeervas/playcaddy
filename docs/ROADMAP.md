@@ -19,6 +19,11 @@ High-level product milestones beyond the current active wave. Operational state 
 - **P4 · Estadísticas & Resumen del Año v2** (priority P2): Explore play history in the redesigned statistics and annual recap views.
 - **P5 · «Qué jugar» v2** (priority P2): Browse a 100-game rail, rotate suggestions or choose **Menos como este**. Adaptive Tinder mode prepares the next two games while you decide.
 
+## Planned & Exploratory Backlog
+- **Core Game Pause & AFK Playtime (`PlayState`-inspired, Handheld & Moonlight-first):** Native opt-in game pause/suspend designed around handheld PCs and Moonlight/Sunshine streaming sessions — pauses/mutes verified single-player game processes from a controller chord or Quick Menu, subtracts paused/AFK time from session playtime, and strictly blocks suspension on anti-cheat-protected titles (EAC, BattlEye, etc.). Requires a dedicated design pass before implementation.
+- **Optional Lightweight Session Telemetry (FPS / CPU / GPU):** Opt-in per-session hardware metrics (e.g. avg/1%-low FPS, CPU/GPU/RAM peaks) with strict budget guardrails so monitoring never wakes idle processes or degrades in-game performance.
+- **Blood Toolchain & `pkg/ui` Upgrade (`v0.0.25` → `v0.0.28+`):** Tracked workspace migration to adopt upstream `pkg/ui` improvements (non-stalling D3D12 texture uploads, 1024 uploaded image slots, DirectWrite ClearType, smooth discrete wheel scrolling, and DirectComposition alpha fixes) after reconciling compiler visibility/ownership changes.
+
 ## Post-v1 Launch & Showcase
 - **PlayCaddy Showcase Video (Blood-inspired replacement film):**
   - Produce a crisp, high-impact launch/showcase video inspired by the **Blood** language & native-replacement showcase videos (such as the Spotify replacement demos): contrasting legacy bloated WPF/Electron/Chromium launchers against PlayCaddy's native **~13 MB Blood binary**, **~105 MB RAM**, **< 1 ms median frame pacing @ 144 Hz**, **1.6 ms local recommendation engine**, **26 plugins (23 sandboxed Lua and 3 trusted workers)**, **zero focus theft**, and **35 ms Flux Launcher integration**.
