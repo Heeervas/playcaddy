@@ -4,7 +4,7 @@
 
 ## In this tree
 
-- Blood `v0.0.25` with `pkg/ui` pinned to `anomalyco/blood@8a1f6ff2`, Windows C11 shims, SQLite and a separate .NET 8 importer. Earlier waves exercised snapshot import, reconciliation and media reuse on Windows.
+- Blood `v0.0.28` with `pkg/ui` pinned to `anomalyco/blood@c3b7430d`, Windows C11 shims, SQLite and a separate .NET 8 importer. Earlier waves exercised snapshot import, reconciliation and media reuse on Windows.
 - Desktop details, grid, list, lounge, fullscreen, filters, context menus, settings, theme editing and recoverable drafts. The redesign and plugin UI have had Linux exercises, not final Windows acceptance.
 - The plugin host, cards, menus, jobs, credentials and network broker support 26 bundled package manifests (23 Lua, 3 TrustedWorkers). La Poda 3E is complete: 13 stores, 2 public sources and 11 optional plugins. Native Playnite media scans and list imports reuse the old plugin folders, stamps and game identities. Defaults v8 preserves manually installed copies and explicit opt-outs. Dossier relations, acquisition, moods, ordered lists, duplicate game review and grouping, duplicate metadata cleanup and the missing-art refresh scope are native. Local discovery covers Epic, GOG, EA and Steam. Library refresh, game session events and moving fullscreen previews are in the integration snapshot. Package presence does not imply a functioning upstream service.
 - Core publishes the Flow search index. The [Flow Launcher plugin](flow-launcher-plugin/README.md) can search it while the app is closed.

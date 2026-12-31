@@ -3,8 +3,8 @@
 Sole authority for executable validation commands, smoke checks, and performance gates. Commands are added/promoted only after real smoke verification.
 
 ## Toolchain & Versions (Pinned)
-- **Blood:** `v0.0.25` (`x86_64-pc-windows-msvc` on Windows; `linux-x86_64` at `~/.local/blood/blood` for parallel worktree checks)
-- **Blood `pkg/ui` & `pkg/ui/tokens`:** `anomalyco/blood` commit `8a1f6ff2cd1cddc17dabda696ec56e62a014d1c7`
+- **Blood:** `v0.0.28` (`x86_64-pc-windows-msvc` on Windows; `linux-x86_64` at `~/.local/blood/blood` for parallel worktree checks)
+- **Blood `pkg/ui` & `pkg/ui/tokens`:** `anomalyco/blood` commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` (`v0.0.28`)
 - **C11 Shims Compiler:** `clang 23.1.3` + `lld-link 23.1.3` + Windows 10 SDK `10.0.19041.0` + MSVC `14.29.30133`
 - **Importer (.NET):** `.NET 8.0 SDK` (`8.0.417` verified on Windows)
 

@@ -4,7 +4,7 @@ Profile: product
 
 ## Product Intent & Architecture Authority
 - **Product:** Standalone, local-first, ultra-lightweight Windows game launcher replacing Playnite (Desktop `CustomNovaX`-inspired + Fullscreen `Aniki ReMake`-inspired) over ONE native GPU renderer, ONE SQLite/bsqlite DB, ONE declarative Theme Engine, and independent `/plugins/<slug>/` mini-packages.
-- **Primary language/compiler:** Blood `v0.0.25` (`x86_64-pc-windows-msvc`), gated by Spike 0; **fallback:** Rust keeping the exact same contracts, SQLite schema, importer, Lua plugins, themes, Windows C shims, and Flow Launcher plugin.
+- **Primary language/compiler:** Blood `v0.0.28` (`x86_64-pc-windows-msvc`), gated by Spike 0; **fallback:** Rust keeping the exact same contracts, SQLite schema, importer, Lua plugins, themes, Windows C shims, and Flow Launcher plugin.
 - **Canonical design brief:** [docs/change-brief.md](docs/change-brief.md).
 - **Blood skill (pinned repo reference):** [.agents/skills/blood/SKILL.md](.agents/skills/blood/SKILL.md) (plus `references/{language,errors,packages,traps}.md`). Read before writing or building any `.blood` code.
 
