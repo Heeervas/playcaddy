@@ -87,5 +87,59 @@ test('a date or a rarity that cannot be is left out', function()
     same(written.achievements.achievements[1].rarity_percent, nil)
 end)
 
+local function session_ended(duration_s)
+    clock = clock + 60
+    return json_decode(job_run(json_encode({
+        job_id = 9, request_id = 'r9', kind = 'game.session_ended', event = 'game.session_ended',
+        now_s = clock, generated_at = '2026-01-01T00:00:00Z',
+        game_id = row.id, game = copy(row), duration_s = duration_s, session_id = 'sess-1',
+    })))
+end
+
+test('session_ended refreshes achievements for a Steam game with valid duration', function()
+    for _, duration in ipairs({ 30, 120 }) do
+        bought()
+        local result = session_ended(duration)
+        same(result.ok, true)
+        same(result.status, nil)
+        same(result.message, 'Steam: 1 de 2 logros conseguidos')
+        same(#asked, 3)
+        same(written.achievements.provider, 'successstory')
+        same(#written.achievements.achievements, 2)
+    end
+end)
+
+test('session_ended silently skips non-Steam games while manual refresh still fails', function()
+    bought()
+    row.sources[1].plugin_id = 'gog-library'
+    skips(session_ended(180), 'not_applicable', 'este juego no es de tu biblioteca de Steam')
+    same(#asked, 0, 'no network call for non-Steam game')
+    same(written.achievements, nil)
+    fails(press(ACTION), 'este juego no es de tu biblioteca de Steam')
+end)
+
+test('session_ended silently skips very short sessions without network calls', function()
+    for _, duration in ipairs({ 0, 29 }) do
+        bought()
+        skips(session_ended(duration), 'short_session', 'sesión demasiado corta')
+        same(#asked, 0, 'no network call for short session')
+        same(written.achievements, nil)
+    end
+end)
+
+test('session_ended silently skips when Steam credentials are missing or game has no achievements', function()
+    bought()
+    keys = {}
+    skips(session_ended(120), 'missing_credentials', 'faltan las credenciales de Steam')
+    same(#asked, 0, 'no network call without credentials')
+    same(written.achievements, nil)
+
+    bought()
+    web = {}
+    on(API .. 'GetSchemaForGame/', '{"game":{}}')
+    skips(session_ended(120), 'no_achievements', 'este juego no tiene logros en Steam')
+    same(written.achievements, nil)
+end)
+
 test_key(ACTION, bought, 'Steam')
 finish_tests()

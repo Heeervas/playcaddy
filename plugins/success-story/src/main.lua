@@ -5,6 +5,7 @@ caddy.service('Steam', 1)
 local API = 'https://api.steampowered.com/ISteamUserStats/'
 -- The achievements that came from Playnite are filed under this name, with the same keys that Steam gives.
 local FILED_AS = 'successstory'
+local MIN_SESSION_SECONDS = 30
 
 local function app_of(game)
     return caddy.store_id(game, 'steam-library')
@@ -63,12 +64,36 @@ local function rarity(app)
     return out
 end
 
+local function steam_handle(auto)
+    if not auto then
+        return caddy.key('steam')
+    end
+    local reply = caddy.call('auth.request', { provider = 'steam', interactive = false })
+    if reply and reply.ok == true and type(reply.handle) == 'string' then
+        return reply.handle
+    end
+    caddy.skip('missing_credentials', 'faltan las credenciales de Steam')
+end
+
 local function refresh(p)
+    local auto = p.event == 'game.session_ended' or p.kind == 'game.session_ended'
+    if auto and type(p.duration_s) == 'number' and p.duration_s < MIN_SESSION_SECONDS then
+        caddy.skip('short_session', 'sesión demasiado corta')
+    end
     local game = caddy.game(p)
-    local app = app_of(game) or caddy.stop('este juego no es de tu biblioteca de Steam')
-    local handle = caddy.key('steam')
+    local app = app_of(game)
+    if not app then
+        if auto then
+            caddy.skip('not_applicable', 'este juego no es de tu biblioteca de Steam')
+        end
+        caddy.stop('este juego no es de tu biblioteca de Steam')
+    end
+    local handle = steam_handle(auto)
     local list = schema(app, handle)
     if #list == 0 then
+        if auto then
+            caddy.skip('no_achievements', 'este juego no tiene logros en Steam')
+        end
         caddy.stop('este juego no tiene logros en Steam')
     end
     local mine, rates = unlocked(app, handle), rarity(app)

@@ -356,6 +356,64 @@ actions = ["ludusavi.backup", "ludusavi.restore.preview", "ludusavi.restore.conf
 }
 
 @tag("db_native")
+test "plugin_files success-story session_ended queues background deduplicated job" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, HandedOver } {
+        let app = runner_profile()?
+        std.sys.Fs.make_dir_all("/plugins/success-story/src")?
+        std.sys.write_text("/plugins/success-story/src/main.lua", "-- fixture")?
+        std.sys.write_text("/plugins/success-story/plugin.toml", """
+[plugin]
+id = "success-story"
+name = "Success Story"
+version = "1.0.0"
+protocol = 1
+runtime = "lua"
+entry = "src/main.lua"
+[permissions]
+capabilities = ["games.read", "achievements.write", "auth:steam", "net:https"]
+network = ["api.steampowered.com"]
+[activation]
+events = ["game.session_ended"]
+actions = ["success-story.refresh"]
+""")?
+        app.save_settings([("plugins.enabled_plugins", "[\"success-story\"]")])?
+        tell_of_game(mut app, "game.session_ended", 7, .Some(120), "sess-ach-1")
+        tell_of_game(mut app, "game.session_ended", 7, .Some(120), "sess-ach-1")
+        assert app.waiting == 1
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query("SELECT kind, idempotency_key, payload_json, status FROM jobs WHERE kind='game.session_ended'")?
+            assert rows.len() == 1
+            assert rows.rows[0].vals[0].as_str() == .Some("game.session_ended")
+            assert rows.rows[0].vals[1].as_str() == .Some("core/success-story/game.session_ended/sess-ach-1")
+            let payload = rows.rows[0].vals[2].as_str() ?? ""
+            assert payload.contains("\"plugin\":\"success-story\"")
+                && payload.contains("\"priority\":2")
+                && payload.contains("game.session_ended")
+                && payload.contains("duration_s")
+                && payload.contains("sess-ach-1")
+            assert rows.rows[0].vals[3].as_str() == .Some("Queued")
+        }
+        let script = Mutex.new(Script { says: [READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        provide { Scripted(script), NoWeb, TestKeys, NoPlaces } {
+            app.queue.pause_background_for_game()
+            turns(mut app, mut runner, 6)?
+            assert script.with({ s => s.started == 0 })
+            app.queue.resume_background_after_game()
+            turns(mut app, mut runner, 12)?
+            assert script.with({ s => s.started == 1
+                && s.told[1].contains("\"method\":\"job.run\"")
+                && s.told[1].contains("\"event\":\"game.session_ended\"")
+                && s.told[1].contains("\"duration_s\":120")
+                && s.told[1].contains("\"session_id\":\"sess-ach-1\"") })
+        }
+    }
+}
+
+@tag("db_native")
 test "plugin_files store aliases match imported copies and exclusions before any new insert" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
         let app = runner_profile()?
