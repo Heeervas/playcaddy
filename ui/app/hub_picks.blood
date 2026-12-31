@@ -2,7 +2,13 @@
 /// Nothing here reads or writes the library: the service brings a copy of it and stores his preferences.
 namespace playcaddy.gui
 
-priv struct PicksData { library: playcaddy.db.RecommendSnapshot, weights: playcaddy.app.PlayNextWeights, loaded_utc_s: i64 = 0 }
+priv struct PicksData {
+    library: playcaddy.db.RecommendSnapshot, weights: playcaddy.app.PlayNextWeights, loaded_utc_s: i64 = 0,
+    interested: playcaddy.db.InterestedList = playcaddy.db.InterestedList {},
+}
+
+/// Only what this particular swipe added, never a copy of unrelated preferences.
+priv enum RoundSave { Like(i64), Series(str), Term(str), Game(i64) }
 
 /// Only the decisions are reversible. A later mood or preset stays selected.
 priv enum PicksUndo {
@@ -30,6 +36,11 @@ priv struct PicksStore {
     rerolls: u64 = 0,
     rotated: Vec<i64> = [],
     undo: Option<PicksUndo> = .None,
+    interested: playcaddy.db.InterestedList = playcaddy.db.InterestedList {},
+    interested_edits: u64 = 0,
+    confirmed: Option<playcaddy.db.InterestedList> = .None,
+    less_persist: bool = false,
+    round_saves: Map<u64, RoundSave> = [],
     tinder: Option<playcaddy.app.TinderSession> = .None,
     /// Checkpoints older than this were scored under different preferences.
     retuned_at: u64 = 0,
@@ -57,7 +68,8 @@ priv fn load_picks(mut db: playcaddy.db.Database, shelf: HubShelf) -> HubData ne
     let weights = playcaddy.app.load_playnext_weights(mut db)?
     // What he put off until a day that has come is over.
     weights.feedback.retain { f => still_out(f, library.today) }
-    .Picks(PicksData { library, weights, loaded_utc_s })
+    let interested = playcaddy.db.load_interested_list(mut db)?
+    .Picks(PicksData { library, weights, loaded_utc_s, interested })
 }
 
 priv fn still_out(f: playcaddy.app.RecommendFeedback, today: i64) -> bool { f.kind == .NotForMe || today < f.until_day }
@@ -123,6 +135,10 @@ priv fn store_picks(app: playcaddy.app.AppRuntime, weights: playcaddy.app.PlayNe
 priv fn picks_arrived(mut live: Live, move data: PicksData, now: u64 = 0) {
     if now > live.hub.picks.now_ms { live.hub.picks.now_ms = now }
     if live.hub.picks.weights.is_none() { live.hub.picks.weights = .Some(data.weights) }
+    if live.hub.picks.interested_edits == 0 {
+        live.state.chrome.hub.picks.interested_count = data.interested.game_ids.len()
+        live.hub.picks.interested = move data.interested
+    }
     if data.loaded_utc_s > 0 {
         live.hub.picks.loaded_utc_s = data.loaded_utc_s
         live.hub.picks.loaded_at_ms = live.hub.picks.now_ms
@@ -143,6 +159,7 @@ priv fn picks_library_changed(mut live: Live) {
 
 /// After playing he starts afresh.
 priv fn picks_over(mut live: Live) {
+    live.hub.picks.round_saves.clear()
     live.hub.picks.tinder = .None
     live.hub.picks.retuned_at = 0
     if live.hub.picks.undo is .Some(.Rotation(_)) { live.hub.picks.undo = .None }
@@ -223,6 +240,11 @@ priv fn picks_changed(mut live: Live, weights: playcaddy.app.PlayNextWeights) {
         live.hub.picks.retuned_at = round.steps
         live.hub.picks.tinder = .Some(move round)
     }
+    save_weights(mut live, weights)
+    picks_deal(mut live)
+}
+
+priv fn save_weights(mut live: Live, weights: playcaddy.app.PlayNextWeights) {
     live.hub.picks.weights = .Some(weights.clone())
     live.hub.picks.session = .None
     live.hub.picks.early = false
@@ -231,7 +253,6 @@ priv fn picks_changed(mut live: Live, weights: playcaddy.app.PlayNextWeights) {
         live.pending.retain { w => !(w is .Picks(_)) }
         live.pending.push(.Picks(weights.clone()))
     }
-    picks_deal(mut live)
 }
 
 /// Another question for the ranking: what he went past may answer this one.
@@ -285,16 +306,62 @@ priv fn picks_new_duel(mut live: Live, old: playcaddy.app.DuelSession) {
     picks_deal(mut live)
 }
 
-/// Keep the session's dictionary and undo stack in the store, not in the view.
-priv fn round_step(mut p: PicksStore, w: playcaddy.app.PlayNextWeights, action: Option<playcaddy.app.TinderAction>) -> bool {
-    let .Some(round) = std.mem.take(mut p.tinder) else { return false }
-    let changed = if action is .Some(a) { round.act(p.library, w, a) } else { round.undo() }
-    if changed && round.steps < p.retuned_at {
-        round.retune(p.library, w, .Some(w.mood))
-        p.retuned_at = round.steps
+/// Repeat Likes are idempotent writes, not additions that Undo may remove.
+priv fn change_interest(mut live: Live, id: i64, interested: bool) -> bool {
+    let listed = live.hub.picks.interested.game_ids.contains(id)
+    if live.offscreen || (!interested && !listed) { return false }
+    if live.hub.picks.interested_edits == 0 {
+        live.hub.picks.confirmed = .Some(live.hub.picks.interested.clone())
     }
-    p.tinder = .Some(move round)
-    changed
+    if !interested { live.hub.picks.interested.game_ids.retain { other => other != id } }
+    else if !listed { live.hub.picks.interested.game_ids.push(id) }
+    live.hub.picks.interested_edits += 1
+    live.pending.push(.Hub(.SetInterested { game_id: id, interested }))
+    listed != interested
+}
+
+/// FIFO: a Like reply cannot put a game back while its Undo is in flight.
+priv fn interested_arrived(mut live: Live, id: i64, move data: HubData) {
+    live.hub.picks.interested_edits = live.hub.picks.interested_edits.saturating_sub(1)
+    if data is .Interested(list) {
+        live.hub.picks.confirmed = .Some(move list)
+        forget_page(mut live, id)
+        live.facets.asked_at = .None
+        live.facets.stale = true
+    } else {
+        drawer_note(mut live, "No se pudo guardar el cambio en Me interesan.", true)
+    }
+    if live.hub.picks.interested_edits != 0 { return }
+    let .Some(list) = std.mem.take(mut live.hub.picks.confirmed) else { return }
+    let count = list.game_ids.len()
+    live.hub.picks.interested = move list
+    if count != live.state.chrome.hub.picks.interested_count {
+        live.state.chrome.hub.picks.interested_count = count
+        if hub_shows(live, 3) { live.state.frame.mark_dirty() }
+    }
+}
+
+priv fn undo_round(mut live: Live, move w: playcaddy.app.PlayNextWeights) {
+    let .Some(round) = std.mem.take(mut live.hub.picks.tinder) else { return }
+    if !round.undo() {
+        live.hub.picks.tinder = .Some(move round)
+        return
+    }
+    if live.hub.picks.round_saves.remove(round.steps + 1) is .Some(saved) {
+        match saved {
+            .Like(id) => { let _ = change_interest(mut live, id, false) },
+            .Series(label) => w.unexclude_series(label),
+            .Term(label) => w.clear_disliked_term(label),
+            .Game(id) => w.forget(id),
+        }
+        if !(saved is .Like(_)) { save_weights(mut live, w) }
+    }
+    if round.steps < live.hub.picks.retuned_at {
+        round.retune(live.hub.picks.library, w, .Some(w.mood))
+        live.hub.picks.retuned_at = round.steps
+    }
+    live.hub.picks.tinder = .Some(move round)
+    picks_deal(mut live)
 }
 
 priv fn picks_checkpoint(w: playcaddy.app.PlayNextWeights) -> PicksUndo {
@@ -302,10 +369,7 @@ priv fn picks_checkpoint(w: playcaddy.app.PlayNextWeights) -> PicksUndo {
 }
 
 priv fn undo_pick(mut live: Live, move w: playcaddy.app.PlayNextWeights) {
-    if live.hub.picks.tinder.is_some() {
-        if round_step(mut live.hub.picks, w, .None) { picks_deal(mut live) }
-        return
-    }
+    if live.hub.picks.tinder.is_some() { return undo_round(mut live, move w) }
     let .Some(previous) = std.mem.take(mut live.hub.picks.undo) else { return }
     match move previous {
         .Rotation(ids) => {
@@ -321,6 +385,54 @@ priv fn undo_pick(mut live: Live, move w: playcaddy.app.PlayNextWeights) {
     }
 }
 
+/// A label that was already present (or refused by the engine) has no inverse.
+priv fn save_exclusion(p: PicksStore, d: playcaddy.renderer.HubPicks, id: i64, action: playcaddy.app.TinderAction,
+    mut w: playcaddy.app.PlayNextWeights) -> Option<RoundSave> {
+    match action {
+        .LessSeries => if d.series is .Some(label) {
+            let before = w.disliked_series.len()
+            w.exclude_series(label)
+            if w.disliked_series.len() > before { return .Some(.Series(label.clone())) }
+        },
+        .LessTerm(i) => {
+            let label = p.library.terms[i].name
+            let before = w.disliked_terms.len()
+            w.dislike_term(label)
+            if w.disliked_terms.len() > before { return .Some(.Term(label.clone())) }
+        },
+        .LessGame => {
+            w.dismiss(id, .NotForMe, picks_today(p))
+            return .Some(.Game(id))
+        },
+        _ => {},
+    }
+    .None
+}
+
+priv fn swipe(mut live: Live, id: i64, action: playcaddy.app.TinderAction, move w: playcaddy.app.PlayNextWeights) {
+    let saved: Option<RoundSave> = .None
+    if live.hub.picks.less_persist && action is .LessSeries | .LessTerm(_) | .LessGame {
+        saved = save_exclusion(live.hub.picks, live.state.chrome.hub.picks, id, action, mut w)
+        if saved.is_none() { live.message = "Solo se aplicó a esta ronda. Revisa los descartes en Ajustar." }
+    }
+    let .Some(round) = std.mem.take(mut live.hub.picks.tinder) else { return }
+    let changed = round.act(live.hub.picks.library, w, action)
+    let step = round.steps
+    live.hub.picks.tinder = .Some(move round)
+    if !changed { return }
+    // Match the session's 64 reversible checkpoints, including unsaved steps.
+    if step > 64 { let _ = live.hub.picks.round_saves.remove(step - 64) }
+    if action == .Like && change_interest(mut live, id, true) {
+        live.hub.picks.round_saves.insert(step, .Like(id))
+    } else if saved is .Some(edit) {
+        // An older Para ti checkpoint must not roll back this round's decisions.
+        live.hub.picks.undo = .None
+        save_weights(mut live, w)
+        live.hub.picks.round_saves.insert(step, move edit)
+    }
+    picks_deal(mut live)
+}
+
 /// Bind every action to the game that was actually shown. The menu carries the
 /// snapshot indices of the three suggestions, not their positions in the menu.
 priv fn spotlight_action(mut live: Live, id: i64, action: playcaddy.app.TinderAction, move w: playcaddy.app.PlayNextWeights) {
@@ -329,10 +441,7 @@ priv fn spotlight_action(mut live: Live, id: i64, action: playcaddy.app.TinderAc
     if action == .LessSeries && d.series.is_none() { return }
     if action is .LessTerm(i) && !d.terms.any({ term => term.0 == i }) { return }
     if action == .LessGame && !d.less { return }
-    if d.rapid {
-        if round_step(mut live.hub.picks, w, .Some(action)) { picks_deal(mut live) }
-        return
-    }
+    if d.rapid { return swipe(mut live, id, action, move w) }
     if action == .Rotate {
         live.hub.picks.undo = .Some(.Rotation(live.hub.picks.rotated.clone()))
         live.hub.picks.rotated.retain { other => other != id }
@@ -340,15 +449,9 @@ priv fn spotlight_action(mut live: Live, id: i64, action: playcaddy.app.TinderAc
         live.hub.picks.rerolls = 0
         return picks_deal(mut live)
     }
+    if action is .Like | .Dislike { return }
     let previous = picks_checkpoint(w)
-    let count = w.disliked_terms.len() + w.disliked_series.len()
-    match action {
-        .LessSeries => if d.series is .Some(label) { w.exclude_series(label) },
-        .LessTerm(i) => w.dislike_term(live.hub.picks.library.terms[i].name),
-        .LessGame => w.dismiss(id, .NotForMe, picks_today(live.hub.picks)),
-        _ => return,
-    }
-    if action != .LessGame && count == w.disliked_terms.len() + w.disliked_series.len() {
+    if save_exclusion(live.hub.picks, d, id, action, mut w).is_none() {
         live.message = "No se añadió otro descarte. Revisa los guardados en Ajustar."
         return
     }
@@ -391,8 +494,10 @@ priv fn picks_message(mut live: Live, msg: playcaddy.renderer.PicksMsg, now: u64
     if live.hub.picks.weights.is_none() { return }
     // Paging and disclosure never re-score the library.
     match msg {
-        .Liked(first) => {
-            if first < live.state.chrome.hub.picks.liked.len() { live.state.chrome.hub.picks.liked_offset = first }
+        .ToggleLessPersist => {
+            if !live.state.chrome.hub.picks.less || !live.state.chrome.hub.picks.rapid { return }
+            live.hub.picks.less_persist = !live.hub.picks.less_persist
+            live.state.chrome.hub.picks.less_persist = live.hub.picks.less_persist
             return
         },
         .Adjust => {
@@ -617,10 +722,8 @@ priv fn picks_view(live: Live) -> playcaddy.renderer.HubPicks {
         d.undo = round.can_undo()
         let (positive, negative) = round.active_signals(p.library)
         d.signals = [positive, negative]
-        for id in round.liked {
-            if live.rows.get_view(id) is .Some(row) && !row.is_hidden { d.liked.push((id, row.name.clone())) }
-        }
-        d.liked.reverse()
+        d.less_persist = p.less_persist
+        d.interested_count = p.interested.game_ids.len()
         if round.current is .Some(pick) && picks_offer(live, pick, pick.entry_frame) is .Some(offer) {
             d.offers.push(offer)
             if round.next_1 is .Some(next) && picks_offer(live, next, "Siguiente listo") is .Some(first) { d.offers.push(first) }

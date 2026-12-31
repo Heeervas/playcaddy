@@ -122,14 +122,21 @@ test "hub picks: shortcuts promote the prepared game, adapt previews and rail, a
     assert picks_offered(live) == [1, 2, 3]
     key_press(mut live, .Char('s'), ui.Mods {}, 1)
     assert picks_offered(live) == [2, 5, 3] && rail_ids(live) == [2, 5, 3, 4, 6]
-    assert live.state.chrome.hub.picks.signals[0] == ["RPG", "FPS"] && live.state.chrome.hub.picks.liked[0].0 == 1
+    assert live.state.chrome.hub.picks.signals[0] == ["RPG", "FPS"] && live.hub.picks.interested.game_ids == [1]
     key_press(mut live, .Char('r'), ui.Mods {}, 2)
     assert picks_offered(live)[0] == 5 && rail_ids(live)[4] == 2 && live.state.chrome.hub.picks.signals[1].is_empty()
     key_press(mut live, .Char('n'), ui.Mods {}, 3)
     assert picks_offered(live)[0] == 3 && !rail_ids(live).contains(5)
     for _ in 0..3 { key_press(mut live, .Char('z'), ui.Mods {}, 4) }
     assert picks_offered(live) == [1, 2, 3] && rail_ids(live) == [1, 2, 3, 4, 5, 6]
-    assert live.state.chrome.hub.picks.liked.is_empty() && !live.state.chrome.hub.picks.undo && live.pending.is_empty()
+    assert live.hub.picks.interested.game_ids.is_empty() && !live.state.chrome.hub.picks.undo
+    let add = HubAsk.SetInterested { game_id: 1, interested: true }
+    let remove = HubAsk.SetInterested { game_id: 1, interested: false }
+    assert live.pending.len() == 2 && live.pending[0] is .Hub(a) && a == add && live.pending[1] is .Hub(b) && b == remove
+    hub_update(mut live, HubAnswer { ask: add, data: .Interested(playcaddy.db.InterestedList { collection_id: 7, game_ids: [1] }) })
+    assert live.state.chrome.hub.picks.interested_count == 0
+    hub_update(mut live, HubAnswer { ask: remove, data: .Interested(playcaddy.db.InterestedList { collection_id: 7 }) })
+    assert live.hub.picks.interested.collection_id == 7 && live.hub.picks.interested.game_ids.is_empty()
 }
 
 test "hub picks: round bans evict queued games, use pinned term indices and never persist" {
@@ -159,14 +166,14 @@ test "hub picks: retune keeps learned traits and history, but undo cannot restor
     picks_press(mut live, .Mode(2))
     picks_press(mut live, .Like(1))
     picks_press(mut live, .Mood(1))
-    assert picks_offered(live)[0] == 6 && live.state.chrome.hub.picks.liked[0].0 == 1
+    assert picks_offered(live)[0] == 6 && live.hub.picks.interested.game_ids == [1]
     picks_press(mut live, .Dislike(6))
     picks_press(mut live, .Installed)
     assert picks_offered(live) == [2] && live.state.chrome.hub.picks.signals[0].contains("RPG")
     picks_press(mut live, .Undo)
     assert picks_offered(live) == [2] && live.state.chrome.hub.picks.undo
     picks_press(mut live, .Undo)
-    assert picks_offered(live) == [1, 2] && live.state.chrome.hub.picks.liked.is_empty() && picks_stored(live)?.only_installed
+    assert picks_offered(live) == [1, 2] && live.hub.picks.interested.game_ids.is_empty() && live.pending.any({ cmd => cmd is .Picks(w) && w.only_installed })
 }
 
 test "hub picks: the open quick round menu, previews, shortlist and rail are keyboard reachable and paint only" {
@@ -178,7 +185,8 @@ test "hub picks: the open quick round menu, previews, shortlist and rail are key
     resize_live(mut live, playcaddy.theme_engine.Viewport { width: 760.0, height: 2000.0 })
     let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 760.0, 2000.0)
     let body = playcaddy.renderer.hub_page(3).1
-    click_node(mut live, mut scene, body.child("hero-$id").child("copy").child("act").child("feet").child("less"))?
+    let act = body.child("hero-$id").child("copy").child("main").child("act")
+    click_node(mut live, mut scene, act.child("feet").child("less"))?
     assert live.state.chrome.hub.picks.less
     settle_scene(live, mut scene)
     let .Some(box) = scene.rect_of(body) else { fail NotFound {} }
@@ -192,11 +200,10 @@ test "hub picks: the open quick round menu, previews, shortlist and rail are key
     assert targets.len() > 15
     sweep(mut live, mut scene, targets)?
     let (index, label) = live.state.chrome.hub.picks.terms[0].clone()
-    click_node(mut live, mut scene, body.child("less-$id").child("options-1").child("term-$index"))?
+    assert scene.rect_of(body.child("less-$id")).is_none()
+    click_node(mut live, mut scene, act.child("inline").child("avoid").child("options-1").child("term-$index"))?
     assert !live.state.chrome.hub.picks.less && live.state.chrome.hub.picks.signals[1].contains(label)
-    let liked = live.state.chrome.hub.picks.liked[0].0
-    click_node(mut live, mut scene, body.child("liked").child("game-$liked"))?
-    assert live.state.chrome.page == .Library && live.state.nav.selected_id == .Some(liked)
+    assert live.state.chrome.hub.picks.interested_count == 1 && scene.rect_of(body.child("liked")).is_none()
 }
 
 test "hub picks: Deshacer disappears at the oldest retained checkpoint of a long round" {
@@ -208,4 +215,110 @@ test "hub picks: Deshacer disappears at the oldest retained checkpoint of a long
         picks_press(mut live, .Undo)
     }
     assert !live.state.chrome.hub.picks.undo && picks_offered(live)[0] == 2
+}
+
+test "hub picks: saved exclusions undo independently, restart keeps them and likes but clears soft signals" {
+    let live = round_fixture()?
+    picks_press(mut live, .Mode(2))
+    picks_press(mut live, .Less(1))
+    assert !live.state.chrome.hub.picks.less_persist
+    picks_press(mut live, .ToggleLessPersist)
+    for action in [playcaddy.renderer.PicksMsg.LessSeries(1), .LessTerm(1, 2), .LessGame(1)] {
+        picks_press(mut live, action)
+        let saved = picks_stored(live)?
+        assert !live.state.chrome.hub.picks.less && live.state.chrome.hub.picks.tune.dismissed == 1
+        match action {
+            .LessSeries(_) => assert saved.disliked_series == ["call of duty"],
+            .LessTerm(_, _) => assert saved.disliked_terms == ["rpg"],
+            _ => assert saved.feedback[0].game_id == 1 && saved.feedback[0].kind == .NotForMe,
+        }
+        picks_press(mut live, .Undo)
+        let undone = picks_stored(live)?
+        assert undone.feedback.is_empty() && undone.disliked_series.is_empty() && undone.disliked_terms.is_empty()
+        assert picks_offered(live)[0] == 1
+        picks_press(mut live, .Less(1))
+    }
+    picks_press(mut live, .LessSeries(1))
+    let next = picks_offered(live)[0]
+    picks_press(mut live, .Less(next))
+    picks_press(mut live, .LessGame(next))
+    let tag = picks_offered(live)[0]
+    picks_press(mut live, .Less(tag))
+    picks_press(mut live, .LessTerm(tag, live.state.chrome.hub.picks.terms[0].0))
+    let like = picks_offered(live)[0]
+    picks_press(mut live, .Like(like))
+    picks_press(mut live, .Restart)
+    let d = live.state.chrome.hub.picks
+    assert d.interested_count == 1 && live.hub.picks.interested.game_ids == [like]
+    assert d.tune.dismissed == 3 && d.excluded.len() == 1 && d.disliked.len() == 1
+    assert !d.undo && d.signals[0].is_empty() && d.signals[1].is_empty()
+    assert !rail_ids(live).contains(1) && !rail_ids(live).contains(next) && rail_ids(live).contains(like)
+}
+
+test "hub picks: wide Evitar stays inside the same hero, aligns with play and toggles scope without rebuilding on hover" {
+    let live = round_fixture()?
+    picks_press(mut live, .Mode(2))
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 })
+    let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 2560.0, 1440.0)
+    let body = playcaddy.renderer.hub_page(3).1
+    let hero = body.child("hero-1")
+    let copy = hero.child("copy")
+    let main = copy.child("main")
+    let act = main.child("act")
+    let feet = act.child("feet")
+    settle_scene(live, mut scene)
+    let before = scene.rect_of(hero)
+    click_node(mut live, mut scene, feet.child("less"))?
+    settle_scene(live, mut scene)
+    let .Some(box) = scene.rect_of(hero) else { fail NotFound {} }
+    let .Some(panel) = scene.rect_of(copy.child("avoid")) else { fail NotFound {} }
+    assert before == .Some(box) && panel.x + panel.w <= box.x + box.w && panel.y + panel.h <= box.y + box.h
+    let .Some(play) = scene.rect_of(act.child("start").child("play-ring").child("play")) else { fail NotFound {} }
+    for node in [feet.child("like"), main.child("words").child("chip"), main.child("words").child("name"), main.child("words").child("reason")] {
+        assert scene.rect_of(node) is .Some(rect) && rect.x == play.x && rect.x + rect.w <= panel.x
+    }
+    let scope = copy.child("avoid").child("head").child("scope")
+    sweep(mut live, mut scene, [scope, feet.child("like"), feet.child("less")])?
+    click_node(mut live, mut scene, scope)?
+    assert live.state.chrome.hub.picks.less_persist && live.state.chrome.hub.picks.less
+    click_node(mut live, mut scene, copy.child("avoid").child("options-0").child("series"))?
+    assert picks_stored(live)?.disliked_series == ["call of duty"]
+}
+
+test "hub picks: a rejected Like rolls back the optimistic count without losing an earlier confirmed one" {
+    let live = round_fixture()?
+    picks_press(mut live, .Mode(2))
+    picks_press(mut live, .Like(1))
+    picks_press(mut live, .Like(2))
+    assert live.state.chrome.hub.picks.interested_count == 2
+    hub_update(mut live, HubAnswer { ask: .SetInterested { game_id: 1, interested: true },
+        data: .Interested(playcaddy.db.InterestedList { collection_id: 3, game_ids: [1] }) })
+    assert live.state.chrome.hub.picks.interested_count == 2
+    hub_update(mut live, HubAnswer { ask: .SetInterested { game_id: 2, interested: true }, data: .Failed })
+    assert live.hub.picks.interested.game_ids == [1] && live.state.chrome.hub.picks.interested_count == 1
+    assert !live.message.is_empty()
+    live.pending.clear()
+    picks_press(mut live, .Undo)
+    assert live.pending.is_empty() && picks_offered(live)[0] == 2
+}
+
+test "hub picks: the last swipe control never overlaps the inline panel at the wide breakpoint" {
+    for mode in [0u64, 2] {
+        let live = round_fixture()?
+        picks_press(mut live, .Mode(mode))
+        picks_press(mut live, .Rotate(1))
+        let id = picks_offered(live)[0]
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: 1500.0, height: 900.0 })
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 1500.0, 900.0)
+        settle_scene(live, mut scene)
+        let copy = playcaddy.renderer.hub_page(3).1.child("hero-$id").child("copy")
+        let feet = copy.child("main").child("act").child("feet")
+        let before = middle(scene, feet.child("less"))?
+        click_node(mut live, mut scene, feet.child("less"))?
+        settle_scene(live, mut scene)
+        assert middle(scene, feet.child("less"))? == before
+        let .Some(panel) = scene.rect_of(copy.child("avoid")) else { fail NotFound {} }
+        let .Some(undo) = scene.rect_of(feet.child("undo")) else { fail NotFound {} }
+        assert undo.x + undo.w <= panel.x && undo.w >= 24.0
+    }
 }

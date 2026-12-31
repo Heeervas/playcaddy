@@ -9,7 +9,7 @@ pub enum PicksMsg {
     Preset(u64), Level(u64, u64), Length(u64), Installed, Started, Clear, Reset,
     Dismiss(i64, u64), Undo, RestoreSeries(u64), RestoreTerm(u64),
     Rotate(i64), Like(i64), Dislike(i64), Less(i64), LessSeries(i64), LessTerm(i64, u64), LessGame(i64),
-    Rail(i32), Liked(u64),
+    Rail(i32), ToggleLessPersist,
     Answer(u64, u64), Back, Restart, Finalists,
     Duel, Choose(i64), Neither(i64), NewDuel,
 }
@@ -41,7 +41,7 @@ pub struct HubPicks {
     pub excluded: Vec<str> = [], pub disliked: Vec<str> = [],
     pub less: bool = false, pub series: Option<str> = .None, pub terms: Vec<(u64, str)> = [],
     pub signals: [Vec<str>; 2] = [[], []],
-    pub liked: Vec<(i64, str)> = [], pub liked_offset: u64 = 0,
+    pub interested_count: u64 = 0, pub less_persist: bool = false,
     pub rail: Vec<HubTile> = [], pub rail_offset: u64 = 0,
     pub mood: u64 = 0,
     pub adjust: bool = false,
@@ -248,7 +248,6 @@ priv fn draw_for_him(s: RendererState, l: Lounge, d: HubPicks, mut v: ui.View<Re
         v.text("wider", "Ningún instalado encaja. Te mostramos otros juegos de tu biblioteca.", l.look.muted)
     }
     draw_spotlight(s, l, d.offers[0], offer_feet(d), mut v)
-    if d.less { draw_less(s, l, d, mut v) }
     if d.rapid {
         draw_round_notes(s, l, d, mut v)
         if d.offers.len() > 1 { v.text("upcoming", "Próximos en cola", l.look.strong) }
@@ -298,43 +297,97 @@ priv const NEVER: str = "No es para mí"
 priv fn offer_feet(d: HubPicks) -> Vec<Foot> {
     let id = d.offers[0].tile.game.id
     let feet: Vec<Foot> = []
-    if d.rapid { feet.push(Foot { key: "like", label: "Me encaja", msg: .Like(id) }) }
+    if d.rapid { feet.push(Foot { key: "like", label: "Guardar", msg: .Like(id) }) }
     feet.push(Foot { key: "rotate", label: "Rotar", msg: .Rotate(id) })
     if d.rapid { feet.push(Foot { key: "pass", label: "Paso", msg: .Dislike(id) }) }
     else {
         feet.push(Foot { key: "tonight", label: TONIGHT, msg: .Dismiss(id, 0) })
         feet.push(Foot { key: "later", label: "Más adelante", msg: .Dismiss(id, 1) })
     }
-    feet.push(Foot { key: "less", label: "Menos como este ▾", msg: .Less(id) })
+    feet.push(Foot { key: "less", label: "Evitar ▾", msg: .Less(id) })
+    if d.undo { feet.push(Foot { key: "undo", label: "Deshacer", msg: .Undo }) }
     feet
 }
 
-priv fn less_rows(d: HubPicks) -> Vec<Vec<Foot>> {
+/// Shared by the card and its keyboard stops. Never squeeze the swipe row to fit the panel.
+priv fn spotlight_size(w: f32, height: f32, rapid: bool) -> (f32, f32, f32) {
+    let h = std.f32.round(std.f32.max(if rapid { 346.0 } else { 320.0 }, std.f32.min(480.0, height * 0.34)))
+    let art = std.f32.round(std.f32.min(std.f32.max(150.0, w - 540.0), std.f32.min(w * 0.42, h * 16.0 / 9.0)))
+    (h, art, w - art - 2.0 * HUB_PAD)
+}
+
+priv fn less_rows(d: HubPicks, beside: bool) -> Vec<Vec<Foot>> {
+    let rows: Vec<Vec<Foot>> = []
+    if !d.less { return rows }
     let id = d.offers[0].tile.game.id
+    let game = Foot { key: "game", label: "Solo este juego", msg: .LessGame(id) }
     let first: Vec<Foot> = []
-    if d.series is .Some(label) { first.push(Foot { key: "series", label: "No recomendar saga: $label", msg: .LessSeries(id) }) }
-    first.push(Foot { key: "game", label: "Ocultar solo este juego", msg: .LessGame(id) })
-    let rows: Vec<Vec<Foot>> = [move first]
-    if !d.terms.is_empty() {
-        rows.push([Foot { key: "term-${term.0}", label: "Menos de: ${term.1}", msg: .LessTerm(id, term.0) } for term in d.terms])
+    if d.series is .Some(label) { first.push(Foot { key: "series", label: "Saga: $label", msg: .LessSeries(id) }) }
+    if !beside { first.push(game.clone()) }
+    if !first.is_empty() { rows.push(move first) }
+    let cols = if beside { 2u64 } else { 3u64 }
+    for i in 0..d.terms.len() {
+        if i % cols == 0 { rows.push([]) }
+        let term = d.terms[i]
+        rows[rows.len() - 1].push(Foot { key: "term-${term.0}", label: term.1.clone(), msg: .LessTerm(id, term.0) })
     }
+    if beside { rows.push([move game]) }
     rows
 }
 
-priv fn draw_less(s: RendererState, l: Lounge, d: HubPicks, mut v: ui.View<RendererMsg>) {
-    let id = d.offers[0].tile.game.id
-    let rows = less_rows(d)
-    hub_panel(l, "less-$id", if d.rapid { "Solo en esta ronda" } else { "Se guarda en tus preferencias" }, "", l.w, mut v) { v =>
+priv fn draw_less(s: RendererState, l: Lounge, rows: Vec<Vec<Foot>>, width: f32, mut v: ui.View<RendererMsg>) {
+    let d = s.chrome.hub.picks
+    let p = l.t.palette
+    let glass = v.style(ui.Style { radius: 16.0, bg: .Some(ink_with_alpha(p.surface_raised, 0.72)),
+        border_w: 1.0, border: .Some(ink_with_alpha(p.accent, 0.18)) })
+    v.col("avoid", ui.Box { w: .Fixed(width), gap: 6.0, pad: ui.Insets.all(12.0), style: glass }) { v =>
+        v.on_click(.Hub(.Rest))
+        v.row("head", ui.Box { h: .Fixed(30.0), align: .Center, justify: .SpaceBetween }) { v =>
+            v.text("title", "Evitar", l.look.strong)
+            if d.rapid {
+                let spot = Spot { on: d.less_persist, focus: hub_focused(s, v.scope_id().child("scope")) }
+                ghost_button(mut v, l.t, l.look, "scope", "", if d.less_persist { "Guardar siempre" } else { "Solo ronda" }, spot, .Hub(.Picks(.ToggleLessPersist)), 30.0)
+            } else { v.text("scope", "Preferencias", l.look.muted) }
+        }
         for r in 0..rows.len() {
-            if r > 0 { v.spacer("gap", .Fill, .Fixed(8.0)) }
-            let room = (l.w - 2.0 * HUB_PAD) / rows[r].len().to_f32() - 38.0
-            v.row("options-$r", ui.Box { gap: 8.0 }) { v =>
+            let room = (width - 18.0) / rows[r].len().to_f32() - 34.0
+            v.row("options-$r", ui.Box { gap: 6.0 }) { v =>
                 for foot in rows[r] {
                     let label = one_line(mut v, foot.label, type_font(l.t, 1.0, FACE_STRONG), room)
-                    ghost_button(mut v, l.t, l.look, foot.key, "", label, Spot { focus: hub_focused(s, v.scope_id().child(foot.key)) }, .Hub(.Picks(foot.msg)))
+                    ghost_button(mut v, l.t, l.look, foot.key, "", label, Spot { focus: hub_focused(s, v.scope_id().child(foot.key)) }, .Hub(.Picks(foot.msg)), 30.0)
                 }
             }
         }
+    }
+}
+
+priv fn swipe_button(s: RendererState, l: Lounge, foot: Foot, room: f32, mut v: ui.View<RendererMsg>) {
+    let d = s.chrome.hub.picks
+    let focus = hub_focused(s, v.scope_id().child(foot.key))
+    if foot.msg == .Undo {
+        let label = if d.rapid { "Deshacer (Z)" } else { "Deshacer" }
+        return icon_button(mut v, l.t, l.look, foot.key, "\u{E7A7}", label, 34.0, Spot { focus, flip: true }, .Hub(.Picks(.Undo)))
+    }
+    let (glyph, key) = match foot.msg {
+        .Like(_) => (ICON_HEART, "S"),
+        .Rotate(_) => ("\u{E72C}", "R"),
+        .Dislike(_) => (ICON_CLOSE, "N"),
+        .Less(_) => ("\u{E733}", ""),
+        _ => ("", ""),
+    }
+    let spot = Spot { focus, on: foot.msg is .Like(_) || (foot.msg is .Less(_) && d.less) }
+    let label = if d.rapid && !key.is_empty() { "${foot.label} ($key)" } else { foot.label.clone() }
+    let icon = !glyph.is_empty() && (foot.msg is .Like(_) || room >= 480.0 || (d.rapid && room >= 410.0))
+    let air: f32 = if room >= 480.0 { 12.0 } else { 6.0 }
+    let style = v.style(chrome_style(l.t, l.look, spot, .Some(l.look.fill)))
+    v.stack(foot.key, ui.Box { w: .Hug, h: .Fixed(34.0), style }) { v =>
+        v.on_click(.Hub(.Picks(foot.msg)))
+        v.describe_label(label)
+        v.row("face", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets.xy(air, 0.0) }) { v =>
+            if icon { v.text("icon", glyph, button_icon(mut v, l.look, spot, 34.0)) }
+            v.text("label", foot.label, if spot.on { l.look.accent } else { l.look.body })
+        }
+        if d.rapid && !key.is_empty() { hint(mut v, l.t, label, 34.0, true, false) }
     }
 }
 
@@ -350,11 +403,15 @@ priv fn card_style(l: Lounge, on: bool, mut v: ui.View<RendererMsg>) -> ui.Style
 priv fn draw_spotlight(s: RendererState, l: Lounge, offer: HubOffer, feet: Vec<Foot>, mut v: ui.View<RendererMsg>) {
     let g = offer.tile.game
     let p = l.t.palette
-    let rapid = s.chrome.hub.picks.rapid
-    let undo = s.chrome.hub.picks.undo && s.chrome.hub.picks.winner.is_none()
-    let h = std.f32.round(std.f32.max(if rapid { 346.0 } else { 320.0 }, std.f32.min(480.0, l.h * 0.34)))
-    let aw = std.f32.round(std.f32.min(std.f32.max(150.0, l.w - 540.0), std.f32.min(l.w * 0.42, h * 16.0 / 9.0)))
-    let room = l.w - aw - 2.0 * HUB_PAD
+    let d = s.chrome.hub.picks
+    let (base, aw, room) = spotlight_size(l.w, l.h, d.rapid)
+    let beside = room >= 720.0
+    let menu = less_rows(d, beside)
+    // Keep Evitar under a stationary pointer when the panel opens or closes.
+    let side = if beside { std.f32.min(324.0, room - 430.0) } else { 0.0 }
+    let controls = if beside { room - side - HUB_GAP } else { room }
+    let text_w = if d.less { controls } else { room }
+    let h = if d.less && !beside { base + 64.0 + 36.0 * menu.len().to_f32() } else { base }
     let hero_key = "hero-${g.id}"
     let hero = v.scope_id().child(hero_key)
     v.row(hero_key, ui.Box { w: .Fixed(l.w), h: .Fixed(h), style: card_style(l, hub_focused(s, hero), mut v) }) { v =>
@@ -371,33 +428,33 @@ priv fn draw_spotlight(s: RendererState, l: Lounge, offer: HubOffer, feet: Vec<F
                 hub_stage(s, l, g, aw, h, ui.CornerRadii { tl: HUB_ROUND, tr: 0.0, br: 0.0, bl: HUB_ROUND }, mut v)
             }
         }
-        v.col("copy", ui.Box { w: .Fixed(room + 2.0 * HUB_PAD), h: .Fill, justify: .SpaceBetween, pad: ui.Insets.xy(HUB_PAD - PLAY_RING, 22.0) }) { v =>
+        v.row("copy", ui.Box { h: .Fill, gap: HUB_GAP, align: .Center, pad: ui.Insets.xy(HUB_PAD - PLAY_RING, 22.0) }) { v =>
             let edge = ui.Insets { left: PLAY_RING, top: 0.0, right: 0.0, bottom: 0.0 }
-            v.col("words", ui.Box { gap: 8.0, pad: edge }) { v =>
-                v.text("chip", offer.chip, l.look.accent)
-                let pt = name_size(mut v, g.name, std.f32.min(60.0, l.w * 0.034), room, h - 246.0)
-                v.text_box("name", g.name, .Fixed(room), .Hug, ink_text(mut v, ink_to_ui_color(p.text), ui.Font { size_pt: pt, face: FACE_SERIF }))
-                let font = type_font(l.t, 1.14, ui.FACE_USER)
-                v.text("reason", one_line(mut v, offer.reason, font, room), ink_text(mut v, ink_to_ui_color(p.text), font))
-                if !offer.facts.is_empty() { v.text("facts", one_line(mut v, offer.facts, type_font(l.t, 1.0, ui.FACE_USER), room), l.look.muted) }
-            }
-            v.col("act", ui.Box { gap: 10.0 }) { v =>
-                v.row("start", ui.Box { gap: 8.0, align: .Center }) { v =>
-                    play_button(s, l, g, "play", 40.0, mut v)
-                    // Without anything to start, the button before this one already opens the page.
-                    if s.main_action(g).is_some() { ghost_button(mut v, l.t, l.look, "open", "", "Ver detalles", Spot { focus: hub_focused(s, v.scope_id().child("open")) }, .Hub(.Open(g.id)), 40.0) }
-                    if undo { chrome_button(mut v, l.t, l.look, "undo", "", "Deshacer", Spot { focus: hub_focused(s, v.scope_id().child("undo")) }, .Hub(.Picks(.Undo))) }
+            v.col("main", ui.Box { w: .Fixed(text_w + PLAY_RING), h: .Fill, justify: .SpaceBetween }) { v =>
+                v.col("words", ui.Box { gap: 8.0, pad: edge }) { v =>
+                    v.text("chip", offer.chip, l.look.accent)
+                    let pt = name_size(mut v, g.name, std.f32.min(60.0, l.w * 0.034), text_w, base - 246.0)
+                    let title = ui.Font { size_pt: pt, face: FACE_SERIF }
+                    let name = if pt > 26.0 || name_fits(mut v, g.name, pt, text_w, base - 246.0) { g.name.clone() } else { one_line(mut v, g.name, title, text_w) }
+                    v.text_box("name", name, .Fixed(text_w), .Hug, ink_text(mut v, ink_to_ui_color(p.text), title))
+                    let font = type_font(l.t, 1.14, ui.FACE_USER)
+                    v.text("reason", one_line(mut v, offer.reason, font, text_w), ink_text(mut v, ink_to_ui_color(p.text), font))
+                    if !offer.facts.is_empty() { v.text("facts", one_line(mut v, offer.facts, type_font(l.t, 1.0, ui.FACE_USER), text_w), l.look.muted) }
                 }
-                v.row("feet", ui.Box { gap: 6.0 }) { v =>
-                    for foot in feet {
-                        let glyph = match foot.msg { .Like(_) => ICON_HEART, .Rotate(_) => "\u{E72C}", .Dislike(_) => ICON_CLOSE, _ => "" }
-                        let active = foot.msg is .Like(_) || (foot.msg is .Less(_) && s.chrome.hub.picks.less)
-                        let spot = Spot { on: active, focus: hub_focused(s, v.scope_id().child(foot.key)) }
-                        ghost_button(mut v, l.t, l.look, foot.key, if room < 480.0 { "" } else { glyph }, foot.label, spot, .Hub(.Picks(foot.msg)))
+                v.col("act", ui.Box { gap: 10.0 }) { v =>
+                    v.row("start", ui.Box { gap: 8.0, align: .Center }) { v =>
+                        play_button(s, l, g, "play", 40.0, mut v)
+                        if s.main_action(g).is_some() { ghost_button(mut v, l.t, l.look, "open", "", "Ver ficha", Spot { focus: hub_focused(s, v.scope_id().child("open")) }, .Hub(.Open(g.id)), 40.0) }
+                    }
+                    v.row("feet", ui.Box { w: .Fixed(controls + PLAY_RING), gap: 6.0, pad: edge }) { v =>
+                        for foot in feet { swipe_button(s, l, foot, controls, mut v) }
+                    }
+                    if d.less && !beside {
+                        v.row("inline", ui.Box { pad: edge }) { v => draw_less(s, l, menu, text_w, mut v) }
                     }
                 }
-                if rapid { v.text("keys", "S · Me encaja   R · Rotar   N · Paso   Z · Deshacer", l.look.note) }
             }
+            if d.less && beside { draw_less(s, l, menu, side, mut v) }
         }
     }
 }
@@ -405,11 +462,10 @@ priv fn draw_spotlight(s: RendererState, l: Lounge, offer: HubOffer, feet: Vec<F
 priv fn spotlight_stops(s: RendererState, offer: HubOffer, feet: Vec<Foot>, body: str, mut rows: Vec<Vec<HubStop>>) {
     let id = offer.tile.game.id
     let hero = "$body/hero-$id"
-    let act = "$hero/copy/act"
+    let act = "$hero/copy/main/act"
     rows.push([HubStop { path: hero, msg: .Open(id) }])
     let start: Vec<HubStop> = [HubStop { path: "$act/start/play-ring/play", msg: .Play(id) }]
     if s.main_action(offer.tile.game).is_some() { start.push(HubStop { path: "$act/start/open", msg: .Open(id) }) }
-    if s.chrome.hub.picks.undo && s.chrome.hub.picks.winner.is_none() { start.push(HubStop { path: "$act/start/undo", msg: .Picks(.Undo) }) }
     rows.push(move start)
     rows.push([HubStop { path: "$act/feet/${foot.key}", msg: .Picks(foot.msg) } for foot in feet])
 }
@@ -484,56 +540,34 @@ priv fn card_stops(s: RendererState, offers: Vec<HubOffer>, quick: bool, body: s
 
 // Live round and lower shelf ------------------------------------------------
 
-priv const LIKED_PAGE: u64 = 3
-
-priv fn liked_stops(d: HubPicks, body: str) -> Vec<HubStop> {
-    let last = std.num.min(d.liked_offset + LIKED_PAGE, d.liked.len())
-    let stops: Vec<HubStop> = []
-    if d.liked_offset > 0 { stops.push(HubStop { path: "$body/liked/prev", msg: .Picks(.Liked(d.liked_offset.saturating_sub(LIKED_PAGE))) }) }
-    for i in d.liked_offset..last {
-        let id = d.liked[i].0
-        stops.push(HubStop { path: "$body/liked/game-$id", msg: .Open(id) })
-    }
-    if last < d.liked.len() { stops.push(HubStop { path: "$body/liked/next", msg: .Picks(.Liked(last)) }) }
-    stops
-}
-
 priv fn draw_round_notes(s: RendererState, l: Lounge, d: HubPicks, mut v: ui.View<RendererMsg>) {
-    let count = d.signals[0].len() + d.signals[1].len()
-    if count > 0 {
-        let room = (l.w - 174.0) / count.to_f32() - 28.0
-        let font = type_font(l.t, 0.9, FACE_STRONG)
-        v.row("signals", ui.Box { gap: 8.0, align: .Center }) { v =>
-            v.text("label", "Afinando en directo", l.look.muted)
+    let count = std.num.min(4, d.signals[0].len() + d.signals[1].len())
+    if count == 0 && d.interested_count == 0 { return }
+    let room = l.w - if d.interested_count > 0 { 220.0 } else { 0.0 }
+    let font = type_font(l.t, 0.9, FACE_STRONG)
+    v.row("round", ui.Box { h: .Fixed(36.0), align: .Center, justify: .SpaceBetween }) { v =>
+        v.row("signals", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { v =>
+            if count == 0 { return }
+            v.text("label", "Afinando:", l.look.muted)
+            let width = (room - 92.0) / count.to_f32() - 22.0
+            let left = count
             for side in 0..2u64 {
                 let names = d.signals[side].view_of()
                 let ink = if side == 0 { l.t.palette.accent } else { l.t.palette.text }
                 let sign = if side == 0 { "+" } else { "−" }
-                let style = v.style(ui.Style { radius: 15.0, bg: .Some(ink_with_alpha(ink, 0.09)) })
-                for i in 0..names.len() {
-                    v.row("cue-$side-$i", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { v =>
-                        v.text("word", one_line(mut v, "$sign ${names[i]}", font, room), ink_text(mut v, ink_to_ui_color(ink), font))
+                let style = v.style(ui.Style { radius: 13.0, bg: .Some(ink_with_alpha(ink, 0.09)) })
+                for i in 0..std.num.min(left, names.len()) {
+                    v.row("cue-$side-$i", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { v =>
+                        v.text("word", one_line(mut v, "$sign ${names[i]}", font, width), ink_text(mut v, ink_to_ui_color(ink), font))
                     }
+                    left -= 1
                 }
             }
         }
-    }
-    if d.liked.is_empty() { return }
-    let last = std.num.min(d.liked_offset + LIKED_PAGE, d.liked.len())
-    let room = (l.w - 230.0) / (last - d.liked_offset).to_f32() - 36.0
-    v.row("liked", ui.Box { gap: 8.0, align: .Center }) { v =>
-        let row = v.scope_id()
-        v.text("label", "Te gustaron (${d.liked.len()})", l.look.strong)
-        if d.liked_offset > 0 {
-            hub_icon(l, "prev", "\u{E76B}", "Anteriores", .Picks(.Liked(d.liked_offset.saturating_sub(LIKED_PAGE))), l.focus == row.child("prev"), mut v)
+        if d.interested_count > 0 {
+            let spot = Spot { on: true, focus: hub_focused(s, v.scope_id().child("interested")) }
+            ghost_button(mut v, l.t, l.look, "interested", ICON_HEART, "Me interesan (${d.interested_count}) →", spot, .Hub(.OpenInterested))
         }
-        for i in d.liked_offset..last {
-            let (id, name) = d.liked[i]
-            let key = "game-$id"
-            let label = one_line(mut v, name, type_font(l.t, 1.0, FACE_STRONG), room)
-            ghost_button(mut v, l.t, l.look, key, "", label, Spot { focus: hub_focused(s, row.child(key)) }, .Hub(.Open(id)))
-        }
-        if last < d.liked.len() { hub_icon(l, "next", "\u{E76C}", "Siguientes", .Picks(.Liked(last)), l.focus == row.child("next"), mut v) }
     }
 }
 
@@ -639,13 +673,17 @@ priv fn picks_stops(s: RendererState, d: HubPicks, body: str, w: f32, mut rows: 
     if !d.offers.is_empty() {
         spotlight_stops(s, d.offers[0], offer_feet(d), body, mut rows)
         if d.less {
-            let menu = less_rows(d)
+            let beside = spotlight_size(w, s.last_viewport.height, d.rapid).2 >= 720.0
+            let copy = "$body/hero-${d.offers[0].tile.game.id}/copy"
+            let panel = if beside { "$copy/avoid" } else { "$copy/main/act/inline/avoid" }
+            if d.rapid { rows.push([HubStop { path: "$panel/head/scope", msg: .Picks(.ToggleLessPersist) }]) }
+            let menu = less_rows(d, beside)
             for r in 0..menu.len() {
-                rows.push([HubStop { path: "$body/less-${d.offers[0].tile.game.id}/options-$r/${foot.key}", msg: .Picks(foot.msg) } for foot in menu[r]])
+                rows.push([HubStop { path: "$panel/options-$r/${foot.key}", msg: .Picks(foot.msg) } for foot in menu[r]])
             }
         }
     }
-    if !d.liked.is_empty() { rows.push(liked_stops(d, body)) }
+    if d.rapid && d.interested_count > 0 { rows.push([HubStop { path: "$body/round/interested", msg: .OpenInterested }]) }
     if d.offers.is_empty() { return group_stops(empty_group(d), mut rows) }
     card_stops(s, [d.offers[i].clone() for i in 1..d.offers.len()], !d.rapid, body, w, mut rows)
     let window = d.window(w)

@@ -456,3 +456,64 @@ test "pr17b: the service stores his preferences and reads them back, and a libra
         assert data.weights.length_pref == .Short && data.weights.mood == .Think && data.weights.feedback == [w.feedback[0]] && data.library.today > 20_000
     }
 }
+
+@tag("gui_native")
+test "pr17b: first Like opens Me interesan before its reply, persists across opens and a repeat Like is safe to undo" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "gui-interest")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = playcaddy.app.AppRuntime.open(temp.path(), playcaddy.app.Startup {}, "ui/locales")?
+        {
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            for name in ["Uno", "Dos"] { app.games.push(new_game(mut db, name, false)?) }
+        }
+        let live = round_fixture()?
+        facets_update(mut live, facets_work(app, .Load)?)
+        live.desktop.set_query("unrelated")
+        live.desktop.set_facets([playcaddy.desktop.FacetPick { facet: .Favorite, key: "yes" }], false)
+        picks_press(mut live, .Mode(2))
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, 2560.0, 1440.0)
+        let body = playcaddy.renderer.hub_page(3).1
+        click_node(mut live, mut scene, body.child("hero-1").child("copy").child("main").child("act").child("feet").child("like"))?
+        let .Hub(ask) = live.pending.pop()? else { fail NotFound {} }
+        assert ask == .SetInterested { game_id: 1, interested: true } && live.state.chrome.hub.picks.interested_count == 1
+        click_node(mut live, mut scene, body.child("round").child("interested"))?
+        assert live.state.chrome.page == .Library && live.desktop.toolbar.query.is_empty()
+        hub_update(mut live, hub_work(app, ask))
+        assert live.hub.picks.interested.collection_id > 0 && live.facets.asked_at.is_none()
+        facets_ask(mut live, 2)
+        let .Facets(load) = live.pending.pop()? else { fail NotFound {} }
+        facets_update(mut live, facets_work(app, load)?)
+        assert live.desktop.facets.picks.len() == 1 && live.desktop.facets.picks[0].facet == .List
+        assert live.state.nav.item_ids == [1]
+        let next = picks_waiting(2)?
+        hub_update(mut next, hub_work(app, .Picks))
+        assert next.hub.picks.interested.game_ids == [1]
+        next.pending.clear()
+        picks_press(mut next, .Started)
+        picks_press(mut next, .Mode(2))
+        let first = picks_offered(next)[0]
+        if first != 1 { picks_press(mut next, .Dislike(first)) }
+        assert picks_offered(next)[0] == 1 && next.state.chrome.hub.picks.interested_count == 1
+        picks_press(mut next, .Like(1))
+        assert !picks_offered(next).contains(1) && next.state.chrome.hub.picks.interested_count == 1
+        picks_press(mut next, .Undo)
+        assert picks_offered(next)[0] == 1 && next.hub.picks.interested.game_ids == [1]
+        let .Hub(repeat) = next.pending.pop()? else { fail NotFound {} }
+        assert repeat == ask
+        hub_update(mut next, hub_work(app, repeat))
+        app.read_only = true
+        assert hub_work(app, .SetInterested { game_id: 1, interested: false }).rejected
+        let .Picks(again) = hub_work(app, .Picks).data else { fail NotFound {} }
+        assert again.interested.game_ids == [1]
+        app.read_only = false
+        go(mut live, .Hub)
+        picks_press(mut live, .Undo)
+        let .Hub(remove) = live.pending.pop()? else { fail NotFound {} }
+        assert remove == .SetInterested { game_id: 1, interested: false }
+        hub_update(mut live, hub_work(app, remove))
+        let .Picks(after) = hub_work(app, .Picks).data else { fail NotFound {} }
+        assert after.interested.game_ids.is_empty() && after.interested.collection_id == again.interested.collection_id
+    }
+}
