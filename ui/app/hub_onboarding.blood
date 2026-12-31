@@ -1,0 +1,136 @@
+/// Host-side state and persistence for the 3-step first-run onboarding in Hub -> Inicio.
+namespace playcaddy.gui
+
+priv const ONBOARDING_DONE: str = "onboarding.completed"
+
+priv fn onboarding_default_selection(live: Live) -> Vec<str> {
+    let saved = live.settings.saved().enabled_plugins
+    let rec = playcaddy.renderer.onboarding_recommended_ids()
+    if saved.is_empty() { return rec }
+    // Merge recommended setup with any already-enabled plugins on a fresh profile.
+    let out = rec.clone()
+    for id in saved {
+        if !out.contains(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+priv fn onboarding_sync(mut live: Live) {
+    let ob = live.hub.onboarding.clone()
+    if ob.selected.is_empty() {
+        ob.selected = onboarding_default_selection(live)
+    }
+    ob.active = if live.hub.onboarding_reopened {
+        true
+    } else {
+        !live.offscreen && live.rows.is_empty() && !live.hub.onboarding_done
+    }
+    live.hub.onboarding = ob.clone()
+    live.state.chrome.hub.home.onboarding = ob
+}
+
+priv fn onboarding_toggle(mut live: Live, index: u64) {
+    if index >= playcaddy.renderer.ONBOARDING_ITEMS.len() { return }
+    let id = playcaddy.renderer.ONBOARDING_ITEMS[index].id
+    let ob = live.hub.onboarding.clone()
+    if ob.selected.contains(id) {
+        ob.selected.retain { s => s != id }
+    } else {
+        ob.selected.push(id.clone())
+    }
+    ob.saved = false
+    live.hub.onboarding = ob.clone()
+    live.state.chrome.hub.home.onboarding = ob
+}
+
+priv fn onboarding_apply_setup(mut live: Live) {
+    let selected = live.hub.onboarding.selected.clone()
+    let prev = live.settings.saved().to_owned()
+    let before: Vec<(str, str)> = [
+        ("plugins.enabled_plugins", std.json.encode(prev.enabled_plugins)),
+        ("plugins.disabled_plugins", std.json.encode(prev.disabled_plugins)),
+        (ONBOARDING_DONE.clone(), if live.hub.onboarding_done { "true" } else { "false" }),
+    ]
+    let catalog_ids: Vec<str> = [item.id.clone() for item in playcaddy.renderer.ONBOARDING_ITEMS]
+    let enabled: Vec<str> = selected
+    // Preserve any user-installed third-party plugins outside the curated 26 list.
+    for id in prev.enabled_plugins {
+        if !catalog_ids.contains(id) && !enabled.contains(id) { enabled.push(id.clone()) }
+    }
+    let disabled: Vec<str> = []
+    for id in prev.disabled_plugins {
+        if !enabled.contains(id) && !disabled.contains(id) { disabled.push(id.clone()) }
+    }
+    for id in catalog_ids {
+        if !enabled.contains(id) && !disabled.contains(id) { disabled.push(id.clone()) }
+    }
+    let next = prev.clone()
+    next.enabled_plugins = enabled.clone()
+    next.disabled_plugins = disabled.clone()
+    live.settings = playcaddy.settings.SettingsState.new(next, live.drawer.manifests, .None)
+    live.hub.onboarding_done = true
+    live.hub.onboarding.saved = true
+    live.hub.onboarding.step = 2
+    live.state.chrome.hub.home.onboarding = live.hub.onboarding.clone()
+    let entries: Vec<(str, str)> = [
+        ("plugins.enabled_plugins", std.json.encode(enabled)),
+        ("plugins.disabled_plugins", std.json.encode(disabled)),
+        (ONBOARDING_DONE.clone(), "true"),
+    ]
+    settings_send(mut live, entries, before)
+    drawer_note(mut live, "Setup de plugins guardado (${live.hub.onboarding.selected.len()} activos).", false)
+}
+
+priv fn onboarding_dismiss(mut live: Live) {
+    let was_done = live.hub.onboarding_done
+    live.hub.onboarding_done = true
+    live.hub.onboarding_reopened = false
+    live.hub.onboarding.active = false
+    live.state.chrome.hub.home.onboarding = live.hub.onboarding.clone()
+    if !was_done {
+        settings_send(mut live, [(ONBOARDING_DONE.clone(), "true")], [(ONBOARDING_DONE.clone(), "false")])
+    }
+}
+
+priv fn onboarding_message(mut live: Live, msg: playcaddy.renderer.OnboardingMsg) {
+    match msg {
+        .Step(step) => {
+            live.hub.onboarding.step = std.num.min(step, 2)
+            live.state.chrome.hub.home.onboarding = live.hub.onboarding.clone()
+        },
+        .Toggle(idx) => onboarding_toggle(mut live, idx),
+        .PresetRecommended => {
+            live.hub.onboarding.selected = playcaddy.renderer.onboarding_recommended_ids()
+            live.hub.onboarding.saved = false
+            live.state.chrome.hub.home.onboarding = live.hub.onboarding.clone()
+        },
+        .PresetMinimal => {
+            live.hub.onboarding.selected = playcaddy.renderer.onboarding_minimal_ids()
+            live.hub.onboarding.saved = false
+            live.state.chrome.hub.home.onboarding = live.hub.onboarding.clone()
+        },
+        .SaveAndContinue => onboarding_apply_setup(mut live),
+        .SyncNow => {
+            if !live.hub.onboarding.saved { onboarding_apply_setup(mut live) }
+            onboarding_dismiss(mut live)
+            send_refresh(mut live, .LibrarySync, false)
+            drawer_note(mut live, "Sincronizando tiendas en segundo plano…", false)
+        },
+        .OpenSettings(category) => {
+            live.state.chrome.drawer.settings.category = std.num.min(category, 5)
+            open_layer(mut live, .Settings)
+            settings_view(mut live)
+        },
+        .Dismiss => onboarding_dismiss(mut live),
+        .Reopen => {
+            live.hub.onboarding_reopened = true
+            live.hub.onboarding.step = 0
+            live.hub.onboarding.saved = false
+            if live.hub.onboarding.selected.is_empty() {
+                live.hub.onboarding.selected = onboarding_default_selection(live)
+            }
+            live.hub.onboarding.active = true
+            live.state.chrome.hub.home.onboarding = live.hub.onboarding.clone()
+        },
+    }
+}

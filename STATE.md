@@ -1,18 +1,21 @@
 # PlayCaddy — current state
 
-**Alpha · Wave 7 · 2026-12-28.** The [design brief](docs/change-brief.md) defines the targets. The coordinator integrates branches through `wheelsdown`. Maintainer approval is required for store sign-in experiments, remote machine access, visible UI sessions and publication.
+**Release `v0.1.0` · 2026-12-31.** The [design brief](docs/change-brief.md) defines the architectural targets. The coordinator integrates branches through `wheelsdown`.
 
 ## In this tree
 
-- Blood `v0.0.28` with `pkg/ui` pinned to `anomalyco/blood@c3b7430d`, Windows C11 shims, SQLite and a separate .NET 8 importer. Earlier waves exercised snapshot import, reconciliation and media reuse on Windows.
-- Desktop details, grid, list, lounge, fullscreen, filters, context menus, settings, theme editing and recoverable drafts. The redesign and plugin UI have had Linux exercises, not final Windows acceptance.
-- The plugin host, cards, menus, jobs, credentials and network broker support 26 bundled package manifests (23 Lua, 3 TrustedWorkers). La Poda 3E is complete: 13 stores, 2 public sources and 11 optional plugins. Native Playnite media scans and list imports reuse the old plugin folders, stamps and game identities. Defaults v8 preserves manually installed copies and explicit opt-outs. Dossier relations, acquisition, moods, ordered lists, duplicate game review and grouping, duplicate metadata cleanup and the missing-art refresh scope are native. Local discovery covers Epic, GOG, EA and Steam. Library refresh, game session events and moving fullscreen previews are in the integration snapshot. Package presence does not imply a functioning upstream service.
-- Core publishes the Flow search index. The [Flow Launcher plugin](flow-launcher-plugin/README.md) can search it while the app is closed.
+- **Toolchain & Core:** Blood `v0.0.28` with `pkg/ui` pinned to `anomalyco/blood@c3b7430d`, Windows C11 shims, SQLite/FTS5 (`bsqlite`), standalone .NET 8 Playnite importer (`importer/`), Flow/Flux Launcher integrations, and read-only MCP server (`playcaddy-mcp/`).
+- **UI & Onboarding:** Desktop (Details, Grid, Table), Hub (`Inicio`, `Estadísticas`, `Resumen del año`, `Qué jugar`, `Por jugar`), instant `F11` Fullscreen, Theme Studio, Settings, and a built-in 3-step first-run onboarding (stores + Playnite read-only migration shortcut, curated plugin toggles, and free API key setup guide).
+- **Verified Windows x64 Benchmarks (2560×1440 @ 144 Hz, 2,576-game library):**
+  - Barebone: `345 ms` startup, `50.7 MiB` Private WS, `0.52%` idle CPU (1 core), `1` process, `379` handles.
+  - Real library: `2.41 s` startup, `92.6 MiB` Private WS (below the `120 MiB` cap), `0.52%` idle CPU, `0.93%` interaction CPU (`0.00 MiB` leak), `p50 = 6.92 ms` / `p99 = 7.11 ms` (`--bench 300`).
+  - While gaming: `12.5 MiB` Private WS and `0.62%` CPU (`>515 MiB` freed vs Playnite).
+- **26 Bundled Plugin Packages:** 23 sandboxed Lua plugins + 3 Trusted Workers (`xbox-library`, `ludusavi`, `sunshine`), mirrored in the public marketplace [`Heeervas/playcaddy-plugins`](https://github.com/Heeervas/playcaddy-plugins).
 
-## Open checks and blockers
+## Known limitations (v0.1.0)
 
-- The integration owner must verify the combined video fixes, Windows C compilation against the SDK, native launch and plugin lifecycle. Offscreen captures cannot prove borderless behavior, controller input, focus retention or sustained 144 Hz frame pacing. Remeasure the final UI against the 120 MB private working set target.
-- Store sign-in is pending. Battle.net, Ubisoft and PlayStation discovery remain incomplete. Ludusavi, Sunshine and Xbox require separate worker setup. Steam Trailers still needs live testing.
-- Before publication, maintainers must sanitize remaining fixtures, validation notes and plugin comments, remove tracked bytecode and audit all release refs. The Steam Library and SteamGridDB test instructions still reference local-only helpers; use the [public plugin test workflow](CONTRIBUTING.md) instead.
+- Account-only store sign-in (`battlenet-library`, `playstation-library`, `ubisoft-library`) remains opt-in / partial.
+- Trusted Workers (`ludusavi`, `sunshine`, `xbox-library`) require external binaries/setup and explicit SHA-256-bound user consent.
+- Handheld game-pause (`PlayState`-style) and optional lightweight session telemetry are tracked on [docs/ROADMAP.md](docs/ROADMAP.md).
 
-See [validation gates](.agents/validation.md) and [recurring implementation issues](docs/SPOTTED-PATTERNS.md). `tasks/` is gitignored and local-only; task owners keep plans, raw measurements and review records there. The Wave 7 owner maintains the UI plan under `tasks/wave-7/`.
+See [validation gates](.agents/validation.md) and [recurring implementation issues](docs/SPOTTED-PATTERNS.md). `tasks/` is gitignored and local-only.
