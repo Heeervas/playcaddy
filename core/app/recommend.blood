@@ -395,27 +395,57 @@ pub struct LessLikeOptions {
     pub term_indices: Vec<u64> = [],
 }
 
-/// Rarer traits first, in dictionary order for ties. Keep display spelling
-/// but don't offer the same label twice when both Genre and Tag supply it.
+priv fn filter_priority(role: playcaddy.db.RecommendRole, key: str, count: u64, visible: u64) -> u64 {
+    if key is "singleplayer" | "single-player" | "single player" | "un jugador" | "para un jugador" |
+        "steam achievements" | "logros" | "logros de steam" | "full controller support" | "cloud saves" { return 0 }
+    if visible < 20 { return 2 } // Small samples: retain rarity and dictionary order.
+    if count <= 2 && role == .Tag { return 1 }
+    let priority: u64 = if count >= 5 && count * 100 <= visible * 45 { 4 } else { 2 }
+    if role == .Genre { priority += 1 }
+    priority
+}
+
+/// Prefer filters with useful coverage. Keep the dictionary index paired
+/// with the original spelling, even when Genre and Tag share a cue.
 pub fn less_like_options(snapshot: playcaddy.db.RecommendSnapshot, game_id: i64) -> LessLikeOptions {
     let result = LessLikeOptions {}
     let .Some(g) = snapshot.games.get_view(game_id) else { return result }
     if franchise_key(snapshot, g) is .Some((_, label)) { result.series = .Some(label.clone()) }
     let counts = Vec.filled<u64>(snapshot.terms.len(), 0)
+    let visible: u64 = 0
     for game in snapshot.games.values_view() {
         if game.secondary || game.is_hidden { continue }
+        visible += 1
         for i in game.terms { counts[i] += 1 }
     }
-    let indices = [i for i in g.terms if snapshot.terms[i].role is .Genre | .Tag]
-    indices.sort_by { a, b => if counts[a] == counts[b] { a.cmp(b) } else { counts[a].cmp(counts[b]) } }
-    let seen: Set<str> = []
-    for i in indices {
+    let choices: Vec<(u64, u64, str)> = []
+    for i in g.terms {
         let t: view playcaddy.db.RecommendTerm = snapshot.terms[i]
+        if !(t.role is .Genre | .Tag) { continue }
         let key = cue_label(t.name)
-        if key.is_empty() || !seen.insert(key) { continue }
+        if key.is_empty() { continue }
+        let priority = filter_priority(t.role, key, counts[i], visible)
+        choices.push((priority, i, key))
+    }
+    choices.sort_by { a, b =>
+        if a.0 != b.0 { b.0.cmp(a.0) }
+        else if counts[a.1] != counts[b.1] { counts[a.1].cmp(counts[b.1]) }
+        else { a.1.cmp(b.1) }
+    }
+    let seen: Set<str> = []
+    for (priority, i, key) in move choices {
+        if priority < 2 && !result.terms.is_empty() { break }
+        if !seen.insert(key) { continue }
+        let t: view playcaddy.db.RecommendTerm = snapshot.terms[i]
+        // Reserve the last slot for the other role when it has a useful filter.
+        if result.terms.len() == 3 {
+            if visible < 20 { break }
+            if result.terms.any({ choice => choice.0 == t.role }) { continue }
+            result.terms.truncate(2)
+            result.term_indices.truncate(2)
+        }
         result.terms.push((t.role, t.name.clone()))
         result.term_indices.push(i)
-        if result.terms.len() == 3 { break }
     }
     result
 }
@@ -741,7 +771,10 @@ priv fn explain(s: playcaddy.db.RecommendSnapshot, g: playcaddy.db.RecommendGame
 }
 
 @derive(Copy)
-priv struct RankedGame { at: u64, game_id: i64, score: f64, bits: u64, overlap: u64, continuity: bool, similarity: f64 = 0.0, used: bool = false }
+priv struct RankedGame {
+    at: u64, game_id: i64, score: f64, bits: u64, overlap: u64, continuity: bool,
+    similarity: f64 = 0.0, used: bool = false, queue: u64 = 1,
+}
 
 priv fn ahead(a: RankedGame, b: RankedGame) -> bool {
     a.score > b.score || (a.score == b.score && a.game_id < b.game_id)
@@ -1306,6 +1339,7 @@ priv struct SessionTaste {
     banned_series: Map<str, str> = [],
     banned_games: Set<i64> = [],
     disliked_terms: Set<u64> = [],
+    recent_series: Vec<str> = [], recent_devs: Vec<str> = [],
 }
 
 priv struct TinderCheckpoint {
@@ -1319,7 +1353,10 @@ pub struct TinderSession {
     pub next_1: Option<RecommendPick> = .None,
     pub next_2: Option<RecommendPick> = .None,
     pub liked: Vec<i64> = [], pub rotated: Vec<i64> = [], pub steps: u64 = 0,
+    /// One ID per accepted action, including rotations; undo removes the last.
+    pub seen: Vec<i64> = [],
     priv today: i64, priv mood: EnergyMood,
+    priv seed: u64 = 0, priv prior_seen: Set<i64> = [], priv session_excluded: Set<i64> = [],
     priv taste: SessionTaste = SessionTaste {},
     priv history: Vec<TinderCheckpoint> = [],
 }
@@ -1372,37 +1409,110 @@ priv fn apply_taste(mut profile: TasteProfile, taste: SessionTaste) {
     profile.buckets = [25.0 * d for d in taste.buckets]
 }
 
-/// Keep the best member of each franchise and the best repeats separately.
-/// A near tie favors variety; backfill freely, without changing taste scores.
-priv fn rail_order(s: playcaddy.db.RecommendSnapshot, pool: [RankedGame], limit: u64, pinned: Option<i64>) -> Vec<RankedGame> {
+priv const SERIES_TURNS: u64 = 7
+priv const DEVELOPER_TURNS: u64 = 3
+
+// Empty slots count turns without a usable label. Refresh repeats in place
+// without extending the lifetime of unrelated franchises or studios.
+priv fn record_turn(mut recent: Vec<str>, move key: str, window: u64) {
+    if recent.is_empty() && key.is_empty() { return }
+    if recent.len() == window { let _ = recent.remove(0) ?? "" }
+    for old in mut recent {
+        if old == key { old = "" }
+    }
+    recent.push(key)
+}
+
+priv fn first_developer(s: playcaddy.db.RecommendSnapshot, g: playcaddy.db.RecommendGame) -> str {
+    for i in g.terms {
+        if s.terms[i].role == .Developer { return cue_label(s.terms[i].name) }
+    }
+    ""
+}
+
+priv fn series_penalty(recent: Vec<str>, key: str) -> f64 {
+    if key.is_empty() { return 0.0 }
+    let .Some(i) = recent.find_index({ old => old == key }) else { return 0.0 }
+    let age = recent.len() - 1 - i
+    42.0 - 16.0 * age.to_f64() / (SERIES_TURNS - 1).to_f64()
+}
+
+priv fn round_jitter(seed: u64, id: i64) -> f64 {
+    if seed == 0 { return 0.0 }
+    let word = std.rand.splitmix_word(seed, id.to_u64())
+    11.0 * word.to_f64() / std.u64.MAX.to_f64() - 5.5
+}
+
+// Queue 0 pins the prepared card, 1 is ordinary ranking, 2+ is FIFO rotation.
+priv fn rail_ahead(a: RankedGame, b: RankedGame) -> bool {
+    if a.queue != b.queue { a.queue < b.queue } else { ahead(a, b) }
+}
+
+priv fn cooled_developers(s: playcaddy.db.RecommendSnapshot, recent: Vec<str>) -> Set<u64> {
+    let cooled: Set<u64> = []
+    if !recent.any({ dev => !dev.is_empty() }) { return cooled }
+    for i in 0..s.terms.len() {
+        if s.terms[i].role != .Developer { continue }
+        let dev = cue_label(s.terms[i].name)
+        if !dev.is_empty() && recent.contains(dev) { let _ = cooled.insert(i) }
+    }
+    cooled
+}
+
+/// Score each hint once, before choosing franchise leaders. Round modifiers
+/// never enter the profile, explanations or saved preferences.
+priv fn rail_order(s: playcaddy.db.RecommendSnapshot, pool: [RankedGame], limit: u64, session: TinderSession,
+    pipeline: bool, rotation: Map<i64, u64>) -> Vec<RankedGame> {
     let first: Map<str, RankedGame> = []
     let leaders: Vec<RankedGame> = []
     let repeats: Vec<RankedGame> = []
-    let result: Vec<RankedGame> = []
-    for r in pool {
-        let key = series_hint(s, s.games.values_view()[r.at]).0
+    let cooled = cooled_developers(s, session.taste.recent_devs)
+    let leader_limit = std.num.max(3, limit) // A smaller page still needs to know if three franchises exist.
+    for item in pool {
+        let r = item
+        let g: view playcaddy.db.RecommendGame = s.games.values_view()[r.at]
+        let key = series_hint(s, g).0
+        let penalty = series_penalty(session.taste.recent_series, key)
+        if !cooled.is_empty() && g.terms.any({ i => cooled.contains(i) }) { penalty += 9.0 }
+        r.score += round_jitter(session.seed, r.game_id) - penalty
+        if session.prior_seen.contains(r.game_id) { r.score -= 6.0 }
+        if pipeline {
+            if rotation.lookup(r.game_id) is .Some(pos) { r.queue = pos }
+            if penalty == 0.0 && session.next_1 is .Some(next) && next.game_id == r.game_id { r.queue = 0 }
+        }
         if key.is_empty() {
-            if pinned == .Some(r.game_id) { result.push(r) } else { leaders.insert_top_k(r, limit, ahead) }
+            leaders.insert_top_k(r, leader_limit, rail_ahead)
             continue
         }
         if first.lookup(key) is .Some(best) {
-            if pinned != .Some(r.game_id) && (pinned == .Some(best.game_id) || ahead(best, r)) {
-                repeats.insert_top_k(r, limit, ahead)
+            if rail_ahead(best, r) {
+                repeats.insert_top_k(r, limit, rail_ahead)
                 continue
             }
-            repeats.insert_top_k(best, limit, ahead)
+            repeats.insert_top_k(best, limit, rail_ahead)
         }
         first.insert(key, r)
     }
-    for r in first.values_view() {
-        if pinned == .Some(r.game_id) { result.push(r) } else { leaders.insert_top_k(r, limit, ahead) }
-    }
+    for r in first.values_view() { leaders.insert_top_k(r, leader_limit, rail_ahead) }
+    merge_rail(leaders, repeats, limit)
+}
+
+// Only backfill the three previews from repeats if distinct leaders run out.
+// Beyond that window, favor variety when scores are close.
+priv fn merge_rail(leaders: [RankedGame], repeats: [RankedGame], limit: u64) -> Vec<RankedGame> {
+    let result: Vec<RankedGame> = []
     let fresh: u64 = 0
     let repeat: u64 = 0
     let run = 0.0
     while result.len() < limit && (fresh < leaders.len() || repeat < repeats.len()) {
-        let spacing = (if result.len() < 12 { 6.0 } else { 2.0 }) + run * 6.0
-        if repeat == repeats.len() || (fresh < leaders.len() && leaders[fresh].score + spacing >= repeats[repeat].score) {
+        let prefer_leader = repeat == repeats.len() || (leaders.len() >= 3 && result.len() < 3)
+        if !prefer_leader && fresh < leaders.len() {
+            let leader = leaders[fresh]
+            let other = repeats[repeat]
+            let spacing = (if result.len() < 12 { 6.0 } else { 2.0 }) + run * 6.0
+            prefer_leader = leader.queue < other.queue || (leader.queue == other.queue && leader.score + spacing >= other.score)
+        }
+        if prefer_leader {
             result.push(leaders[fresh])
             fresh += 1
             run = 0.0
@@ -1415,18 +1525,6 @@ priv fn rail_order(s: playcaddy.db.RecommendSnapshot, pool: [RankedGame], limit:
     result
 }
 
-priv fn rotate_to_tail(mut games: Vec<RankedGame>, rotated: [i64], pinned: Option<i64>, limit: u64) -> Vec<RankedGame> {
-    let order: Map<i64, u64> = []
-    for i in 0..rotated.len() { order.insert(rotated[i], i) }
-    let tail: Vec<RankedGame> = []
-    for r in games {
-        if !order.contains(r.game_id) || pinned == .Some(r.game_id) { continue }
-        tail.insert_top_k(r, limit, { a, b => (order.get(a.game_id) ?? 0) < (order.get(b.game_id) ?? 0) })
-    }
-    games.retain { r => !order.contains(r.game_id) || pinned == .Some(r.game_id) }
-    tail
-}
-
 // A rail rotates within the selected page. The three-card window instead
 // rotates across the entire library, so a fourth game can enter immediately.
 priv fn rail_picks(snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, session: TinderSession,
@@ -1437,20 +1535,20 @@ priv fn rail_picks(snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWe
     let profile = taste_profile(snapshot, w, session.today, excluded)
     apply_taste(mut profile, session.taste)
     for id in session.taste.banned_games.items_view() { excluded.insert(id, .NotTonight) }
+    for id in session.session_excluded.items_view() { excluded.insert(id, .NotTonight) }
     for key in session.taste.banned_series.keys_view() { w.disliked_series.push(key.clone()) }
     let context = context_score(w, session.mood)
     let pool = rank_pool(snapshot, w, profile, context, excluded, .None, false)
     let count = std.num.min(limit, 100)
-    let pinned: Option<i64> = .None
-    if pipeline && session.next_1 is .Some(next) { pinned = .Some(next.game_id) }
-    let tail: Vec<RankedGame> = []
-    if pipeline && !rotated.is_empty() { tail = rotate_to_tail(mut pool, rotated, pinned, count) }
-    let ranked = rail_order(snapshot, pool, count, pinned)
-    if !pipeline && !rotated.is_empty() { tail = rotate_to_tail(mut ranked, rotated, .None, count) }
+    let rotation: Map<i64, u64> = []
+    for i in 0..rotated.len() { rotation.insert(rotated[i], i + 2) }
+    let ranked = rail_order(snapshot, pool, count, session, pipeline, rotation)
+    if !pipeline && !rotated.is_empty() {
+        // Stable sort preserves the selected page's order for non-rotated cards.
+        ranked.sort_by { a, b => (rotation.get(a.game_id) ?? 1).cmp(rotation.get(b.game_id) ?? 1) }
+    }
     let picks: Vec<RecommendPick> = []
-    ranked.append_move(tail)
     for r in ranked {
-        if picks.len() == count { break }
         let role = if picks.is_empty() { SlotRole.SafeBet } else { SlotRole.Contrast }
         picks.push(as_pick(snapshot, w, profile, context, r, role))
     }
@@ -1469,7 +1567,7 @@ pub fn TinderSession.ranked_rail(s: TinderSession, snapshot: playcaddy.db.Recomm
 }
 
 priv fn TinderSession.refresh(mut s: TinderSession, snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights) {
-    // Pin only the preloaded next card, and only if it survived every gate.
+    // Pin the preloaded card unless filtered or on cooldown.
     let picks = rail_picks(snapshot, weights, s, 3, s.rotated, true)
     picks.reverse()
     s.current = (try picks.pop()).ok()
@@ -1477,9 +1575,14 @@ priv fn TinderSession.refresh(mut s: TinderSession, snapshot: playcaddy.db.Recom
     s.next_2 = (try picks.pop()).ok()
 }
 
-pub fn start_tinder_session(snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, mood: EnergyMood, today_iso: str = "") -> TinderSession {
+/// Seed zero disables jitter. Prior IDs lose points; exclusions stay out even
+/// when the first swipe is undone. Neither changes the saved taste profile.
+pub fn start_tinder_session(snapshot: playcaddy.db.RecommendSnapshot, weights: PlayNextWeights, mood: EnergyMood,
+    today_iso: str = "", seed: u64 = 0, prior_seen: [i64] = [], exclude_ids: [i64] = []) -> TinderSession {
     let selected = if mood == .Any { weights.mood } else { mood }
-    let s = TinderSession { today: recommendation_day(snapshot, today_iso), mood: selected }
+    let s = TinderSession { today: recommendation_day(snapshot, today_iso), mood: selected, seed }
+    for id in prior_seen { let _ = s.prior_seen.insert(id) }
+    for id in exclude_ids { let _ = s.session_excluded.insert(id) }
     s.refresh(snapshot, weights)
     s
 }
@@ -1508,13 +1611,18 @@ pub fn TinderSession.act(mut s: TinderSession, snapshot: playcaddy.db.RecommendS
     let checkpoint = TinderCheckpoint { current: std.mem.take(mut s.current), next_1: s.next_1.clone(), next_2: std.mem.take(mut s.next_2),
         liked_count: s.liked.len(), rotated: s.rotated.clone(), taste: s.taste.clone() }
     s.history.push(checkpoint)
+    s.seen.push(id)
+    let series = franchise_key(snapshot, g)
+    let key = if series is .Some((name, _)) { name.clone() } else { "" }
+    record_turn(mut s.taste.recent_series, key, SERIES_TURNS)
+    record_turn(mut s.taste.recent_devs, first_developer(snapshot, g), DEVELOPER_TURNS)
     s.rotated.retain { other => other != id }
     if action != .Rotate { let _ = s.taste.banned_games.insert(id) }
     match action {
         .Like => s.liked.push(id),
         .Rotate => s.rotated.push(id),
         .LessSeries => {
-            if franchise_key(snapshot, g) is .Some((key, label)) { s.taste.banned_series.insert(key.clone(), label.clone()) }
+            if series is .Some((key, label)) { s.taste.banned_series.insert(key.clone(), label.clone()) }
         },
         .LessTerm(i) => {
             let wanted = cue_label(snapshot.terms[i].name)
@@ -1547,6 +1655,7 @@ pub fn TinderSession.undo(mut s: TinderSession) -> bool {
     s.rotated = previous.rotated
     s.taste = previous.taste
     s.steps -= 1
+    s.seen.truncate(s.steps)
     true
 }
 

@@ -747,6 +747,12 @@ test "recommend: franchise diversity reaches past a hundred clones and backfills
     assert recommend_rail(s, w, .Any, "", 0).is_empty()
     assert ids_of(recommend_rail(s, w, .Any, "", 3, [1])) == [121, 2, 1]
     assert recommend_shelf(s, w, .Any, "", 200).more.len() == 100
+    // A rotated third franchise is still eligible ahead of a duplicate preview.
+    s.games.insert(122, playcaddy.db.RecommendGame { game_id: 122, name: "Elsewhere" })
+    let session = start_tinder_session(s, w, .Any)
+    assert session.lookahead_ids() == [1, 121, 122]
+    assert session.act(s, w, .Rotate) && session.act(s, w, .Rotate)
+    assert session.lookahead_ids() == [122, 2, 121]
 }
 
 test "recommend: one swipe pins the preloaded card and rescores both upcoming cards and live rail" {
@@ -800,8 +806,9 @@ test "recommend: duration, developer and era learn independently and ignore miss
     let session = start_tinder_session(s, w, .Any)
     assert session.act(s, w, .Like)
     let rail = session.ranked_rail(s, w)
-    assert ids_of(rail) == [4, 5, 3, 2] && rail[3].breakdown.preference == 0.0
-    assert rail[0].breakdown.preference == 5.0 && rail[1].breakdown.preference == 5.0 && rail[2].breakdown.preference == 2.5
+    assert ids_of(rail) == [4, 3, 2, 5] && rail[2].breakdown.preference == 0.0
+    assert rail[0].breakdown.preference == 5.0 && rail[1].breakdown.preference == 2.5
+    assert rail[3].breakdown.preference == 5.0 && rail[3].score == rail[0].score - 9.0
     assert session.active_signals(s).0 == ["Corto", "Studio", "Reciente"]
 }
 
@@ -815,11 +822,11 @@ test "recommend: series and term bans evict queued cards, invalid term is a no-o
     ], [trait_name(.Tag, "FPS"), trait_name(.Genre, "RPG"), trait_name(.Genre, "fps")])
     let w = PlayNextWeights {}
     let session = start_tinder_session(s, w, .Any)
-    assert session.lookahead_ids() == [1, 2, 3]
+    assert session.lookahead_ids() == [1, 3, 4]
     assert !session.act(s, w, .LessTerm(1)) && !session.act(s, w, .LessTerm(99)) && !session.undo()
-    assert session.act(s, w, .LessSeries) && session.lookahead_ids() == [4, 5, 3]
+    assert session.act(s, w, .LessSeries) && session.lookahead_ids() == [3, 4, 5]
     assert ids_of(session.ranked_rail(s, w)) == [4, 5, 3] && session.active_signals(s).1 == ["Call of Duty", "FPS"]
-    assert session.undo() && session.lookahead_ids() == [1, 2, 3]
+    assert session.undo() && session.lookahead_ids() == [1, 3, 4]
     // Banning Tag "FPS" (0) must also evict game 5 which only carries Genre "fps" (2).
     assert session.act(s, w, .LessTerm(0)) && session.lookahead_ids() == [4]
     assert ids_of(session.ranked_rail(s, w)) == [4]
@@ -869,7 +876,107 @@ test "recommend: rotation changes order not taste, cycles without duplicates and
     for _ in 0u64..68 { assert session.act(s, w, .Rotate) }
     assert session.rotated == [1, 2, 3, 4] && session.lookahead_ids() == [1, 2, 3]
     for _ in 0u64..64 { assert session.undo() }
-    assert !session.undo() && session.steps == 4
+    assert !session.undo() && session.steps == 4 && session.seen == [1, 2, 3, 4]
+}
+
+test "recommend: a liked franchise gives seven turns to other games, then returns even after undo" {
+    let s = library_of([
+        playcaddy.db.RecommendGame { game_id: 1, name: "Resident Evil 4", terms: [0, 1], is_installed: true },
+        playcaddy.db.RecommendGame { game_id: 2, name: "Resident Evil 2", terms: [0, 1], is_installed: true },
+        playcaddy.db.RecommendGame { game_id: 3, name: "Resident Evil 7", terms: [0, 1], is_installed: true },
+    ], [trait_name(.Tag, "Survival Horror"), trait_name(.Developer, "Capcom")])
+    for id in 4i64..=10 {
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, name: "Horror$id: Origins", terms: [0] })
+    }
+    let w = PlayNextWeights {}
+    let session = start_tinder_session(s, w, .Any)
+    let opening = session.lookahead_ids()
+    assert opening == [1, 4, 5]
+    assert session.act(s, w, .Like)
+    let first = session.ranked_rail(s, w)
+    assert ids_of(first) == [4, 5, 6, 7, 8, 9, 10, 2, 3]
+    for id in 4i64..=10 {
+        assert session.current is .Some(p) && p.game_id == id
+        assert session.act(s, w, .LessGame)
+    }
+    let back = session.ranked_rail(s, w)
+    assert ids_of(back) == [2, 3] && back[0].score == first[7].score + 42.0 + 9.0
+    assert session.undo() && session.current is .Some(p) && p.game_id == 10
+    let last = session.ranked_rail(s, w)
+    assert last[1].game_id == 2 && last[1].score == back[0].score - 26.0
+    for _ in 0..7 { assert session.undo() }
+    assert session.lookahead_ids() == opening && session.ranked_rail(s, w)[0].score == 18.0
+}
+
+test "recommend: recent developer also spaces co-developers for three turns without teaching a dislike" {
+    let s = library_of([
+        playcaddy.db.RecommendGame { game_id: 1, terms: [0] },
+        playcaddy.db.RecommendGame { game_id: 2, terms: [1, 2] },
+        playcaddy.db.RecommendGame { game_id: 3 }, playcaddy.db.RecommendGame { game_id: 4 },
+        playcaddy.db.RecommendGame { game_id: 5 }, playcaddy.db.RecommendGame { game_id: 6 },
+    ], [trait_name(.Developer, "Capcom"), trait_name(.Developer, "West"), trait_name(.Developer, " CAPCOM ")])
+    let w = PlayNextWeights {}
+    let session = start_tinder_session(s, w, .Any)
+    assert session.act(s, w, .LessGame) && session.lookahead_ids() == [3, 4, 5]
+    assert session.active_signals(s).1.is_empty()
+    for _ in 0..2 { assert session.act(s, w, .LessGame) }
+    assert ids_of(session.ranked_rail(s, w)) == [5, 6, 2]
+    assert session.act(s, w, .LessGame) && ids_of(session.ranked_rail(s, w)) == [2, 6]
+    assert session.undo() && ids_of(session.ranked_rail(s, w)) == [5, 6, 2]
+}
+
+test "recommend: meaningful filters beat trivia, generic tags and duplicate spellings on 30 visible games" {
+    let s = library_of([playcaddy.db.RecommendGame { game_id: 1, terms: [0, 1, 2, 3, 4, 5, 6, 7, 8] }], [
+        trait_name(.Tag, "jet"), trait_name(.Tag, "rocket"), trait_name(.Tag, "Single-player"), trait_name(.Tag, "Story Rich"),
+        trait_name(.Genre, "Action"), trait_name(.Tag, "ACTION"), trait_name(.Genre, "Adventure"), trait_name(.Tag, "Cloud Saves"),
+        trait_name(.Genre, "RPG")])
+    for id in 2i64..=30 {
+        let terms: Vec<u64> = []
+        if id <= 5 { terms.append_copy([2, 4, 5, 7]) }
+        if id <= 9 { terms.push(3) }
+        if id <= 12 { terms.push(6) }
+        if id <= 13 { terms.push(8) }
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, terms })
+    }
+    for id in 31i64..=38 {
+        s.games.insert(id, playcaddy.db.RecommendGame { game_id: id, terms: [0], is_hidden: id <= 34, secondary: id > 34 })
+    }
+    let options = less_like_options(s, 1)
+    assert options.term_indices == [4, 6, 3]
+    assert options.terms[0] == (playcaddy.db.RecommendRole.Genre, "Action") && options.terms[2].1 == "Story Rich"
+}
+
+test "recommend: round seed varies close scores consistently across lookahead, retune, swipe and undo" {
+    let s = library_of([playcaddy.db.RecommendGame { game_id: id } for id in 1i64..=12])
+    let w = PlayNextWeights {}
+    let base = start_tinder_session(s, w, .Any)
+    assert base.lookahead_ids() == [1, 2, 3]
+    assert base.lookahead_ids() == start_tinder_session(s, w, .Any, "", 0).lookahead_ids()
+    let session = start_tinder_session(s, w, .Any, "", 42)
+    let rail = session.ranked_rail(s, w)
+    let ids = ids_of(rail)
+    assert session.lookahead_ids() == ids[..3]
+    assert session.lookahead_ids() != start_tinder_session(s, w, .Any, "", 43).lookahead_ids()
+    for p in rail { assert (p.score - 8.0).abs() <= 5.5 && p.breakdown.preference == 0.0 }
+    session.retune(s, w)
+    assert session.lookahead_ids() == ids[..3] && session.act(s, w, .LessGame)
+    assert session.lookahead_ids() == ids[1..4] && session.seen == [ids[0]]
+    assert session.undo() && session.seen.is_empty() && session.lookahead_ids() == ids[..3]
+    assert ids_of(session.ranked_rail(s, w)) == ids
+}
+
+test "recommend: restart demotes acted cards but excludes saved games even across retune and undo" {
+    let s = library_of([playcaddy.db.RecommendGame { game_id: id } for id in 1i64..=5])
+    let w = PlayNextWeights {}
+    let prev = start_tinder_session(s, w, .Any)
+    assert prev.act(s, w, .Rotate) && prev.act(s, w, .Like) && prev.seen == [1, 2]
+    let next = start_tinder_session(s, w, .Any, "", 0, prev.seen, prev.liked)
+    assert next.lookahead_ids() == [3, 4, 5]
+    assert next.act(s, w, .LessGame) && next.lookahead_ids() == [4, 5, 1]
+    assert next.undo() && next.seen.is_empty()
+    next.retune(s, w)
+    let rail = next.ranked_rail(s, w)
+    assert ids_of(rail) == [3, 4, 5, 1] && rail[3].score == rail[0].score - 6.0
 }
 
 test "recommend: large snapshot adaptive pipeline and median 3000-game rail cost" {
