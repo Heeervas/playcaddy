@@ -474,3 +474,86 @@ test "views_tests: Me interesan is lazy, ordered and independent of Por jugar ac
         assert imported_lists(mut db)?.any({ list => list.name == "Me interesan" && list.ids == [1, 2] })
     }
 }
+
+test "is_initial_unplayed_status matches only empty and initial unplayed labels" {
+    for raw in ["", "  ", "\t\n", "Not Played", "not played", "Sin jugar", " SIN JUGAR ", "Plan to Play", "\tPlan to Play ", "Por jugar", "por jugar", "Unplayed", "UNPLAYED"] {
+        assert is_initial_unplayed_status(raw)
+    }
+    for raw in ["Played", "Jugado", "Playing", "Jugando", "Completed", "Completado", "Beaten", "Abandoned", "Abandonado", "On Hold", "100%"] {
+        assert !is_initial_unplayed_status(raw)
+    }
+}
+
+@tag("db_native")
+test "promote_initial_completion_status promotes unplayed states, respects existing canonical term, preserves advanced statuses and sync" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        db_exec(mut db, """
+            INSERT INTO games(id,name) VALUES (10,'Empty'),(11,'NotPlayed'),(12,'SinJugar'),(13,'PorJugar'),(14,'Unplayed'),
+                (15,'Playing'),(16,'Jugando'),(17,'Completado'),(18,'Beaten'),(19,'Abandoned'),(20,'Abandonado'),(21,'OnHold'),(22,'Hundred');
+            INSERT INTO terms(id,kind,name) VALUES
+                (50,'completion_status','Not Played'),(51,'completion_status','  Sin jugar '),(52,'completion_status','Por jugar'),
+                (53,'completion_status','Unplayed'),(54,'completion_status','Playing'),(55,'completion_status','Jugando'),
+                (56,'completion_status','Completado'),(57,'completion_status','Beaten'),(58,'completion_status','Abandoned'),
+                (59,'completion_status','Abandonado'),(60,'completion_status','On Hold'),(61,'completion_status','100%');
+            INSERT INTO game_terms VALUES
+                (11,50,'completion_status',0,'import'),(12,51,'completion_status',0,'import'),
+                (13,52,'completion_status',0,'import'),(14,53,'completion_status',0,'import'),
+                (15,54,'completion_status',0,'import'),(16,55,'completion_status',0,'import'),
+                (17,56,'completion_status',0,'import'),(18,57,'completion_status',0,'import'),
+                (19,58,'completion_status',0,'import'),(20,59,'completion_status',0,'import'),
+                (21,60,'completion_status',0,'import'),(22,61,'completion_status',0,'import'),
+                (10,2,'tag',0,'import'),(10,8,'category',0,'import');
+            INSERT INTO game_sources VALUES (10,'steam-library','99910','import');
+            """, "seed completion statuses")?
+
+        // Nonexistent game returns None cleanly.
+        assert promote_initial_completion_status(mut db, 9999, "Jugado")?.is_none()
+
+        // Advanced / manual statuses are NEVER overwritten (including game 1 = Completed from seed_views).
+        for (id, expected) in [
+            (1i64, "Completed"), (15i64, "Playing"), (16i64, "Jugando"), (17i64, "Completado"),
+            (18i64, "Beaten"), (19i64, "Abandoned"), (20i64, "Abandonado"), (21i64, "On Hold"), (22i64, "100%"),
+        ] {
+            assert promote_initial_completion_status(mut db, id, "Jugado")?.is_none()
+            assert load_game_rich_detail(mut db, id)?.completion_status == expected
+        }
+
+        // With Sync enabled, promoting emits a game_override delta preserving tags & categories.
+        set_setting(mut db, "sync.enabled", "true")?
+        assert promote_initial_completion_status(mut db, 10, "Jugado")? == .Some("Jugado")
+        assert load_game_rich_detail(mut db, 10)?.completion_status == "Jugado"
+        let outbox = db_query(mut db, "SELECT payload_json FROM sync_outbox WHERE entity_kind = 'game_override'", "read outbox")?
+        assert outbox.rows.len() == 1
+        let dto = std.json.decode<playcaddy.model.SyncGameOverrideDto>(col_str(outbox.rows[0], 0))?
+        assert dto.completion_status == .Some("Jugado") && dto.tags == ["Retro"] && dto.categories == ["Classic"]
+
+        // Once "Jugado" exists in terms, even an EnUs fallback ("Played") reuses canonical "Jugado" for library consistency.
+        for id in [2i64, 11i64, 12i64, 13i64, 14i64] {
+            assert promote_initial_completion_status(mut db, id, "Played")? == .Some("Jugado")
+            assert load_game_rich_detail(mut db, id)?.completion_status == "Jugado"
+        }
+
+        // Re-running on an already-promoted game is a no-op (does not emit another outbox row).
+        assert promote_initial_completion_status(mut db, 10, "Jugado")?.is_none()
+        assert count_of(mut db, "SELECT count(*) FROM sync_outbox WHERE entity_kind = 'game_override'")? == 1
+    }
+}
+
+@tag("db_native")
+test "promote_initial_completion_status prefers existing Played term when no Jugado term exists" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let db = Database.open_memory()?
+        defer Database.close(move db)
+        seed_views(mut db)?
+        db_exec(mut db, "INSERT INTO terms(id,kind,name) VALUES (70,'completion_status','Played')", "add Played term")?
+        assert promote_initial_completion_status(mut db, 4, "Jugado")? == .Some("Played")
+        assert load_game_rich_detail(mut db, 4)?.completion_status == "Played"
+        // If both exist, fallback_label breaks the tie.
+        db_exec(mut db, "INSERT INTO terms(id,kind,name) VALUES (71,'completion_status','Jugado')", "add Jugado term")?
+        assert promote_initial_completion_status(mut db, 2, "Jugado")? == .Some("Jugado")
+        assert load_game_rich_detail(mut db, 2)?.completion_status == "Jugado"
+    }
+}

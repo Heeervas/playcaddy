@@ -235,6 +235,55 @@ priv fn replace_completion(mut db: Database, game_id: i64, status: str) needs { 
     upsert_game_term(mut db, GameTermRecord { game_id, term_id, role: "completion_status", ordinal: 0, origin: "playcaddy" })?
 }
 
+priv fn is_initial_unplayed_status(raw: str) -> bool {
+    let low = raw.trim().ascii_lower_str()
+    low.is_empty() || (low is "not played" | "sin jugar" | "plan to play" | "por jugar" | "unplayed")
+}
+
+/// Promotes a game's completion status to the library's canonical Played label
+/// only when it is empty or an initial unplayed state. Prefers an existing
+/// `Jugado`/`Played` term in `terms` before falling back to `fallback_label`,
+/// and keeps `game_terms` and sync outbox deltas consistent.
+pub fn promote_initial_completion_status(
+    mut db: Database,
+    game_id: i64,
+    fallback_label: str,
+) -> Option<str> needs { std.sys.Fs } fails { DbError } {
+    db.in_or_new_transaction({ mut tx: Database =>
+        if !game_exists(mut tx, game_id)? { return .None }
+        let cur_rows = db_query_params(mut tx, """
+            SELECT t.name FROM game_terms gt JOIN terms t ON t.id = gt.term_id
+            WHERE gt.game_id = ? AND gt.role = 'completion_status'
+              AND trim(t.name, char(9,10,11,12,13,32)) != ''
+            ORDER BY gt.ordinal, gt.term_id LIMIT 1
+            """, [val_i64(game_id)], "read completion status")?
+        let current = if cur_rows.get(0) is .Some(r) { col_str(r, 0) } else { "" }
+        if !is_initial_unplayed_status(current) { return .None }
+        let fallback = fallback_label.trim()
+        let existing = db_query_params(mut tx, """
+            SELECT trim(name, char(9,10,11,12,13,32)) FROM terms
+            WHERE kind = 'completion_status'
+              AND lower(trim(name, char(9,10,11,12,13,32))) IN ('jugado', 'played')
+            ORDER BY CASE WHEN lower(trim(name, char(9,10,11,12,13,32))) = lower(?) THEN 0 ELSE 1 END, id
+            LIMIT 1
+            """, [val_text(fallback)], "find canonical played status")?
+        let target = if existing.get(0) is .Some(r) { col_str(r, 0) } else { fallback }
+        if target.is_empty() { return .None }
+        replace_completion(mut tx, game_id, target)?
+        if sync_enabled(mut tx)? && resolve_game_sync_key(mut tx, game_id)? is .Some(sync_key) {
+            let form = load_game_form(mut tx, game_id)?
+            let dto = playcaddy.model.SyncGameOverrideDto {
+                game_sync_key: sync_key.clone(),
+                completion_status: .Some(target.clone()),
+                tags: form.names("tag"),
+                categories: form.names("category"),
+            }
+            record_sync_outbox_if_enabled(mut tx, "game_override", sync_key, .None, std.json.encode(dto))?
+        }
+        .Some(target)
+    })?
+}
+
 pub fn update_game_editor_fields(mut db: Database, patch: GameEditorPatch) needs { std.sys.Clock, std.sys.Fs } fails { DbError } {
     if patch.name.trim().is_empty() { fail .InvalidArgument { detail: "game name must not be empty" } }
     db.sync_clock()
