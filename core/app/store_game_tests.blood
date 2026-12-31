@@ -429,3 +429,85 @@ test "now_playing clears stale OBS text at clean shutdown but never creates a fi
         assert plain_obs_title("  Hades\r\nII\t ") == "Hades II"
     }
 }
+
+priv fn launch_owned_for(mut app: AppRuntime, game_id: i64, seconds: i64) needs { std.sys.Fs, std.sys.Clock, GameHost, Programs } fails { AppError, playcaddy.sessions.SessionError } {
+    let session = {
+        let db = app.database()?
+        defer playcaddy.db.Database.close(move db)
+        playcaddy.sessions.start_session(mut db, game_id)?
+    }
+    let plan = playcaddy.launch.LaunchPlan {
+        game_id, action_origin: "playcaddy", action_name: "Jugar", action_ordinal: 0,
+        target: .Executable { program: "/games/owned.exe", args: [], working_dir: "/games" }, suppress_focus_steal: true,
+    }
+    launch_child(mut app, plan, move session, [], std.time.wall_ns())?
+    std.sys.Clock.sleep(std.time.Duration { ns: seconds * 1_000_000_000 })
+    app.finish_game()?
+}
+
+priv fn game_completion_status(app: AppRuntime, game_id: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { AppError, playcaddy.db.DbError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    playcaddy.db.load_game_rich_detail(mut db, game_id)?.completion_status
+}
+
+@tag("db_native")
+test "store_game finish_game auto-promotes initial status only for >= 60s sessions when launch.auto_mark_played is enabled" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, StopOwnedHost, StopDesk } {
+        let app = store_profile()?
+        {
+            let db = raw_connection(app.root)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                INSERT INTO terms(id,kind,name) VALUES (1,'completion_status','Not Played'),(2,'completion_status','Completed'),(3,'completion_status','Plan to Play');
+                INSERT INTO game_terms VALUES (2,1,'completion_status',0,'import'),(3,2,'completion_status',0,'import'),(4,3,'completion_status',0,'import');
+                """)?
+        }
+
+        // 1. Short session (< 60s) MUST NOT promote empty or Not Played status.
+        launch_owned_for(mut app, 1, 59)?
+        assert game_completion_status(app, 1)?.is_empty()
+        launch_owned_for(mut app, 2, 30)?
+        assert game_completion_status(app, 2)? == "Not Played"
+
+        // 2. Real session (>= 60s) promotes empty & initial statuses to locale fallback ("Jugado" for EsEs).
+        launch_owned_for(mut app, 1, 60)?
+        assert game_completion_status(app, 1)? == "Jugado"
+        launch_owned_for(mut app, 2, 75)?
+        assert game_completion_status(app, 2)? == "Jugado"
+
+        // 3. Advanced status ("Completed") is NEVER overwritten even after >= 60s session.
+        launch_owned_for(mut app, 3, 120)?
+        assert game_completion_status(app, 3)? == "Completed"
+
+        // 4. Setting launch.auto_mark_played = false disables auto-promotion.
+        app.save_settings([("launch.auto_mark_played", "false")])?
+        launch_owned_for(mut app, 4, 120)?
+        assert game_completion_status(app, 4)? == "Plan to Play"
+
+        // 5. Re-enabling promotes Plan to Play as well.
+        app.save_settings([("launch.auto_mark_played", "true")])?
+        launch_owned_for(mut app, 4, 60)?
+        assert game_completion_status(app, 4)? == "Jugado"
+    }
+}
+
+@tag("db_native")
+test "store_game finish_game respects saved general.locale before falling back to app.locale" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, StopOwnedHost, StopDesk } {
+        let app = store_profile()?
+        assert app.locale == .EsEs
+        // Saved general.locale = en_US wins over default EsEs app.locale.
+        app.save_settings([("general.locale", "\"en_US\"")])?
+        launch_owned_for(mut app, 1, 60)?
+        assert game_completion_status(app, 1)? == "Played"
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, StopOwnedHost, StopDesk } {
+        let app = store_profile()?
+        app.locale = .EnUs
+        // Invalid or missing general.locale falls back cleanly to app.locale.
+        app.save_settings([("general.locale", "\"invalid_locale\"")])?
+        launch_owned_for(mut app, 1, 60)?
+        assert game_completion_status(app, 1)? == "Played"
+    }
+}
