@@ -938,12 +938,30 @@ run_test('search_uses_strict_title_and_stops_on_a_rate_limit', function()
     prepare_art()
     row.sources = nil
     on(SGDB .. 'search/autocomplete/Moonlit%20Harbor%202', '{"success":true,"data":[{"id":11,"name":"Moonlit Harbor"}]}')
-    same(search_art({ 'icon' }), { ok = true, candidates = json_array() })
+    same(search_art({ 'icon' }), { ok = true, candidates = json_array(), reason = 'no_match', message = 'no está en SteamGridDB',
+        suggestions = { { name = 'Moonlit Harbor', url = 'https://www.steamgriddb.com/game/11' } } })
     same(#asked, 1)
     web[2].body = '{"success":true,"data":[{"id":12,"name":"Moonlit Harbor II"}]}'
     on(SGDB .. 'icons/game/12' .. SAFE, '{}', 429, { retry_after_ms = 17000 })
     same(search_art({ 'icon' }).retry_after_s, 17)
     same(#asked, 3)
+end)
+
+run_test('the year tells two games of one name apart, and without it both are offered', function()
+    prepare_art()
+    row.sources, row.name, row.release_date = nil, 'Prey', '2006-07-11'
+    on(SGDB .. 'search/autocomplete/Prey', '{"success":true,"data":[{"id":17,"name":"Prey","release_date":1493942400},{"id":6,"name":"Prey","release_date":1152576000}]}')
+    on(SGDB .. 'icons/game/6' .. SAFE, json_encode({ success = true, data = { art(1, 256, 256) } }))
+    on(SGDB .. 'icons/game/17' .. SAFE, json_encode({ success = true, data = { art(2, 256, 256) } }))
+    same(search_art({ 'icon' }).candidates[1].asset_id, '1')
+    row.release_date = '2017'
+    same(search_art({ 'icon' }).candidates[1].asset_id, '2')
+    row.release_date = nil
+    local found = search_art({ 'icon' })
+    same(found.reason, 'ambiguous')
+    same(found.suggestions, { { name = 'Prey', url = 'https://www.steamgriddb.com/game/17', year = 2017 }, { name = 'Prey', url = 'https://www.steamgriddb.com/game/6', year = 2006 } })
+    row.links = json_array({ { url = found.suggestions[2].url } })
+    same(search_art({ 'icon' }).candidates[1].asset_id, '1', 'the link of a suggestion settles it')
 end)
 
 print("steamgriddb tests passed: " .. tostring(passed) .. "/" .. tostring(passed))

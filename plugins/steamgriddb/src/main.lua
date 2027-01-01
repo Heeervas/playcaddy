@@ -652,15 +652,19 @@ local function pick_top_assets(items, kind, limit, rank)
     return top
 end
 
-local function pick_autocomplete_match(candidates, query_title)
+-- `game` adds what tells two games of one name apart: its date and its machines.
+local function pick_autocomplete_match(candidates, query_title, game)
+    game = game or {}
     local rows = {}
     for _, candidate in ipairs(type(candidates) == "table" and candidates or {}) do
         local id = type(candidate) == "table" and tonumber(candidate.id)
         if id and id > 0 and id == floor(id) and type(candidate.name) == "string" then
-            rows[#rows + 1] = candidate
+            local released = tonumber(candidate.release_date)
+            rows[#rows + 1] = { id = id, name = candidate.name, link = "https://www.steamgriddb.com/game/" .. string.format("%d", id),
+                dates = released and released > 0 and { caddy.day(released):match("(%d+)$") } or nil }
         end
     end
-    return caddy.metadata.choose({ name = query_title }, rows, true)
+    return caddy.metadata.choose({ name = query_title, release_date = game.release_date, platforms = game.platforms }, rows, true)
 end
 
 -- ============================================================================
@@ -668,7 +672,7 @@ end
 -- ============================================================================
 
 -- The only members read from game lookups and from artwork lists.
-local GAME_KEEP = { success = true, data = true, id = true, name = true }
+local GAME_KEEP = { success = true, data = true, id = true, name = true, release_date = true }
 local ASSET_KEEP = {
     success = true, data = true, id = true, url = true, mime = true, width = true, height = true,
     thumb = true, style = true, language = true, animated = true, type = true, tags = true,
@@ -771,6 +775,10 @@ end
 
 local function resolve_sgdb_game(game, handle, get)
     get = get or sgdb_get
+    local link = caddy.linked(game, "^https?://www%.steamgriddb%.com/game/(%d+)")
+    if link and #link <= 10 and tonumber(link) > 0 then
+        return { id = tonumber(link), name = tostring(game.name or ""), matched_by = "link" }, "ok", nil
+    end
     local steam_appid = resolve_steam_appid(game)
 
     -- 1. Direct lookup via Steam AppID
@@ -797,6 +805,7 @@ local function resolve_sgdb_game(game, handle, get)
     if title == "" then
         return nil, "not_found", "el juego no tiene nombre"
     end
+    local unclear
     for _, query in ipairs(caddy.metadata.search_names({ name = title })) do
         local doc, err, reason = get("/search/autocomplete/" .. url_encode(query), handle, GAME_KEEP)
         if err then
@@ -805,17 +814,21 @@ local function resolve_sgdb_game(game, handle, get)
         if doc.success and not (is_json_array(doc.data) or caddy.is_list(doc.data)) then
             return nil, "failed", "la respuesta de SteamGridDB no se entiende"
         end
-        local matched = doc.success == true and pick_autocomplete_match(doc.data, title)
+        local matched, why, message
+        if doc.success == true then matched, why, message = pick_autocomplete_match(doc.data, title, game) end
         if matched then
             return {
                 id = tonumber(matched.id),
                 name = matched.name,
                 matched_by = "title_search",
             }, "ok", nil
+        elseif why == "ambiguous" then
+            unclear = message
+            break
         end
     end
 
-    return nil, "not_found", "no está en SteamGridDB"
+    return nil, "not_found", unclear or "no está en SteamGridDB", unclear and "ambiguous" or "no_match"
 end
 
 -- ============================================================================
@@ -877,8 +890,8 @@ local SAFE_FILTER = "types=static&nsfw=false&humor=false&epilepsy=false"
 function media_search(raw)
     return caddy.media_search(raw, function(p, wanted, emit)
         local handle = caddy.key(PLUGIN_ID)
-        local game, status, message = resolve_sgdb_game(caddy.game(p), handle, search_get)
-        if status == "not_found" then caddy.skip("no_match", message) end
+        local game, status, message, reason = resolve_sgdb_game(caddy.game(p), handle, search_get)
+        if status == "not_found" then caddy.skip(reason, message) end
         if not game then caddy.stop(message) end
         for _, art in ipairs(ARTWORK) do
             if wanted[art.role] then
@@ -980,7 +993,7 @@ local function fetch_artwork_for_game(params)
         if lookup_status == "not_found" then
             local message = "No se encontraron imágenes: " .. lookup_err
             report_progress(job_id, total, total, "skipped", message)
-            return { ok = true, status = "skipped", reason = "no_match", message = message, imported = json_array() }
+            return { ok = true, status = "skipped", reason = lookup_reason, message = message, imported = json_array() }
         end
         report_progress(job_id, total, total, "failed", lookup_err, "LOOKUP_FAILED")
         return { ok = false, status = lookup_status, error = lookup_err, reason = lookup_reason, imported = json_array() }

@@ -287,8 +287,16 @@ test('missing tools keep the microtrailer and a non-Steam skip is calm', functio
     press(SAVE .. '.youtube')
     same(view('game.context_actions'), nil)
     press(SAVE .. '.youtube')
-    row.links[1].url = row.links[1].url .. '&list=more'
-    same(view('game.context_actions'), nil)
+    local url = row.links[1].url
+    for _, good in ipairs({ url .. '&t=30s', url .. '&si=abc&feature=shared', 'https://youtube.com/watch?feature=shared&v=aB_23-67890#t=5', 'https://youtu.be/aB_23-67890?si=a-b_c&t=30' }) do
+        row.links[1].url = good
+        assert(view('game.context_actions'), good)
+    end
+    for _, bad in ipairs({ url .. '&list=more', url .. 'x', 'https://youtu.be/aB_23-67890?list=more', 'https://www.youtube.com/watch?x=1&av=aB_23-67890',
+        'https://evil.test/watch?v=aB_23-67890', 'https://www.youtube.com.evil.test/watch?v=aB_23-67890', 'https://www.youtube.com/watch' }) do
+        row.links[1].url = bad
+        same(view('game.context_actions'), nil, bad)
+    end
 end)
 
 test('GOG and authenticated RAWG movies precede YouTube', function()

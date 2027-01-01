@@ -336,6 +336,8 @@ local service, every = 'este plugin', 0
 -- The sentence that ended the request, the app's word when a refusal was the cause, and the seconds after which
 -- it is worth trying again when all it takes is to wait.
 local said, cause, later, skipped
+-- What the provider does have, when none of it is surely his game. Only an artwork search shows it.
+local others
 -- When the next request may leave, once this one has looked.
 local turn, host_paced, auth_failed
 
@@ -690,7 +692,7 @@ end
 
 -- Runs one request and turns whatever ended it into an answer.
 local function answer(raw, work)
-    said, cause, later, turn, skipped = nil, nil, nil, nil, nil
+    said, cause, later, turn, skipped, others = nil, nil, nil, nil, nil, nil
     local ok, result = pcall(function()
         local request = json_decode(raw)
         request = type(request) == 'table' and request or {}
@@ -862,6 +864,7 @@ end
 
 -- Editions of one game. A remaster, a remake or a number is another game, and so may be a lone "Gold" or "Deluxe".
 local EDITIONS = {
+    ' digital collectors edition', ' collectors edition', ' digital premium edition', ' digital ultimate edition', ' day one edition', ' limited edition',
     ' game of the year edition', ' goty edition', ' game of the year', ' goty', ' digital deluxe edition', ' digital deluxe',
     ' standard edition', ' deluxe edition', ' gold edition', ' premium edition', ' ultimate edition', ' complete edition',
 }
@@ -877,9 +880,49 @@ local FRANCHISE = {
     mgs = 'Metal Gear Solid', tlou = 'The Last of Us', gow = 'God of War', ac = "Assassin's Creed",
 }
 
+-- What No-Intro, Redump, TOSEC and GoodTools write after the title of a dump. Anything else in brackets may be the title.
+local DUMP_WORDS = {}
+for word in gmatch('usa us u europe eu e japan jp j world w asia australia brazil canada china france germany italy korea netherlands '
+    .. 'russia scandinavia spain sweden taiwan uk', '%a+') do
+    DUMP_WORDS[word] = true
+end
+for code in gmatch('en fr de es it pt nl sv no da fi ja ko zh ru pl', '%a+') do
+    DUMP_WORDS[code] = true
+end
+
+local function dump_tag(text)
+    text = lower(text)
+    if match(text, '^rev [%w.]+$') or match(text, '^v%d+[%d.]*%l?$') then
+        return true
+    end
+    for word in gmatch(text .. ',', '%s*([^,]*),') do
+        if not DUMP_WORDS[gsub(word, '%-%l+$', '')] then
+            return false
+        end
+    end
+    return true
+end
+
+-- "Super Mario World (USA) (Rev 1) [!]" is looked for as "Super Mario World". Only marks at the end, and never all of it.
+local function without_dump_tags(name)
+    name = tostring(name or '')
+    while true do
+        local rest, tag = match(name, '^(.-%S)%s*%(([^()]+)%)%s*$')
+        if not tag then
+            rest = match(name, '^(.-%S)%s*%[[!abfhopt]%d*%]%s*$')
+        elseif not dump_tag(tag) then
+            rest = nil
+        end
+        if not rest then
+            return name
+        end
+        name = rest
+    end
+end
+
 -- Keep the user's spelling first. Only the leading word changes, even for BG3 or GTA6.
 local function search_names(game)
-    local name = game.name or ''
+    local name = without_dump_tags(game.name)
     local first, rest = match(name, '^%s*([A-Za-z]+)%s*(.*)$')
     local full = first and FRANCHISE[lower(first)]
     if full then
@@ -971,7 +1014,7 @@ end
 
 -- Prefer a whole title to an equivalent spelling or edition. Never use result order to resolve a tie.
 local function chosen(game, rows)
-    local ours = title_parts(game.name)
+    local ours = title_parts(without_dump_tags(game.name))
     local named, fits, best = {}, {}, 0
     for _, row in ipairs(rows) do
         local theirs = title_parts(row.name)
@@ -1000,7 +1043,12 @@ local function chosen(game, rows)
     end
     if #fits == 1 then
         return fits[1]
-    elseif #named == 0 then
+    end
+    others = others or {}
+    for _, row in ipairs(#fits > 0 and fits or #named > 0 and named or rows) do
+        others[#others + 1] = row
+    end
+    if #named == 0 then
         return nil, 'no_match', service .. ' no tiene ningún juego que se llame exactamente así'
     elseif #fits == 0 then
         return nil, 'no_match', service .. ' tiene un juego con ese nombre, pero de otro año o de otra plataforma'
@@ -1024,15 +1072,19 @@ local function choose(game, rows, optional)
     if not found and not optional then
         skip(reason, message)
     end
-    return found
+    return found, reason, message
 end
 
--- Saved links identify the release, but even a saved address can lead to a different title.
+-- `searched` is false only for the game of a link saved in his library: that link says which game it is, whatever he
+-- calls it. Without it, or after a search by name, the title has to be the same.
 local function check_title(game, theirs, searched)
+    if searched == false then
+        return
+    end
     local row = type(theirs) == 'table' and theirs or { name = theirs }
     local name = type(row.name) == 'string' and row.name or nil
-    if not name or not same_title(title_parts(game.name), title_parts(name)) then
-        skip('no_match', (searched and service .. ' ha contestado con otro juego' or 'el enlace a ' .. service .. ' de este juego lleva a otro')
+    if not name or not same_title(title_parts(without_dump_tags(game.name)), title_parts(name)) then
+        skip('no_match', service .. ' ha contestado con otro juego'
             .. (name and ' que se llama «' .. name .. '»' or ''))
     elseif searched and not same_release(game, row) then
         skip('no_match', service .. ' tiene un juego con ese nombre, pero de otro año o de otra plataforma')
@@ -1275,6 +1327,37 @@ local function metadata_batch(raw, work)
     end)
 end
 
+-- A name as the app lets a plugin show it: no control characters, marks of HTML nor addresses that run something.
+local function shown_text(text)
+    text = gsub(gsub(gsub(text, '%c', ''), '<', '('), '>', ')')
+    if find(text, ':', 1, true) then
+        text = gsub(text, '[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:', 'javascript_')
+        text = gsub(text, '[vV][bB][sS][cC][rR][iI][pP][tT]:', 'vbscript_')
+        text = gsub(text, '[dD][aA][tT][aA]:[tT][eE][xX][tT]/[hH][tT][mM][lL]', 'data_text_html')
+    end
+    return text
+end
+
+local SUGGESTIONS = 5
+-- The games a search came across, for him to say which one is his. Each has the page whose link would settle it.
+local function suggestions()
+    local out, seen = json_array(), {}
+    for _, row in ipairs(others or {}) do
+        local url = row.link
+        if #out == SUGGESTIONS then break end
+        if type(url) == 'string' and not seen[url] and type(row.name) == 'string' and #row.name <= 256 and find(row.name, '%S') then
+            seen[url] = true
+            local year
+            for _, date in ipairs(row.dates or {}) do
+                local this = year_of(date)
+                year = this and min(this, year or this) or year
+            end
+            out[#out + 1] = { name = shown_text(row.name), url = url, year = year }
+        end
+    end
+    return #out > 0 and out or nil
+end
+
 -- Providers resolve the game once, then emit originals in preference order. Only
 -- the requested slots have a budget; a duplicate never consumes another place.
 local function media_search(raw, work)
@@ -1288,6 +1371,14 @@ local function media_search(raw, work)
             stop(explain('invalid_params'), 'invalid_params')
         end
         request.limit_per_role = min(limit, 18)
+        -- Words he typed in place of the title. They look for a game by name, so what identifies this one stays out.
+        local typed = request.query
+        if typed ~= nil then
+            if type(typed) ~= 'string' or #typed > 256 or not find(typed, '%S') or find(typed, '%c') then
+                stop(explain('invalid_params'), 'invalid_params')
+            end
+            request.game = { id = id, name = typed, platforms = request.game and request.game.platforms }
+        end
         local wanted, counts, seen, out = {}, {}, {}, json_array()
         for _, role in ipairs(roles) do
             if not SEARCH_ROLES[role] then stop(explain('invalid_params'), 'invalid_params') end
@@ -1309,8 +1400,11 @@ local function media_search(raw, work)
         end
         local ok, err = pcall(work, request, wanted, emit)
         if not ok then
-            -- A normal miss has no job status or partial results on the search wire.
-            if skipped then return { ok = true, candidates = json_array() } end
+            -- A normal miss has no job status or partial results on the search wire, only why and what was close.
+            if skipped then
+                return { ok = true, candidates = json_array(), reason = skipped.reason, message = shown_text(skipped.message or ''),
+                    suggestions = suggestions() }
+            end
             error(err, 0) -- answer preserves stop, transport and retry details
         end
         return { ok = true, candidates = out }
@@ -1349,17 +1443,6 @@ local function games_of(ids, query, all)
         end
     end
     return found
-end
-
--- A name as the app lets a plugin show it: no control characters, marks of HTML nor addresses that run something.
-local function shown_text(text)
-    text = gsub(gsub(gsub(text, '%c', ''), '<', '('), '>', ')')
-    if find(text, ':', 1, true) then
-        text = gsub(text, '[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:', 'javascript_')
-        text = gsub(text, '[vV][bB][sS][cC][rR][iI][pP][tT]:', 'vbscript_')
-        text = gsub(text, '[dD][aA][tT][aA]:[tT][eE][xX][tT]/[hH][tT][mM][lL]', 'data_text_html')
-    end
-    return text
 end
 
 -- ---- Bringing the games of a store: `caddy.library` ----

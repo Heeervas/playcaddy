@@ -34,7 +34,11 @@ test('a game of another store', function()
     bought()
     row.sources[1].plugin_id = 'xbox-library'
     same(view('game.context_actions'), nil)
-    fails(press(ACTION), 'este juego no es de tu biblioteca de Steam')
+    fails(press(ACTION), 'este juego no es de tu biblioteca de Steam ni tiene un enlace a su página de Steam')
+    row.links = json_array({ { name = 'Steam', url = 'https://store.steampowered.com/app/990001/x' } })
+    same(view('game.context_actions').payload.actions[1].id, ACTION)
+    same(press(ACTION).message, 'GG.deals: cuesta 1.019,99 €')
+    same(view('game.badges').payload.badges[1].label, '1.019,99 €')
 end)
 
 test('what he sees', function()

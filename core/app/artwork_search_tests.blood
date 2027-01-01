@@ -178,13 +178,15 @@ test "pr24 manual artwork splits facts and videos and persists a single masked c
     }
 }
 
+priv const OWNED: str = r#"[{"plugin_id":"steam-library","store_game_id":"123"}]"#
+
 // Feed only broker answers. The shipped manifest, Lua entry point, kit and
 // child JSON-RPC serializer must agree with the picker on the actual wire row.
-priv fn artwork_reply(m: playcaddy.model.PluginManifest, role: str, replies: [str]) -> str
+priv fn artwork_reply(m: playcaddy.model.PluginManifest, role: str, replies: [str], name: str = "Faro", sources: str = OWNED) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let input = """
         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}
-        {"jsonrpc":"2.0","id":2,"method":"media.search","params":{"now_s":100,"game_id":7,"roles":["$role"],"game":{"id":7,"name":"Faro","sources":[{"plugin_id":"steam-library","store_game_id":"123"}]}}}
+        {"jsonrpc":"2.0","id":2,"method":"media.search","params":{"now_s":100,"game_id":7,"roles":["$role"],"game":{"id":7,"name":"$name","sources":$sources}}}
 
         """
     for i in 0..replies.len() {
@@ -251,4 +253,48 @@ test "artwork search treats a real Steam no_match as an empty page, not a provid
         let .Some(step) = session.current() else { fail NotFound {} }
         assert session.add_search_result(step, m.id, m.name, result) && session.candidates().is_empty()
     }
+}
+
+test "artwork search offers the full title of The Elder Scrolls V and both games called Prey, and takes none by itself" {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let auth = r#"{"ok":true,"handle":"test"}"#
+        let paced = r#"{"ok":true}"#
+        let skyrim = "The Elder Scrolls V: Skyrim Special Edition"
+        // Provider, title, broker responses in call order, the sentence he reads, then name, year and page of each suggestion.
+        let cases: Vec<(str, str, Vec<str>, str, Vec<(str, u32, str)>)> = [
+            ("steam-metadata", "The Elder Scrolls V", ["{}", paced, artwork_http("{\"items\":[{\"type\":\"app\",\"name\":\"$skyrim\",\"id\":489830}]}")],
+                "Steam no tiene ningún juego que se llame exactamente así", [(skyrim.clone(), 0, "https://store.steampowered.com/app/489830")]),
+            ("steamgriddb", "Prey", [auth, "{}", artwork_http(r#"{"success":true,"data":[{"id":17,"name":"Prey","release_date":1493942400},{"id":6,"name":"Prey","release_date":1152576000}]}"#)],
+                "SteamGridDB tiene 2 juegos con ese nombre y no está claro cuál es el tuyo",
+                [("Prey", 2017, "https://www.steamgriddb.com/game/17"), ("Prey", 2006, "https://www.steamgriddb.com/game/6")]),
+        ]
+        for (id, title, replies, said, wanted) in cases {
+            let m = playcaddy.plugins.parse_manifest(std.sys.Fs.read_text("plugins/$id/plugin.toml")?)?
+            let result = artwork_reply(m, "cover", replies, title, "[]")?
+            let session = PickerSession.start(.Batch { game_ids: [7], roles: ["cover", "logo"], missing_only: false }, 1)
+            let .Some(step) = session.current() else { fail NotFound {} }
+            if !session.add_search_result(step, id, m.name, result, .Some(m.clone())) { std.r#test.fail_msg("$id: $result") }
+            assert session.candidates().is_empty() && session.misses.len() == 1 && session.misses[0] == said
+            assert [(s.name.clone(), s.year, s.url.clone()) for s in session.suggested] == wanted
+            assert session.suggested.all({ s => s.token >> 32 == 1 && s.source == id && session.resolve_token(s.token).is_none() })
+            // The same answer again adds nothing, and the next picture starts clean.
+            assert session.add_search_result(step, id, m.name, result) && session.suggested.len() == wanted.len() && session.misses.len() == 1
+            session.skip_role()
+            assert session.suggested.is_empty() && session.misses.is_empty()
+        }
+    }
+}
+
+test "artwork suggestions are as strict as pictures on the wire" {
+    let row = r#"{"name":"Nova","url":"https://shop.example/app/1","year":2016}"#
+    let reply = "{\"ok\":true,\"candidates\":[],\"reason\":\"no_match\",\"message\":\"Nada\",\"suggestions\":[$row]}"
+    let session = PickerSession.start(.Single { game_id: 7, role: "cover" }, 1)
+    let .Some(step) = session.current() else { fail NotFound {} }
+    for invalid in [reply.replace("https:", "http:"), reply.replace("app/1", "app/1?key=2"), reply.replace("shop.example", "127.0.0.1"), reply.replace("Nova", " "),
+        reply.replace("Nova", "a\\nb"), reply.replace("2016", "-1"), reply.replace("2016", "20160"), reply.replace("\"year\"", "\"token\""), reply.replace("Nada", "a\\u0000"),
+        reply.replace(row, "$row,$row,$row,$row,$row,$row"), reply.replace("\"reason\"", "\"cause\"")] {
+        assert !session.add_search_result(step, "one", "Uno", invalid)
+    }
+    assert session.suggested.is_empty() && session.misses.is_empty()
+    assert session.add_search_result(step, "one", "Uno", reply) && session.suggested.len() == 1 && session.misses == ["Nada"]
 }

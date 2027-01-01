@@ -10,6 +10,13 @@ same(result.results[1].external_ids.igdb, '11')
 assert(result.results[1].pictures.cover:find('co11.jpg', 1, true))
 same(result.results[2].facts.description, 'Second')
 same(result.results[3].reason, 'needs_individual')
+-- A saved link may have another title; a page that only the app remembers may not.
+local function renamed(links)
+    return json_decode(metadata_resolve_batch(json_encode({ batch_id = 'b', generation = 1, fields = json_array({ 'description' }), roles = json_array(),
+        games = { { id = 2, name = 'Dos', external_ids = { igdb_slug = 'two' }, links = links } } }))).results[1].status
+end
+same(renamed(json_array({ { url = 'https://www.igdb.com/games/two' } })), 'ok')
+same(renamed(), 'skip')
 library({})
 same(json_decode(metadata_resolve_batch(request)).ok, false)
 same(#asked, 0)
