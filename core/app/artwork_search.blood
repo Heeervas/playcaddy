@@ -1,26 +1,85 @@
 namespace playcaddy.app
 
 // A single volatile cursor on the library worker. Neither a URL nor a plugin's
-// choice of identity is ever accepted back from the window.
+// choice of identity is ever accepted back from the window: only his own words
+// for the title, and the token of a game that a provider suggested.
 pub enum PickerCommand {
     Open { generation: u32, scope: RefreshScope, single: str, prefs: RefreshDefaults, save: bool },
     Close(u32), Preview(u64), Pick(u64), Skip(u64), SkipGame(u64), Auto(u64), Retry(u64),
+    Search(u64, str), Match(u64),
 }
 
 pub struct PickerTile { pub token: u64, pub caption: str, pub fit: str }
+/// A near game to choose from. Its page stays in the worker.
+pub struct PickerMatch { pub token: u64, pub name: str, pub year: u32 = 0, pub source: str }
 pub struct PickerPage {
     pub key: u64, pub game_id: i64, pub role: str, pub title: str, pub progress: str,
     pub current: str, pub issue: str = "", pub tiles: Vec<PickerTile> = [], pub searching: bool = true,
+    /// The words that were looked for, when they are not the title.
+    pub query: str = "",
+    /// Why there is nothing, when every provider answered and asking the same again is in vain.
+    pub reason: str = "",
+    /// What each one said, when there is more than `issue` can tell.
+    pub notes: Vec<str> = [],
+    pub matches: Vec<PickerMatch> = [],
 }
 pub enum PickerEvent {
     Page(PickerPage), Error(u32, str), Done(u32, PickerCounts), Saved(RefreshDefaults),
 }
 pub struct PickerPreview { pub token: u64, pub role: str, pub bytes: Vec<u8> }
 
+// What he typed or confirmed for one game. It lasts for the other pictures of that game, and for no other.
+priv struct PickerAsk {
+    game_id: i64 = 0, words: str = "",
+    /// Providers that already knew the game by other words keep them.
+    kept: Map<str, str> = [],
+    /// The game he confirmed, by provider.
+    found: Map<str, ArtSuggestion> = [],
+}
+
 priv struct PickerWork {
     stamp: SlotStamp = SlotStamp {}, session: PickerSession, prefs: RefreshDefaults, providers: Vec<playcaddy.model.PluginManifest>,
     issue: str = "", sources: Vec<str> = [], key: u64 = 0, page: Option<PickerPage> = .None,
     searching: bool = true, transfer: Option<ArtTransfer> = .None, detached: bool = false,
+    asked: PickerAsk = PickerAsk {},
+}
+
+priv const MAX_WORDS: u64 = 256
+
+// One line that the contract allows as `query`. Nothing is the title itself.
+priv fn search_words(text: str) -> str {
+    let line = std.text.join(std.text.split_whitespace(text), " ")
+    let words = line[..line.floor_char_boundary(std.num.min(line.len(), MAX_WORDS))].clone()
+    if no_controls(words) { words.trim() } else { "" }
+}
+
+priv fn asked_for(a: PickerAsk, game_id: i64) -> PickerAsk { if a.game_id == game_id { a.clone() } else { PickerAsk {} } }
+
+priv fn shown_words(a: PickerAsk, game_id: i64) -> str { if a.game_id == game_id { a.words.clone() } else { "" } }
+
+priv fn asked_words(a: PickerAsk, provider: str) -> str {
+    if a.found.contains(provider) { "" } else { a.kept.lookup(provider) ?? a.words.clone() }
+}
+
+// He chose one of the suggested games. Its provider goes by that page; the ones without pictures try its name.
+priv fn confirm_match(mut app: AppRuntime, mut r: PluginRunner, mut p: PickerWork, found: ArtSuggestion) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(step) = p.session.current() else { return }
+    let old = asked_for(p.asked, step.game_id)
+    let kept: Map<str, str> = []
+    for item in p.session.candidates() {
+        if !kept.contains(item.source) { kept.insert(item.source.clone(), asked_words(old, item.source)) }
+    }
+    let confirmed = old.found.clone()
+    confirmed.insert(found.source.clone(), found.clone())
+    p.asked = PickerAsk { game_id: step.game_id, words: search_words(found.name), kept, found: confirmed }
+    if save_match(app, step.game_id, found) {
+        if !r.changed.contains(step.game_id) { r.changed.push(step.game_id) }
+        r.picked = true
+        r.about = .None
+    } else {
+        diag(app.root, "media", "picker match game_id=${step.game_id} plugin_id=${found.source} not saved", true)
+        app.said = .Some("No se guardó el enlace de ese juego. Vale solo para esta búsqueda.")
+    }
 }
 
 priv fn picker_busy(r: PluginRunner) -> bool {
@@ -151,6 +210,16 @@ pub fn PluginRunner.picker_command(mut r: PluginRunner, mut app: AppRuntime, com
             change = true
         },
         .Retry(key) if key == p.key && !p.searching => { change = true },
+        .Search(key, text) if key != 0 && key == p.key => {
+            if p.session.current() is .Some(step) { p.asked = PickerAsk { game_id: step.game_id, words: search_words(text) } }
+            change = true
+        },
+        .Match(token) if !p.searching => {
+            if suggestion_of(p.session, token) is .Some(found) {
+                confirm_match(mut app, mut r, mut p, found)
+                change = true
+            } else { r.picker_events.push(.Error(generation, "Esa sugerencia ya no está disponible.")) }
+        },
         .Auto(key) if key != 0 && key == p.key && p.session.batch => {
             if auto_rest(mut app, p) {
                 r.picker_events.push(.Done(generation, p.session.counts))
@@ -178,7 +247,7 @@ pub fn PluginRunner.picker_command(mut r: PluginRunner, mut app: AppRuntime, com
         cancel_picker(mut r)
         p.transfer = .None
         p.page = .None
-        p.session.page.clear()
+        clear_results(mut p.session)
         p.searching = true
         p.key = 0
     }
@@ -197,15 +266,51 @@ priv fn accept_search(app: AppRuntime, mut r: PluginRunner, step: PickerStep, m:
     r.picker = .Some(move p)
 }
 
-priv fn start_search(app: AppRuntime, step: PickerStep, provider: str, key: u64, now: u64) -> StartResult
+// Only the page he confirmed tells which game it is: a store id of another copy would win over it.
+priv fn settled_game(raw: str, s: ArtSuggestion) -> str {
+    let game = std.json.Cursor.new(raw)
+    let parts: Vec<str> = []
+    for key in ["id", "name", "platforms"] {
+        let value = json_field(game, key)
+        if value != "null" { parts.push("\"$key\":$value") }
+    }
+    parts.push(link_list(s))
+    "{${std.text.join(parts, ",")}}"
+}
+
+// The words a provider gets instead of the title, as one more member. The title itself goes without them, with
+// everything else that identifies the game.
+priv fn query_member(raw: str, words: str) -> str {
+    let title = std.json.Cursor.new(raw).str_or("name", "") ?? ""
+    if words.is_empty() || words.ascii_lower_str() == title.trim().ascii_lower_str() { return "" }
+    ",\"query\":${std.json.encode(words)}"
+}
+
+priv fn start_search(app: AppRuntime, step: PickerStep, provider: str, key: u64, now: u64, asked: PickerAsk = PickerAsk {}) -> StartResult
     needs { std.sys.Fs, std.sys.Clock, PluginChildren, PluginKeys } {
     let .Ready(m) = installed(app, provider) else { return .Impossible("") }
     if !offers_search(m, step.role) { return .Impossible("") }
-    let .Ok(game) = (try subject(app, m, step.game_id)) else { return .Impossible("") }
+    let .Ok(raw) = (try game_text(app, step.game_id)) else { return .Impossible("") }
+    let body = if asked.found.lookup(provider) is .Some(s) { settled_game(raw, s) } else { raw.clone() }
+    let game = named_game(m, step.game_id, body)
+    let query = query_member(raw, asked_words(asked, provider))
     let wall = std.time.wall_ns() / 1_000_000_000
     let targets: Vec<str> = match step.role { "cover" => ["3:4", "2:3"], "icon" => ["1:1"], "background" => ["16:9"], _ => [] }
-    let params = "{\"job_id\":0,\"request_id\":\"art-$key\",\"host_paced\":true,\"now_s\":$wall,\"kind\":\"media.search\"$game,\"roles\":[\"${step.role}\"],\"limit_per_role\":$ART_PAGE,\"targets\":{\"${step.role}\":${std.json.encode(targets)}}}"
+    let params = "{\"job_id\":0,\"request_id\":\"art-$key\",\"host_paced\":true,\"now_s\":$wall,\"kind\":\"media.search\"$game$query,\"roles\":[\"${step.role}\"],\"limit_per_role\":$ART_PAGE,\"targets\":{\"${step.role}\":${std.json.encode(targets)}}}"
     start_child(app, m, .Search(step.clone()), [playcaddy.plugins.PluginWork { method: "media.search", params }], now + 30 * SECOND)
+}
+
+// An empty page says why, in the providers' own words, and not only that there is nothing.
+priv fn explain_empty(p: PickerWork, mut page: PickerPage) {
+    let count = p.session.misses.len()
+    if count == 0 {
+        page.issue = p.issue.clone()
+        return
+    }
+    page.issue = if count == 1 { p.session.misses[0].clone() } else { "Ninguna fuente reconoce ese título. Prueba con otro nombre." }
+    if p.issue.is_empty() { page.reason = p.session.reason.clone() }
+    if count > 1 || !p.issue.is_empty() { page.notes = p.session.misses.clone() }
+    if !p.issue.is_empty() { page.notes.push(p.issue.clone()) }
 }
 
 // Release the child before waiting for user input. Publish a stable, merged
@@ -239,14 +344,16 @@ priv fn tick_picker(mut app: AppRuntime, mut r: PluginRunner, now: u64)
                     p.key = p.session.next_token
                     p.session.next_token += 1
                     r.picker_events.push(.Page(PickerPage { key: p.key, game_id: step.game_id, role: step.role.clone(),
-                        title: "", progress: picker_progress(p.session), current: "", searching: false, issue: "No se pudo leer la imagen actual." }))
+                        title: "", progress: picker_progress(p.session), current: "", searching: false, issue: "No se pudo leer la imagen actual.",
+                        query: shown_words(p.asked, step.game_id) }))
                     p.searching = false
                 },
             }
         }
         if p.page.is_some() && r.runs.len() < app.refresh_concurrency() + 1 {
             if (try p.sources.pop()).ok() is .Some(id) {
-                match move start_search(app, step, id, p.key, now) {
+                let asked = asked_for(p.asked, step.game_id)
+                match move start_search(app, step, id, p.key, now, asked) {
                     .Started(run) => r.runs.push(move run),
                     .Impossible(_) => {
                         if p.issue.is_empty() { p.issue = "Sin imágenes válidas. Revisa las fuentes en Ajustes." }
@@ -260,7 +367,10 @@ priv fn tick_picker(mut app: AppRuntime, mut r: PluginRunner, now: u64)
                         else { item.source_name.clone() }
                     page.tiles.push(PickerTile { token: item.token, caption, fit: item.fit_label.clone() })
                 }
-                if page.tiles.is_empty() { page.issue = p.issue.clone() }
+                for s in p.session.suggested {
+                    page.matches.push(PickerMatch { token: s.token, name: s.name.clone(), year: s.year, source: s.source_name.clone() })
+                }
+                if page.tiles.is_empty() { explain_empty(p, mut page) }
                 r.picker_events.push(.Page(move page))
             }
         }

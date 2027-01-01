@@ -116,13 +116,16 @@ priv struct SuggestedRow { name: str, url: str, year: u32 = 0 }
 
 priv const SUGGESTIONS: u64 = 5
 
+priv struct SearchMiss { reason: str, message: str, rows: Vec<SuggestedRow> = [] }
+
 // Why a provider found nothing and the games that came close. None is a malformed answer.
-priv fn parse_search_miss(raw_json: [u8]) -> Option<(str, Vec<SuggestedRow>)> {
+priv fn parse_search_miss(raw_json: [u8]) -> Option<SearchMiss> {
     let root = std.json.Cursor.new(raw_json)
+    let reason = root.str_or("reason", "") ?? return .None
     let message = root.str_or("message", "") ?? return .None
-    if message.len() > 1024 || !no_controls(message) { return .None }
+    if (!reason.is_empty() && !artwork_id(reason)) || message.len() > 1024 || !no_controls(message) { return .None }
     let rows: Vec<SuggestedRow> = []
-    let .Some(array) = (root.opt_field("suggestions") ?? return .None) else { return .Some((message, rows)) }
+    let .Some(array) = (root.opt_field("suggestions") ?? return .None) else { return .Some(SearchMiss { reason, message }) }
     while (array.next_elem() ?? return .None) is .Some(item) {
         if rows.len() == SUGGESTIONS || !(closed_object(item, ["name", "url", "year"]) ?? false) { return .None }
         let row = (try item.decode<SuggestedRow>()).ok()?
@@ -130,7 +133,7 @@ priv fn parse_search_miss(raw_json: [u8]) -> Option<(str, Vec<SuggestedRow>)> {
         row.url = artwork_url(row.url)?
         rows.push(row)
     }
-    .Some((message, rows))
+    .Some(SearchMiss { reason, message, rows })
 }
 
 priv fn no_controls(text: str) -> bool {
@@ -217,6 +220,8 @@ pub struct PickerSession {
     priv page: Vec<ArtCandidate> = [],
     /// What the providers without a surely matching game said, in the order they were asked.
     priv misses: Vec<str> = [],
+    /// The first of their reasons, as the contract names it.
+    priv reason: str = "",
     priv suggested: Vec<ArtSuggestion> = [],
 }
 
@@ -282,11 +287,11 @@ pub fn PickerSession.add_search_result(mut s: PickerSession, step: PickerStep, s
     if active != step { return false }
     let next = s.next_token
     let .Some(rows) = parse_search_candidates(source, source_name, step.role, raw_json, mut next) else { return false }
-    let .Some((message, close)) = parse_search_miss(raw_json) else { return false }
+    let .Some(miss) = parse_search_miss(raw_json) else { return false }
     let suggested: Vec<ArtSuggestion> = []
-    for row in move close {
+    for row in miss.rows {
         if s.suggested.any({ old => old.url == row.url }) || suggested.any({ old => old.url == row.url }) { continue }
-        suggested.push(ArtSuggestion { token: next, source: source.clone(), source_name: source_name.clone(), name: row.name, year: row.year, url: row.url })
+        suggested.push(ArtSuggestion { token: next, source: source.clone(), source_name: source_name.clone(), name: row.name.clone(), year: row.year, url: row.url.clone() })
         next += 1
     }
     if next >> 32 != s.generation.to_u64() { return false }
@@ -294,7 +299,8 @@ pub fn PickerSession.add_search_result(mut s: PickerSession, step: PickerStep, s
     if manifest is .Some(m) { rows.retain { item => authorized_art(m, item) } }
     s.next_token = next
     merge_art_page(mut s.page, move rows)
-    if !message.is_empty() && !s.misses.contains(message) { s.misses.push(move message) }
+    if !miss.message.is_empty() && !s.misses.contains(miss.message) { s.misses.push(miss.message.clone()) }
+    if s.reason.is_empty() { s.reason = miss.reason.clone() }
     s.suggested.append_move(move suggested)
     true
 }
@@ -308,10 +314,21 @@ pub fn PickerSession.resolve_token(s: PickerSession, token: u64) -> Option<ArtCa
     .None
 }
 
-priv fn advance_picker(mut s: PickerSession, slots: u64) {
+// What was found for one picture. Its tokens are never given again.
+priv fn clear_results(mut s: PickerSession) {
     s.page.clear()
     s.misses.clear()
     s.suggested.clear()
+    s.reason = ""
+}
+
+priv fn suggestion_of(s: PickerSession, token: u64) -> Option<ArtSuggestion> {
+    for item in s.suggested { if item.token == token { return .Some(item.clone()) } }
+    .None
+}
+
+priv fn advance_picker(mut s: PickerSession, slots: u64) {
+    clear_results(mut s)
     s.slot += slots
     if s.slot == s.roles.len() {
         s.game += 1
@@ -391,7 +408,45 @@ priv fn prepare_picker(app: AppRuntime, mut p: PickerWork, step: PickerStep) -> 
     let key = s.next_token
     if key >= ((step.generation.to_u64() << 32) + 4_294_967_295) { fail AppError.InvalidAction }
     p.session.next_token += 1
-    .Some(PickerPage { key, game_id: step.game_id, role: step.role.clone(), title: game.name, progress, current })
+    let query = shown_words(p.asked, step.game_id)
+    .Some(PickerPage { key, game_id: step.game_id, role: step.role.clone(), title: game.name, progress, current, query })
+}
+
+/// He said that this is his game: its page becomes a link of the game, and from then on settles which one it is.
+priv fn save_match(app: AppRuntime, id: i64, s: ArtSuggestion) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if app.read_only { return false }
+    let .Ok(db) = (try app.database()) else { return false }
+    defer playcaddy.db.Database.close(move db)
+    db.with_transaction({ mut tx: playcaddy.db.Database =>
+        place_match(mut tx, id, s)?
+        true
+    }) ?? false
+}
+
+priv fn link_list(s: ArtSuggestion) -> str { "\"links\":[{\"name\":${std.json.encode(s.source_name)},\"url\":${std.json.encode(s.url)}}]" }
+
+// Two links to different games of one site would settle nothing, so the new one takes the place of the old.
+priv fn place_match(mut db: playcaddy.db.Database, id: i64, s: ArtSuggestion) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.db.DbError } {
+    let before = playcaddy.db.load_game_form(mut db, id)?
+    let slash = s.url.rfind("/") ?? 0
+    let site = bare_address(s.url[..slash + 1].clone())
+    let rival = before.links.any({ l => l.target != s.url && bare_address(l.target).starts_with(site) })
+    if !rival && before.links.any({ l => l.target == s.url }) { return }
+    if !rival && !playcaddy.db.is_field_locked(mut db, id, "links")? {
+        // Added as the provider's own, so that the others can go on adding theirs.
+        let writer = playcaddy.db.PluginWriter { plugin: s.source.clone(), interactive: true }
+        return playcaddy.db.apply_batch_patch(mut db, writer, id, playcaddy.db.batch_patch("{${link_list(s)}}"), [])?
+    }
+    let after = before.clone()
+    after.links.retain { l => !bare_address(l.target).starts_with(site) }
+    after.links.push(playcaddy.model.NamedTarget { name: s.source_name.clone(), target: s.url.clone() })
+    playcaddy.db.save_game_form(mut db, before, after, [])?
+}
+
+priv fn bare_address(url: str) -> str {
+    let lower = url.ascii_lower_str()
+    let address = lower.strip_prefix("https://") ?? lower.strip_prefix("http://") ?? lower
+    address
 }
 
 priv fn apply_picked_artwork(app: AppRuntime, p: PickerWork, token: u64, move result: MediaOptimizeResult) -> str

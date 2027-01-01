@@ -292,9 +292,116 @@ test "artwork suggestions are as strict as pictures on the wire" {
     let .Some(step) = session.current() else { fail NotFound {} }
     for invalid in [reply.replace("https:", "http:"), reply.replace("app/1", "app/1?key=2"), reply.replace("shop.example", "127.0.0.1"), reply.replace("Nova", " "),
         reply.replace("Nova", "a\\nb"), reply.replace("2016", "-1"), reply.replace("2016", "20160"), reply.replace("\"year\"", "\"token\""), reply.replace("Nada", "a\\u0000"),
-        reply.replace(row, "$row,$row,$row,$row,$row,$row"), reply.replace("\"reason\"", "\"cause\"")] {
+        reply.replace(row, "$row,$row,$row,$row,$row,$row"), reply.replace("\"reason\"", "\"cause\""),
+        reply.replace("no_match", "no match")] {
         assert !session.add_search_result(step, "one", "Uno", invalid)
     }
     assert session.suggested.is_empty() && session.misses.is_empty()
     assert session.add_search_result(step, "one", "Uno", reply) && session.suggested.len() == 1 && session.misses == ["Nada"]
+}
+
+priv fn near_reply(message: str, id: str) -> str {
+    "{\"ok\":true,\"candidates\":[],\"reason\":\"no_match\",\"message\":\"$message\",\"suggestions\":[{\"name\":\"Nova Two\",\"url\":\"https://shop.example/app/$id\",\"year\":2019}]}"
+}
+
+@tag("db_native")
+test "picker search sends his own words, offers the near game and goes by the page he confirms" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, TestKeys, OpenProbe, NoPlaces, NoWeb } {
+        let app = web_profile()?
+        let path = "/plugins/lootlog/plugin.toml"
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, text.replace("events = []", "events = [\"media.search_requested.icon\"]"))?
+        let said = "Loot Log no tiene ese juego"
+        let near = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":${near_reply(said, "2")}}\n"
+        let row = art_row("17").replace("cdn.example", "one.example").replace("cover", "icon").replace("600", "128").replace("900", "128").replace("\n", "")
+        let picture = "{\"jsonrpc\":\"2.0\",\"id\":\"work-0\",\"result\":${art_reply([row])}}\n"
+        let script = Mutex.new(Script { says: [READY, near] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let r = PluginRunner.new()
+        provide { Scripted(script) } {
+            r.picker_command(mut app, .Open { generation: 1, scope: .Game(7), single: "icon", prefs: default_refresh_prefs(), save: false })
+            turns(mut app, mut r, 8)?
+            assert !script.with({ s => s.told[1].contains("\"query\"") })
+            let .Page(first) = r.picker_events.get(1)? else { fail NotFound {} }
+            assert first.tiles.is_empty() && first.issue == said && first.reason == "no_match" && first.notes.is_empty() && first.query.is_empty()
+            assert first.matches.len() == 1 && first.matches[0].name == "Nova Two" && first.matches[0].year == 2019 && first.matches[0].source == "Loot Log"
+            r.picker_command(mut app, .Search(first.key + 50, "Otra"))
+            assert r.picker is .Some(p) && !p.searching && p.asked.words.is_empty()
+            r.picker_command(mut app, .Search(first.key, "  Nova   Two "))
+            turns(mut app, mut r, 8)?
+            assert script.with({ s => s.told[1].contains("\"query\":\"Nova Two\"") })
+            let .Page(second) = r.picker_events.get(3)? else { fail NotFound {} }
+            assert second.key > first.key && second.query == "Nova Two" && second.matches.len() == 1 && second.matches[0].token != first.matches[0].token
+            // The suggestion of the page before is no longer on offer, and nothing was saved yet.
+            r.picker_command(mut app, .Match(first.matches[0].token))
+            assert r.picker_events[4] is .Error(1, _) && app.metadata(7)?.links == [("Web", "https://example.org")]
+            script.with { s => s.says = [READY, picture.clone()] }
+            r.picker_command(mut app, .Match(second.matches[0].token))
+            turns(mut app, mut r, 8)?
+            let told = script.with { s => s.told[1].clone() }
+            assert !told.contains("\"query\"") && !told.contains("example.org")
+            assert told.contains("\"links\":[{\"name\":\"Loot Log\",\"url\":\"https://shop.example/app/2\"}]")
+            let .Page(third) = r.picker_events.get(6)? else { fail NotFound {} }
+            assert third.tiles.len() == 1 && third.issue.is_empty() && third.matches.is_empty() && third.query == "Nova Two"
+            let .Some(change) = r.take_change() else { fail NotFound {} }
+            assert change.games == [7] && change.pictures.is_empty()
+            assert app.metadata(7)?.links == [("Web", "https://example.org"), ("Loot Log", "https://shop.example/app/2")]
+        }
+    }
+}
+
+@tag("db_native")
+test "picker search saves a confirmed link once, in place of another game of that site, and never in a read-only library" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let app = web_profile()?
+        let one = ArtSuggestion { token: 1, source: "lootlog", source_name: "Loot Log", name: "Nova", year: 0, url: "https://shop.example/app/2" }
+        assert save_match(app, 7, one) && save_match(app, 7, one)
+        assert app.metadata(7)?.links == [("Web", "https://example.org"), ("Loot Log", "https://shop.example/app/2")]
+        {
+            // Only adding a link leaves the field open to the providers.
+            let db = app.database()?
+            defer playcaddy.db.Database.close(move db)
+            assert !playcaddy.db.is_field_locked(mut db, 7, "links")?
+        }
+        let other = one.clone()
+        other.url = "https://shop.example/app/3"
+        assert save_match(app, 7, other)
+        assert app.metadata(7)?.links == [("Web", "https://example.org"), ("Loot Log", "https://shop.example/app/3")]
+        // Now the list is his, and what he confirms still goes in.
+        let wiki = one.clone()
+        wiki.url = "https://wiki.example/w/Nova"
+        assert save_match(app, 7, wiki) && app.metadata(7)?.links.len() == 3
+        app.read_only = true
+        assert !save_match(app, 7, one) && app.metadata(7)?.links.len() == 3
+    }
+}
+
+test "picker search words are one clean line, never the title, and last for one game" {
+    assert search_words("  Prey \n 2017 ") == "Prey 2017" && search_words("a\u{1}b").is_empty() && search_words(" ").is_empty()
+    assert search_words(std.text.repeat("ñ", 200)).len() == 256
+    let raw = "{\"id\":7,\"name\":\"Prey\",\"platforms\":[\"PC\"],\"sources\":[{\"plugin_id\":\"steam-library\",\"store_game_id\":\"1\"}]}"
+    assert query_member(raw, "prey").is_empty() && query_member(raw, "").is_empty() && query_member(raw, "Doom") == ",\"query\":\"Doom\""
+    let near = ArtSuggestion { token: 1, source: "two", source_name: "Dos", name: "Prey", year: 2017, url: "https://shop.example/app/2" }
+    assert settled_game(raw, near) == "{\"id\":7,\"name\":\"Prey\",\"platforms\":[\"PC\"],\"links\":[{\"name\":\"Dos\",\"url\":\"https://shop.example/app/2\"}]}"
+    let asked = PickerAsk { game_id: 7, words: "Nova Two" }
+    asked.kept.insert("one", "Nova")
+    asked.found.insert("two", near)
+    assert asked_words(asked, "one") == "Nova" && asked_words(asked, "two").is_empty() && asked_words(asked, "three") == "Nova Two"
+    assert shown_words(asked, 7) == "Nova Two" && shown_words(asked, 8).is_empty() && asked_for(asked, 8).found.is_empty()
+}
+
+test "picker search explains an empty page with what each provider said" {
+    let session = PickerSession.start(.Single { game_id: 7, role: "cover" }, 1)
+    session.misses = ["Uno no lo tiene"]
+    session.reason = "no_match"
+    let p = PickerWork { session, providers: [], prefs: default_refresh_prefs() }
+    let page = PickerPage { key: 1, game_id: 7, role: "cover", title: "Faro", progress: "", current: "" }
+    explain_empty(p, mut page)
+    assert page.issue == "Uno no lo tiene" && page.reason == "no_match" && page.notes.is_empty()
+    // With a provider that failed, trying again is not in vain.
+    p.session.misses.push("Dos tampoco")
+    p.issue = "La fuente pide una pausa."
+    let mixed = PickerPage { key: 2, game_id: 7, role: "cover", title: "Faro", progress: "", current: "" }
+    explain_empty(p, mut mixed)
+    assert mixed.reason.is_empty() && mixed.issue.starts_with("Ninguna fuente") && mixed.notes == ["Uno no lo tiene", "Dos tampoco", "La fuente pide una pausa."]
 }
