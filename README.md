@@ -1,35 +1,51 @@
 # PlayCaddy
 
-**Standalone, local-first, ultra-lightweight native GPU game launcher for Windows x64 — built to replace Playnite at 144 Hz without Electron or permanent Chromium.**
+**Fast, lightweight, local-first native Windows game launcher — an open-source Playnite & GOG Galaxy alternative without Electron or permanent Chromium.**
 
 [![Release v0.1.0](https://img.shields.io/badge/release-v0.1.0-crimson)](https://github.com/Heeervas/playcaddy/releases/tag/v0.1.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)]()
 [![Plugins Marketplace](https://img.shields.io/badge/plugins-playcaddy--plugins-emerald)](https://github.com/Heeervas/playcaddy-plugins)
 
-Desktop + instant `F11` Fullscreen over **one** native D3D12 renderer, **one** SQLite database, **one** declarative TOML Theme Engine, and **26** sandboxed out-of-process plugins.
+[Benchmarks](#verified-benchmarks-playcaddy-vs-playnite) · [Install (Humans)](#easy-install--humans-30-seconds) · [Install (AI Agents)](#easy-install--ai-agents-claude-code-codex-antigravity-pi-openclaw) · [Migrate from Playnite](#migrating-from-playnite-100-read-only) · [API Keys](docs/API-KEYS.md) · [Plugins Marketplace](https://github.com/Heeervas/playcaddy-plugins) · [Write a Plugin](docs/PLUGIN-AUTHORING.md) · [FAQ](#faq)
+
+Unify **Steam, Epic Games, GOG, Xbox / PC Game Pass, EA App, Amazon Games, itch.io, Riot, Rockstar, Meta Quest/Oculus, and emulated/local games** in one native **DirectX 12** desktop & instant `F11` Fullscreen interface backed by a single local **SQLite** database, declarative TOML themes, and **26 sandboxed out-of-process plugins**.
+
+Runs natively at **any monitor refresh rate** (60 Hz, 120 Hz, 144 Hz, 165 Hz, 240 Hz+, and VRR/FreeSync/G-Sync) with sub-2 ms CPU frame times, **~93 MiB RAM** on a 2,500+ game library, and **~12.5 MiB RAM** while you play.
 
 ---
 
-## Verified Benchmarks (`v0.1.0` vs Playnite)
+## Why PlayCaddy?
 
-Measured on Windows 11 (`2560×1440 @ 144 Hz`, RX 9070 XT stock profile, 12-thread CPU) on a real **2,576-game library (3,425 total)** and a clean **0-game barebone** profile. Memory is reported as **Private Working Set**; CPU % is reported as `% of 1 logical core` (and total 12-thread % in parentheses).
+- **Truly lightweight native PC game launcher:** Single `18.7 MiB` x64 binary (`9.3 MiB` portable zip), **1 OS process**, **0 permanent Chromium / CEF / Electron processes**.
+- **Desktop + Instant `F11` Fullscreen (Big Picture / HTPC / Handheld):** Switches between Desktop and controller-ready 10-foot Fullscreen in **33 ms** on the same DirectX 12 renderer — no separate app launch, no library reload.
+- **Game-time sleep (`12.5 MiB` RAM while gaming):** Frees **>515 MiB of RAM** compared to Playnite the moment you launch a game, while tracking playtime, auto-marking games as Played, and silently refreshing Steam achievements after you exit.
+- **Zero focus theft & sandboxed Lua plugins:** Plugins run out-of-process over JSON-RPC 2.0 with minimal declared capabilities and **no modal dialog API** — nothing can pop up over your game.
+- **100% local-first, offline-capable & private:** One portable SQLite/FTS5 database, native Windows WinHTTP + DPAPI credential sealing, no mandatory account, no telemetry.
+- **Safe read-only Playnite migration:** Import your existing Playnite library, playtime, tags, media, and saved plugin keys without modifying a single Playnite file.
+- **Built-in AI agent & MCP support:** Deterministic CLI flags, deep links, and a standalone read-only [MCP server (`PlayCaddy.Mcp`)](playcaddy-mcp/README.md) for Claude Desktop, Codex, Antigravity, and Pi.
+
+---
+
+## Verified Benchmarks (PlayCaddy vs Playnite)
+
+Measured on Windows 11 (`2560×1440` on a `144 Hz` test monitor, RX 9070 XT stock driver profile, 12-thread CPU) using a real **2,576-game library (3,425 total)** and a clean **0-game barebone** profile. Memory is reported as **Private Working Set**; CPU % is reported as `% of 1 logical core` (with total 12-thread CPU % in parentheses).
 
 ### Real Library (2,576 visible / 3,425 total games)
 
 | Metric | PlayCaddy `v0.1.0` | Playnite (`--nolibupdate`) | Improvement |
 |---|---:|---:|---|
-| **Cold startup → visible window** | **2.41 s** | 8.74 s | **3.6× faster** |
+| **Desktop ↔ Fullscreen (`F11` switch)** | **33 ms** (`0.033 s`, 1 proc) | 19,972 ms (`19.97 s`, 8 procs) | **605× faster** |
+| **RAM while playing a game** | **12.5 MiB** (`0.62%` CPU) | 527–552 MiB (`10–23%` CPU) | **42× less (>515 MiB freed!)** |
 | **Desktop RAM (Private WS)** | **92.6 MiB** | 537.4 MiB | **5.8× less (-82.8%)** |
 | **Total Working Set** | **133.8 MiB** | 860.5 MiB | **6.4× less (-84.5%)** |
-| **RAM while playing a game** | **12.5 MiB** | 527–552 MiB | **42× less (>515 MiB freed!)** |
+| **Cold startup → visible window** | **2.41 s** | 8.74 s | **3.6× faster** |
+| **Metadata download (5 providers)** | **1.42 s/game** (`42.3/min`, peak `163/min`, non-blocking) | 8.64 s/game median (`19.8 s` mean, modal-blocking) | **6.1× faster (zero UI lock)** |
 | **Foreground Idle CPU** | **0.52%** (`0.04%` total) | 13.80% (`1.15%` total) | **26.5× less CPU** |
-| **Interaction CPU (scroll + `F11` Fullscreen)** | **0.93%** (`+0.00 MiB` peak) | 6.61% | **7.1× less CPU · 0 MiB leak** |
+| **Interaction CPU (scroll + `F11`)** | **0.93%** (`+0.00 MiB` peak) | 6.61% | **7.1× less CPU · 0 MiB leak** |
 | **OS Processes** | **1** | 7 (`DesktopApp` + CEF) | **7× fewer** |
 | **OS Handles / Threads** | **391 / 35** | 6,682 / 223 | **17.1× fewer handles** |
-| **144 Hz Scroll Frame Pacing (`--bench 300`)** | **`p50 = 6.92 ms` · `p99 = 7.11 ms`** | — | Locked to 144 Hz VSync (207 textures) |
-| **Desktop ↔ Fullscreen (`F11` switch)** | **33 ms** (`0.033 s`, 1 proc) | 19,972 ms (`19.97 s`, 8 procs) | **605× faster** |
-| **Metadata download throughput (5 providers)** | **1.42 s/game** (`42.3/min`, peak `163/min`, non-blocking) | 8.64 s/game median (`19.8 s` mean, modal-blocking) | **6.1× faster** (zero UI lock) |
+| **GPU Scroll Frame Pacing (`--bench 300`)** | **`p50 = 6.92 ms` · `p99 = 7.11 ms`** (VSync-synced to test monitor; headless `p99 = 1.24 ms`) | — | Smooth across 60–240 Hz+ / VRR |
 
 ### Barebone (0 games, fresh profile)
 
@@ -41,29 +57,29 @@ Measured on Windows 11 (`2560×1440 @ 144 Hz`, RX 9070 XT stock profile, 12-thre
 | **Foreground Idle CPU** | **0.52%** | 3.58% | **6.9× less CPU** |
 | **Portable download / binary size** | **9.3 MiB zip** (`18.7 MiB` exe) | — | Single native executable |
 
-> **GPU driver tip (AMD Adrenalin):** Leave PlayCaddy on the default/standard graphics profile (`Predeterminado` / `Default`). Enabling per-app Anti-Lag + RSR + AFMF on a desktop launcher causes the driver's frame-pacing loop to spin CPU in idle.
+> **GPU driver tip (AMD Adrenalin):** Keep PlayCaddy on the default/standard graphics profile (`Default` / `Predeterminado`). Enabling per-app Anti-Lag + RSR + AFMF on a desktop launcher causes the driver's frame-pacing loop to spin CPU while idle.
 
 ---
 
 ## Easy Install — Humans (30 seconds)
 
-1. Download **`PlayCaddy-v0.1.0-win-x64.zip`** from [Releases](https://github.com/Heeervas/playcaddy/releases/tag/v0.1.0).
-2. Extract anywhere (e.g., `C:\Tools\PlayCaddy` or `%LOCALAPPDATA%\Programs\PlayCaddy`) — it is 100% portable.
+1. Download **`PlayCaddy-v0.1.0-win-x64.zip`** from [GitHub Releases](https://github.com/Heeervas/playcaddy/releases/tag/v0.1.0).
+2. Extract anywhere (e.g., `C:\Tools\PlayCaddy` or `%LOCALAPPDATA%\Programs\PlayCaddy`) — 100% portable, no installer required.
 3. Run **`PlayCaddy.exe`**.
 4. Follow the built-in **3-step onboarding** in **Inicio**:
-   - **Step 1:** Choose your game stores (or click **Abrir migración** if coming from Playnite).
-   - **Step 2:** Review the curated recommended plugin stack (turn any plugin on/off in 1 click).
-   - **Step 3:** See the 4 recommended free API keys (Steam, IGDB/Twitch, SteamGridDB, GG.deals) and click **Sincronizar biblioteca ahora**.
+   - **Step 1:** Select your game stores — or click **Abrir migración** if you are switching from Playnite.
+   - **Step 2:** Review the curated recommended plugin stack and toggle any plugin on/off in 1 click.
+   - **Step 3:** Review the 4 recommended free API keys (Steam, IGDB/Twitch, SteamGridDB, GG.deals) and click **Sincronizar biblioteca ahora**.
 
-> All data stays local in `%LOCALAPPDATA%\PlayCaddy` (or any custom folder passed via `--data-dir <path>`). Credentials are sealed with Windows DPAPI — never stored in plaintext.
+> Your profile stays local in `%LOCALAPPDATA%\PlayCaddy` (or any directory passed via `--data-dir <path>`). API keys and store tokens are sealed with Windows DPAPI.
 
 ---
 
 ## Easy Install — AI Agents (Claude Code, Codex, Antigravity, Pi, OpenClaw)
 
-PlayCaddy is built to be **agent-friendly from day 1**: deterministic CLI flags, read-only Playnite migration, a standalone [MCP server (`PlayCaddy.Mcp`)](playcaddy-mcp/README.md), and a self-contained Lua plugin SDK.
+PlayCaddy is designed to be **agent-friendly out of the box**: verified release checksums, deterministic CLI flags, read-only Playnite migration, a standalone [MCP server (`PlayCaddy.Mcp`)](playcaddy-mcp/README.md), and a machine-readable [plugin marketplace (`registry.json`)](https://github.com/Heeervas/playcaddy-plugins/blob/main/registry.json).
 
-### 1. One-shot PowerShell install & SHA-256 verification (Windows x64)
+### 1. One-shot PowerShell install with SHA-256 verification (Windows x64)
 
 ```powershell
 $ver = "v0.1.0"
@@ -81,70 +97,70 @@ Expand-Archive -Path "$env:TEMP\PlayCaddy.zip" -DestinationPath $dest -Force
 
 ### 2. Copy-paste prompt for your AI coding agent
 
-> Install PlayCaddy `v0.1.0` from `https://github.com/Heeervas/playcaddy/releases/tag/v0.1.0` into `%LOCALAPPDATA%\Programs\PlayCaddy`, verify `SHA256SUMS.txt`, and if I have an existing Playnite installation, close Playnite cleanly (`Playnite.DesktopApp.exe --shutdown`) and run a **read-only** migration using `PlayCaddy.Import` + `PlayCaddy.exe --import-playnite-creds` (never modify Playnite's folder). Then help me configure the recommended free API keys from `docs/API-KEYS.md` and register `PlayCaddy.Mcp` in my MCP config.
+> Install PlayCaddy `v0.1.0` from `https://github.com/Heeervas/playcaddy/releases/tag/v0.1.0` into `%LOCALAPPDATA%\Programs\PlayCaddy`, verify `SHA256SUMS.txt`, and if I have an existing Playnite installation, close Playnite cleanly (`Playnite.DesktopApp.exe --shutdown`) and run a **read-only** migration using `PlayCaddy.Import` + `PlayCaddy.exe --import-playnite-creds` (never modify Playnite's folder). Then walk me through the free API keys in `docs/API-KEYS.md` and register `PlayCaddy.Mcp` in my MCP config.
 
-### 3. Useful CLI & Deep-Link Automation
+### 3. CLI & Deep-Link Automation Reference
 
 | Command | Purpose |
 |---|---|
-| `PlayCaddy.exe --data-dir <dir>` | Launch with an isolated or custom profile directory |
-| `PlayCaddy.exe --fullscreen` | Launch straight into 10-foot Fullscreen mode (`F11` toggles anytime) |
-| `PlayCaddy.exe --import-playnite-creds [dir]` | Import existing store/API keys from Playnite (read-only, DPAPI-sealed) |
+| `PlayCaddy.exe --data-dir <dir>` | Launch with an isolated or portable profile directory |
+| `PlayCaddy.exe --fullscreen` | Start directly in controller-first 10-foot Fullscreen mode (`F11` toggles anytime) |
+| `PlayCaddy.exe --import-playnite-creds [dir]` | Import saved store & metadata API keys from Playnite (read-only, DPAPI-sealed) |
 | `PlayCaddy.exe --uri playcaddy://launch/<id>` | Launch a game by ID via single-instance IPC |
-| `PlayCaddy.exe --bench 300` | Run 300-frame real GPU D3D12 scroll pacing benchmark |
+| `PlayCaddy.exe --bench 300` | Run 300-frame DirectX 12 scroll pacing benchmark on your display |
 | `PlayCaddy.exe --version` | Print installed PlayCaddy version |
 
-To query your library from Claude Desktop, Codex, Pi, or Antigravity without opening the GUI, see [`playcaddy-mcp/README.md`](playcaddy-mcp/README.md) (read-only stdio MCP server with 7 tools: search, game details, stats, wrapped year, collections, play-next recommendations, and recent achievements).
+To query your game library from Claude Desktop, Codex, Pi, or Antigravity without opening the UI, configure [`PlayCaddy.Mcp`](playcaddy-mcp/README.md) (read-only stdio MCP server exposing 7 tools: search, game details, library stats, year-in-review wrapped, collections, play-next recommendations, and recent achievements).
 
 ---
 
 ## Migrating from Playnite (100% Read-Only)
 
-PlayCaddy **never mutates Playnite's files**. Migration reads a closed Playnite directory (or snapshot), copies mutable `ExtensionsData`, and can reuse immutable media (`library\files`, `ExtraMetadata`) via NTFS hardlinks:
+PlayCaddy **never mutates Playnite's files**. Migration reads a closed Playnite folder (or backup snapshot), deep-copies mutable `ExtensionsData`, and can reuse immutable media (`library\files`, `ExtraMetadata`) via NTFS hardlinks:
 
-1. **Close Playnite cleanly** (`Playnite.DesktopApp.exe --shutdown`).
+1. **Close Playnite cleanly:** `Playnite.DesktopApp.exe --shutdown`
 2. **Import your library** using the .NET 8 importer (see [migration contract](docs/contracts/import-v1.md)):
    ```powershell
    dotnet run --project importer/PlayCaddy.Import.csproj -c Release -- --source "C:\Path\To\Playnite" --out "%LOCALAPPDATA%\PlayCaddy"
    ```
-3. **Import your saved API keys & credentials** (read-only, sealed with Windows DPAPI):
+3. **Import existing API keys & plugin credentials** (read-only, sealed with Windows DPAPI):
    ```powershell
    .\PlayCaddy.exe --import-playnite-creds "C:\Path\To\Playnite"
    ```
-4. *(Optional)* In **Ajustes → Biblioteca y fuentes**, run **Buscar logotipos, tráileres y música (Playnite)** to index existing ExtraMetadata media without moving files.
+4. *(Optional)* In **Ajustes → Biblioteca y fuentes**, run **Buscar logotipos, tráileres y música (Playnite)** to index existing ExtraMetadata artwork, microtrailers, and music without moving files.
 
 ---
 
 ## Recommended Setup & Free API Keys
 
-PlayCaddy works out of the box with zero API keys (local store detection + Steam Store, GOG, PCGamingWiki metadata, and Steam trailers). Adding **4 free keys** unlocks full un-installed Steam libraries, high-res HD artwork, rich critic scores/genres, achievements, and price deals:
+PlayCaddy works immediately with **zero API keys** (local store detection + Steam Store, GOG, PCGamingWiki metadata, and Steam trailers). Adding **4 free keys** unlocks full uninstalled Steam accounts, HD covers/heroes/logos, IGDB critic scores, achievements, and price deals:
 
 - **Steam Web API** (`steamcommunity.com/dev/apikey`)
 - **IGDB / Twitch** (`dev.twitch.tv/console/apps`)
 - **SteamGridDB** (`steamgriddb.com/profile/preferences/api`)
 - **GG.deals** (`gg.deals/api/`, optional)
 
-See the complete step-by-step guide in **[docs/API-KEYS.md](docs/API-KEYS.md)**.
+Full step-by-step instructions: **[docs/API-KEYS.md](docs/API-KEYS.md)**.
 
 ---
 
 ## Plugins & Community Marketplace
 
-PlayCaddy ships with **26 first-party plugin packages** (13 stores, 5 metadata/media providers, achievements, deals, mods, save backups, and Moonlight/Sunshine publishing). Every plugin is self-contained under `plugins/<slug>/` and auto-discovered via `plugin.toml`:
+PlayCaddy ships with **26 first-party plugin packages** covering 13 stores, 6 metadata & artwork providers, achievements, deals, mods, save backups (`Ludusavi`), and `Sunshine` / Moonlight publishing.
 
-- **Zero private hooks:** first-party plugins use the exact same JSON-RPC 2.0 protocol over stdio as community plugins.
-- **Out-of-process Lua sandbox:** Lua plugins run inside `PlayCaddy.exe --plugin-host` with explicit minimal capabilities (`net:https:...`, `games.read`, `ui.contribute`, etc.) and **zero modal window/dialog APIs**.
-- **Browse or submit plugins:** **[Heeervas/playcaddy-plugins](https://github.com/Heeervas/playcaddy-plugins)** — official marketplace with all 26 first-party plugins, `registry.json`, starter template, and automated PR validation.
-- **Write your own plugin (humans & agents):** **[docs/PLUGIN-AUTHORING.md](docs/PLUGIN-AUTHORING.md)** + [Plugin Protocol v1 Contract](docs/contracts/plugin-v1.md).
+- **One protocol, zero private hooks:** First-party and community plugins use the exact same JSON-RPC 2.0 protocol over stdio and auto-discover from `plugins/<slug>/plugin.toml`.
+- **Browse or submit plugins:** **[Heeervas/playcaddy-plugins](https://github.com/Heeervas/playcaddy-plugins)** — official marketplace with all 26 plugins, machine-readable `registry.json`, starter template, and automated PR validation.
+- **Write your own plugin (humans & AI agents):** **[docs/PLUGIN-AUTHORING.md](docs/PLUGIN-AUTHORING.md)** · [Plugin Protocol v1 Contract](docs/contracts/plugin-v1.md).
 
 ---
 
-## Highlights & Native Features
+## Key Features
 
-- **Desktop + Instant `F11` Fullscreen** sharing one native D3D12 GPU renderer, one SQLite/FTS5 DB, and declarative [TOML Themes](docs/contracts/theme-v1.md) (with live Theme Studio).
-- **Hub & Discovery (`¿A qué jugamos?`):** adaptive quick-round recommender with franchise cooldown, *Me interesan* list, inline *Evitar* filters, Year-in-Review wrapped stats, PlayStation-inspired achievement tiers, and ordered *Por jugar* queue.
-- **Zero Focus Theft & Game-Time Sleep:** drops to **~12.5 MiB RAM** and **~0.6% CPU** while you play; auto-marks games as Played after valid sessions and refreshes Steam achievements silently post-session.
-- **Duplicate Grouping, Native OBS Now-Playing, Link Cleaner & Flow/Flux Launcher integration.**
+- **Unified PC Game Library:** Desktop Views (Details, Cover Grid, Table) + instant `F11` Fullscreen over one native DirectX 12 renderer and SQLite/FTS5 search index.
+- **Smart Discovery (`¿A qué jugamos?`):** Adaptive quick-round recommender with franchise cooldown, *Me interesan* saved shortlist, inline *Evitar* filters, *Por jugar* ordered queue, Library Stats, and Year-in-Review Wrapped.
+- **Console-Inspired Achievements & Personal Journal:** PlayStation-inspired achievement tiers with automatic post-game Steam refresh, *Mi partida* notes/acquisition log, and duplicate-copy grouping.
+- **Declarative TOML Themes + Theme Studio:** Live color/radius/surface customization with instant reset to base themes.
+- **Desktop Power Tools:** Native OBS Now-Playing text output, link cleaner/walkthrough links, and [Flow Launcher](flow-launcher-plugin/README.md) / Flux Launcher search integration.
 
 ---
 
@@ -169,6 +185,22 @@ On Linux (check, lint, VM test suite & Lua plugin tests):
 scripts/test.sh
 scripts/test.sh --plugins
 ```
+
+---
+
+## FAQ
+
+**Does PlayCaddy work on 60 Hz, 120 Hz, 144 Hz, 240 Hz, or VRR monitors?**
+Yes. PlayCaddy syncs natively to whatever refresh rate your display runs at (60 Hz, 120 Hz, 144 Hz, 165 Hz, 240 Hz+, FreeSync, G-Sync). Its headless CPU frame time is `p99 = 1.24 ms`, leaving plenty of headroom even for 240–360 Hz+ displays. The `144 Hz` figure in the benchmark section simply reflects the monitor used during testing.
+
+**Does migrating from Playnite change or delete anything in Playnite?**
+No. The importer only reads from Playnite (never writes), deep-copies `ExtensionsData`, and leaves your Playnite installation untouched so you can compare both side by side safely.
+
+**Does PlayCaddy use Electron or keep Chromium running in the background?**
+No. PlayCaddy renders natively with DirectX 12 and uses Windows WinHTTP/Schannel + DPAPI. If a store login ever needs WebView2 on demand, that process is destroyed immediately after token capture (`0` idle browser processes).
+
+**Does it work offline without creating a PlayCaddy account?**
+Yes. PlayCaddy is 100% local-first. Your database, covers, playtime, notes, themes, and credentials stay on your PC.
 
 ---
 
