@@ -172,14 +172,22 @@ void pc_gui_hide(uint64_t host)
 uint32_t pc_gui_route_f11(uint64_t host)
 {
     const uint32_t no_f11 = 0x4u; // BLOOD_WIN_TITLEBAR_NO_F11
-    // Exclude the full-height left rail (0..56) and right toolbar controls (144..)
-    // from HTCAPTION so the brand gap (56..144) stays draggable while rail buttons click.
+    // The title bar is the whole top bar: 56 points, like toolbar_height in
+    // ui/renderer/workspace.blood. Everything in it that can be pressed must be in `actions`,
+    // for its full height, or Windows drags the window instead of clicking (SP-01):
+    //   x 0..56    the rail, whose first icon starts at y = 12;
+    //   x 56..144  the brand, in no rect: the one part that drags the window;
+    //   x 144..    search, views, filters, Add, Sync, the activity bell and its status line.
+    // This is called once at startup, so the last rect cannot follow the width of the window. It is
+    // as wide as the API allows instead. The shell tests the minimize, maximize and close buttons
+    // (top 32 points) before these rects, so it never hides them.
+    const float bar = 56.0f;
     const float actions[] = {
-        0.0f, 0.0f, 56.0f, 36.0f,
-        144.0f, 0.0f, 16384.0f, 36.0f,
+        0.0f, 0.0f, 56.0f, bar,
+        144.0f, 0.0f, 16384.0f, bar,
     };
     gui_window = blood_win_hwnd_for_host(host);
-    return blood_win_set_titlebar(gui_window, 36.0f, no_f11, actions, 2);
+    return blood_win_set_titlebar(gui_window, bar, no_f11, actions, 2);
 }
 
 #include "icons/icons.h"

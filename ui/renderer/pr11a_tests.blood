@@ -1,11 +1,86 @@
 namespace playcaddy.renderer
 
-test "pr11a: icon and symbol fonts keep the full line box" {
+/// Where DirectWrite puts the middle of an icon, measured from the middle of its box: `ui_single_line_baseline`
+/// of pkg/ui/ui_clips.h for a font of one em of ascent and no descent, as Segoe Fluent Icons is.
+priv fn icon_sink(font: ui.Font) -> f32 {
+    if font.line_height == 0.0 || font.trim_line_height { return 0.0 }
+    (font.line_height - font.size_pt) * 0.5
+}
+
+test "pr11a: extra leading never pushes an icon under the middle of its box" {
     let t = desktop_theme()?
-    for face in [FACE_ICONS, FACE_SYMBOL] {
-        let font = type_font(t, 1.15, face)
-        assert !font.trim_line_height && font.line_height > font.size_pt
-        assert font.line_height <= 34.0
+    // What it was: five points low at the size of the top bar.
+    let size = t.fonts.size * 1.15
+    assert icon_sink(ui.Font { size_pt: size, face: FACE_ICONS, line_height: std.f32.ceil(size * 1.35) + 4.0, trim_line_height: false }) > 4.0
+    for scale in [0.7f32, 0.8, 0.93, 1.0, 1.15, 1.3] {
+        let font = type_font(t, scale, FACE_ICONS)
+        assert icon_sink(font) == 0.0 && font.line_height == 0.0 && font.size_pt == std.f32.max(8.0, t.fonts.size * scale)
+        // Even air for the baseline to snap in, and never so tall that the host would wrap it.
+        assert icon_box(font) >= font.size_pt + 4.0 && icon_box(font) <= font.size_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO
+        // The cup has a descent: it keeps the whole natural line and no more than a point over it.
+        let cup = type_font(t, scale, FACE_SYMBOL)
+        assert !cup.trim_line_height && cup.line_height >= cup.size_pt * 1.33 && cup.line_height < cup.size_pt * 1.35 + 1.0
+    }
+}
+
+priv fn kit_scene(draw: |Look, mut ui.View<RendererMsg>| -> ()) -> ui.Scene<RendererMsg> fails { playcaddy.theme_engine.ThemeError } {
+    let t = desktop_theme()?
+    let fake = ui.FakeShell {}
+    let scene = ui.Scene.open<RendererMsg>(64, 600.0, 120.0)
+    let _ = scene.step_with(t, mut fake, ui.OutlineText {}, { theme, v =>
+        let look = make_look(theme, mut v)
+        v.row("bar", ui.Box {}) { v => draw(look, mut v) }
+    })
+    scene
+}
+
+@tag("gui_native")
+test "pr11a: choosing a control never moves the one beside it" {
+    let t = desktop_theme()?
+    let at: Vec<f32> = []
+    for on in [false, true] {
+        let scene = kit_scene({ look, v =>
+            chrome_button(mut v, t, look, "filters", ICON_FILTER, "Filtros", Spot { on }, .Filters, true)
+            icon_button(mut v, t, look, "next", ICON_ACTIVITY, "Actividad", CONTROL_H_BAR, Spot {}, .ToggleActivityDrawer)
+        })?
+        let bar = ui.Id.root().child("bar")
+        let .Some(button) = scene.rect_of(bar.child("filters")) else { fail NotFound {} }
+        let .Some(next) = scene.rect_of(bar.child("next")) else { fail NotFound {} }
+        assert button.h == CONTROL_H_BAR && next.h == button.h
+        at.push(next.x)
+    }
+    assert at[0] == at[1]
+}
+
+@tag("gui_native")
+test "pr11a: the caret touches the last letter and a long text keeps its end in sight" {
+    let t = desktop_theme()?
+    for (text, room) in [("halo", 200.0f32), ("una búsqueda mucho más larga que su caja", 90.0), ("", 90.0)] {
+        let scene = kit_scene({ look, v => v.row("box", ui.Box { h: .Fixed(CONTROL_H_BAR) }) { v => typed_caret_line(mut v, t, look, "query", text, room) } })?
+        let line = ui.Id.root().child("bar").child("box").child("query")
+        let .Some(box) = scene.rect_of(line) else { fail NotFound {} }
+        let .Some(caret) = scene.rect_of(line.child("caret")) else { fail NotFound {} }
+        assert caret.w == CARET_W && caret.x + caret.w <= box.x + room + 0.1
+        if text.is_empty() {
+            assert caret.x == box.x
+            continue
+        }
+        let .Some(run) = scene.rect_of(line.child("text")) else { fail NotFound {} }
+        assert std.f32.abs(run.x + run.w - caret.x) <= 0.1 && run.h < CONTROL_H_BAR
+    }
+}
+
+@tag("gui_native")
+test "pr11a: the status line is there only while something runs and there is room for it" {
+    let t = desktop_theme()?
+    let busy = ActivityStrip { active: 1, queued: 3, progress: 0.42, label: "Actualizando metadatos de toda la biblioteca · 14/42" }
+    for (strip, room, shown) in [(busy.clone(), 148.0f32, true), (busy.clone(), 10.0, false), (ActivityStrip {}, 148.0, false)] {
+        let scene = kit_scene({ look, v => v.stack("bar", ui.Box { h: .Fixed(55.0) }) { v => status_chip(t, look, strip, room, mut v) } })?
+        let bar = ui.Id.root().child("bar").child("bar")
+        let chip = scene.rect_of(bar.child("status-place").child("status"))
+        assert chip.is_some() == shown
+        // Under the window's own buttons, which end at 32, and inside the bar.
+        if chip is .Some(box) { assert box.y >= 32.0 && box.y + box.h <= 53.0 && box.w <= room }
     }
 }
 
