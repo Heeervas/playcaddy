@@ -2,14 +2,14 @@
 
 **Fast, lightweight, local-first native Windows game launcher — an open-source Playnite & GOG Galaxy alternative without Electron or permanent Chromium.**
 
-[![Release v0.1.0](https://img.shields.io/badge/release-v0.1.0-crimson)](https://github.com/Heeervas/playcaddy/releases/tag/v0.1.0)
+[![Release v0.2.0](https://img.shields.io/badge/release-v0.2.0-crimson)](https://github.com/Heeervas/playcaddy/releases/tag/v0.2.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)]()
 [![Plugins Marketplace](https://img.shields.io/badge/plugins-playcaddy--plugins-emerald)](https://github.com/Heeervas/playcaddy-plugins)
 
 [Benchmarks](#verified-benchmarks-playcaddy-vs-playnite) · [Install (Humans)](#easy-install--humans-30-seconds) · [Install (AI Agents)](#easy-install--ai-agents-claude-code-codex-antigravity-pi-openclaw) · [Migrate from Playnite](#migrating-from-playnite-100-read-only) · [API Keys](docs/API-KEYS.md) · [Plugins Marketplace](https://github.com/Heeervas/playcaddy-plugins) · [Write a Plugin](docs/PLUGIN-AUTHORING.md) · [FAQ](#faq)
 
-Unify **Steam, Epic Games, GOG, Xbox / PC Game Pass, EA App, Amazon Games, itch.io, Riot, Rockstar, Meta Quest/Oculus, and emulated/local games** in one native **DirectX 12** desktop & instant `F11` Fullscreen interface backed by a single local **SQLite** database, declarative TOML themes, and **26 sandboxed out-of-process plugins**.
+Unify **Steam, Epic Games, GOG, Xbox / PC Game Pass, EA App, Amazon Games, Battle.net, Ubisoft Connect, itch.io, Riot, Rockstar, Meta Quest/Oculus, and emulated/local games** in one native **DirectX 12** desktop & instant `F11` Fullscreen interface backed by a single local **SQLite** database, declarative TOML themes, and **27 sandboxed out-of-process plugins**.
 
 Runs natively at **any monitor refresh rate** (60 Hz, 120 Hz, 144 Hz, 165 Hz, 240 Hz+, and VRR/FreeSync/G-Sync) with sub-2 ms CPU frame times, **~93 MiB RAM** on a 2,500+ game library, and **~12.5 MiB RAM** while you play.
 
@@ -63,7 +63,7 @@ Measured on Windows 11 (`2560×1440` on a `144 Hz` test monitor, RX 9070 XT stoc
 
 ## Easy Install — Humans (30 seconds)
 
-1. Download **`PlayCaddy-v0.1.0-win-x64.zip`** from [GitHub Releases](https://github.com/Heeervas/playcaddy/releases/tag/v0.1.0).
+1. Download **`PlayCaddy-v0.2.0-win-x64.zip`** from [GitHub Releases](https://github.com/Heeervas/playcaddy/releases/tag/v0.2.0).
 2. Extract anywhere (e.g., `C:\Tools\PlayCaddy` or `%LOCALAPPDATA%\Programs\PlayCaddy`) — 100% portable, no installer required.
 3. Run **`PlayCaddy.exe`**.
 4. Follow the built-in **3-step onboarding** in **Inicio**:
@@ -82,7 +82,7 @@ PlayCaddy is designed to be **agent-friendly out of the box**: verified release 
 ### 1. One-shot PowerShell install with SHA-256 verification (Windows x64)
 
 ```powershell
-$ver = "v0.1.0"
+$ver = "v0.2.0"
 $dest = "$env:LOCALAPPDATA\Programs\PlayCaddy"
 $base = "https://github.com/Heeervas/playcaddy/releases/download/$ver"
 New-Item -ItemType Directory -Force $dest | Out-Null
@@ -97,7 +97,7 @@ Expand-Archive -Path "$env:TEMP\PlayCaddy.zip" -DestinationPath $dest -Force
 
 ### 2. Copy-paste prompt for your AI coding agent
 
-> Install PlayCaddy `v0.1.0` from `https://github.com/Heeervas/playcaddy/releases/tag/v0.1.0` into `%LOCALAPPDATA%\Programs\PlayCaddy`, verify `SHA256SUMS.txt`, and if I have an existing Playnite installation, close Playnite cleanly (`Playnite.DesktopApp.exe --shutdown`) and run a **read-only** migration using `PlayCaddy.Import` + `PlayCaddy.exe --import-playnite-creds` (never modify Playnite's folder). Then walk me through the free API keys in `docs/API-KEYS.md` and register `PlayCaddy.Mcp` in my MCP config.
+> Install PlayCaddy `v0.2.0` from `https://github.com/Heeervas/playcaddy/releases/tag/v0.2.0` into `%LOCALAPPDATA%\Programs\PlayCaddy`, verify `SHA256SUMS.txt`, and if I have an existing Playnite installation, close Playnite cleanly (`Playnite.DesktopApp.exe --shutdown`) and run a **read-only** migration using `PlayCaddy.Import` + `PlayCaddy.exe --import-playnite-creds` (never modify Playnite's folder). Then walk me through the free API keys in `docs/API-KEYS.md` and register `PlayCaddy.Mcp` in my MCP config.
 
 ### 3. CLI & Deep-Link Automation Reference
 
@@ -146,19 +146,20 @@ Full step-by-step instructions: **[docs/API-KEYS.md](docs/API-KEYS.md)**.
 
 ## Plugins & Community Marketplace
 
-PlayCaddy ships with **26 first-party plugin packages** covering 13 stores, 6 metadata & artwork providers, achievements, deals, mods, save backups (`Ludusavi`), and `Sunshine` / Moonlight publishing.
+PlayCaddy ships with **27 first-party plugin packages** covering 13 stores, 6 metadata & artwork providers, achievements, deals, mods, save backups (`Ludusavi`), `Sunshine` / Moonlight publishing, and `Rubylight` Level 1 integration.
 
 - **One protocol, zero private hooks:** First-party and community plugins use the exact same JSON-RPC 2.0 protocol over stdio and auto-discover from `plugins/<slug>/plugin.toml`.
-- **Browse or submit plugins:** **[Heeervas/playcaddy-plugins](https://github.com/Heeervas/playcaddy-plugins)** — official marketplace with all 26 plugins, machine-readable `registry.json`, starter template, and automated PR validation.
+- **Browse or submit plugins:** **[Heeervas/playcaddy-plugins](https://github.com/Heeervas/playcaddy-plugins)** — official community marketplace with machine-readable `registry.json`, starter template, and automated PR validation.
 - **Write your own plugin (humans & AI agents):** **[docs/PLUGIN-AUTHORING.md](docs/PLUGIN-AUTHORING.md)** · [Plugin Protocol v1 Contract](docs/contracts/plugin-v1.md).
 
 ---
 
 ## Key Features
 
-- **Unified PC Game Library:** Desktop Views (Details, Cover Grid, Table) + instant `F11` Fullscreen over one native DirectX 12 renderer and SQLite/FTS5 search index.
+- **Unified PC Game Library:** Desktop Views (Details, Cover Grid, Table) with a unified left dock (`Explorador` & `Filtros`), top-bar Activity monitor, and instant `F11` Fullscreen over one native DirectX 12 renderer and SQLite/FTS5 search index (with Roman↔Arabic and `&`↔`and` fuzzy matching).
+- **Keyboard-First Power Controls:** Whole-view `Ctrl+A` selection, hold-`Ctrl` live shortcut cheat sheet, expanded `Ctrl+K` command palette, and editable artwork/metadata search with clickable near-match suggestions.
 - **Smart Discovery (`¿A qué jugamos?`):** Adaptive quick-round recommender with franchise cooldown, *Me interesan* saved shortlist, inline *Evitar* filters, *Por jugar* ordered queue, Library Stats, and Year-in-Review Wrapped.
-- **Console-Inspired Achievements & Personal Journal:** PlayStation-inspired achievement tiers with automatic post-game Steam refresh, *Mi partida* notes/acquisition log, and duplicate-copy grouping.
+- **Console-Inspired Achievements, Saves & Personal Journal:** PlayStation-inspired achievement tiers with automatic post-game Steam refresh, post-game `Ludusavi` save backup prompts & restore, *Mi partida* notes/acquisition log, and duplicate-copy grouping.
 - **Declarative TOML Themes + Theme Studio:** Live color/radius/surface customization with instant reset to base themes.
 - **Desktop Power Tools:** Native OBS Now-Playing text output, link cleaner/walkthrough links, and [Flow Launcher](flow-launcher-plugin/README.md) / Flux Launcher search integration.
 
