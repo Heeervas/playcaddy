@@ -62,7 +62,7 @@ Pass focus with `Spot { focus }`. Rows of the table show the ring while the libr
 
 ## Top bar
 
-Fifty-six points high, from left to right: brand, search, views, `Filtros`, explorer, `Añadir`, `Sincronizar`, activity bell.
+Fifty-six points high, from left to right: brand, search, views, `Añadir`, `Sincronizar`, activity bell. What opens a panel beside the rail is opened from the rail, never from here.
 
 Background work never opens anything and never takes focus. It shows in three places, and **none of them moves the layout**:
 
@@ -76,9 +76,18 @@ With nothing going on, only the bell and the usual hairline remain.
 
 ## Rail and left dock
 
-The rail is for places and for the app itself: five scopes at the top, then `Temas`, `Ajustes` and full screen at the bottom. Status does not belong there.
+The rail has ten icons. At the top, the lounge, the four scopes of the library, `Explorador` and `Filtros`; at the bottom, `Temas`, `Ajustes` and full screen. All ten fit in a window 560 points high. Keep `rail_actions`, `RAIL_TOP`, `RAIL_EXPLORER` and `RAIL_FILTERS` (`ui/renderer/cinema.blood`) in step.
 
-What opens beside it, the explorer today and the filters later, is a quiet editorial column: the page's own ground, one hairline at its edge, headings in the type scale, and no boxes inside boxes.
+Only a scope is a place. `rail_lit` lights `Explorador` and `Filtros` while their panel is open, and choosing in either never goes through `select_sidebar` (SP-04). `Filtros` also has a dot while something chosen narrows the library, with the panel open or closed. It is the only mark of state in the rail.
+
+Both panels open in **one dock** between the rail and the library, in the three views and never at the right:
+
+- **One at a time.** The filters take the Explorer's place without changing what he keeps in settings, so a docked Explorer is there again when they close.
+- **Beside or over.** The Explorer (280 points) stands beside the library from 1440. The filters (340) do so from 900, and from 1240 in Details, which also shows a list. Below that, the panel lies over the library from the rail's edge, and what it covers is shaded and closes it. The rail is never covered.
+- **One width.** `dock_width` decides it, the app keeps it in `PostersView.aside`, and every layout, wheel and menu reads that. In Details only the page gives way; the list of titles keeps its width.
+- **Keyboard.** Tab goes rail, open panel, games. Closing a panel gives the focus back to its icon in the rail, or to `Más` when the filters were opened from there.
+
+The panel is a quiet editorial column: one surface (`p.surface`), one hairline at its right edge, a title in `look.value` and a plain `icon_button` to close it. It does not slide in, and it has no boxes inside boxes. The filters keep one more hairline, above the buttons at their foot.
 
 ## Invariants
 

@@ -231,14 +231,23 @@ priv fn facets_clicked(mut live: Live, msg: playcaddy.renderer.RendererMsg) {
     if !(msg is .Explorer(_) | .Nav(_)) { live.explorer.focused = false }
 }
 
-/// Runs once the bar knows its buttons again, because an open panel leaves room for fewer.
+/// Back to the pill that names more stores when he came from it, else to the panel's icon in the rail. Runs once the bar
+/// knows its buttons again, because an open panel leaves room for fewer.
 priv fn facets_return(mut live: Live) {
     if !live.facets.returns { return }
     live.facets.returns = false
-    let buttons = playcaddy.renderer.toolbar_actions(live.state.chrome)
-    let home = buttons.find_index({ b => b == live.facets.opener }) ?? buttons.find_index({ b => b == .Filters }) ?? 0
-    let _ = live.desktop.nav.dispatch(.Focus(.Toolbar))
-    live.desktop.nav.toolbar_index = home
+    if live.facets.opener == .Posters(.More) && playcaddy.renderer.toolbar_actions(live.state.chrome).find_index({ b => b == .Posters(.More) }) is .Some(at) {
+        let _ = live.desktop.nav.dispatch(.Focus(.Toolbar))
+        live.desktop.nav.toolbar_index = at
+        return
+    }
+    let _ = live.desktop.nav.dispatch(.Focus(.Sidebar))
+    live.desktop.nav.sidebar_index = playcaddy.renderer.RAIL_FILTERS
+}
+
+/// Whether Tab walks into the open panel, which stands between the rail and the games.
+priv fn enters_dock(live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    key == .Tab && live.desktop.nav.zone == (if mods.shift { playcaddy.navigation.FocusZone.Grid } else { .Sidebar })
 }
 
 priv fn covers_library(live: Live) -> bool { playcaddy.renderer.panel_covers(live.state.chrome, live.state.last_viewport.width) }
@@ -403,21 +412,17 @@ priv fn facets_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bo
         }
         return true
     }
-    let zone = live.desktop.nav.zone
     if !live.facets.focused {
-        // The panel stands last, after the grid or its inspector.
-        let last = zone == .Details || (zone == .Grid && live.desktop.nav.layout.details_width <= 0.0)
-        if (key == .Tab && !mods.shift && last) || (key == .Tab && mods.shift && zone == .Toolbar) {
-            live.facets.focused = true
-            return true
-        }
-        return false
+        if !enters_dock(live, key, mods) { return false }
+        live.facets.focused = true
+        live.facets.reveal = true
+        return true
     }
     // Over the library there is nowhere else to go: Tab walks the panel.
     if key == .Tab && !covers_library(live) {
         live.facets.focused = false
         stop_typing(mut live)
-        let _ = live.desktop.nav.dispatch(.Focus(if mods.shift { .Grid } else { .Toolbar }))
+        let _ = live.desktop.nav.dispatch(.Focus(if mods.shift { .Sidebar } else { .Grid }))
         return true
     }
     let count = live.facets.acts.len()
@@ -517,12 +522,15 @@ priv fn show_cursor(mut live: Live) {
     live.state.chrome.facets.scroll = std.f32.max(0.0, scroll)
 }
 
+/// Where the rail ends. The layout counts a panel that stands beside the library as part of what is left of the games.
+priv fn rail_end(live: Live) -> f32 { live.state.nav.layout.sidebar_width - live.state.chrome.posters.aside }
+
 /// The wheel over the panel moves its rows. True when the pointer is there.
 priv fn facets_wheel(mut live: Live, forward: bool) -> bool {
     if !live.state.chrome.filters_open || live.state.chrome.page != .Library { return false }
-    let window = live.state.last_viewport.width
+    let left = rail_end(live)
     // On a narrow window the library behind the panel must not move either.
-    if live.pointer_x < window - playcaddy.renderer.facets_width(live.state.chrome, window) { return covers_library(live) }
+    if live.pointer_x < left || live.pointer_x >= left + playcaddy.renderer.facets_width(live.state.chrome, live.state.last_viewport.width) { return covers_library(live) }
     live.state.chrome.facets.scroll += if forward { 108.0f32 } else { -108.0 }
     clamp_scroll(mut live)
     live.state.frame.mark_dirty()
@@ -579,6 +587,21 @@ priv fn place_cursor(mut live: Live) {
     live.state.chrome.facets.scroll = top
 }
 
+/// One panel at a time: the filters take the Explorer's place. What he asked of it stays as it was kept, so nothing is
+/// written here.
+priv fn dock_taken(mut live: Live) {
+    live.state.chrome.explorer.open = false
+    live.explorer.focused = false
+    live.explorer.back = .None
+}
+
+/// The filters have gone. An Explorer he keeps beside the library is there again; over the games it never opens by itself.
+priv fn dock_freed(mut live: Live) {
+    if live.state.chrome.explorer.open || explorer_covers(live) || !live.settings.saved().explorer_open { return }
+    live.state.chrome.explorer.open = true
+    live.explorer.stale = true
+}
+
 /// Keeps rows, chips and focus in step with the shell. Runs before the layout is solved.
 priv fn facets_sync(mut live: Live) {
     // The search box lies under a panel that covers the library.
@@ -589,11 +612,13 @@ priv fn facets_sync(mut live: Live) {
         live.facets.returns = !open && live.facets.focused
         live.facets.focused = open
         live.facets.stale = true
-        if open { place_cursor(mut live) }
+        if open {
+            dock_taken(mut live)
+            place_cursor(mut live)
+        } else { dock_freed(mut live) }
     }
     if live.desktop.toolbar.search_focused || live.state.chrome.page != .Library { live.facets.focused = false }
     else if open && covers_library(live) { live.facets.focused = true }
-    live.state.chrome.posters.beside = !covers_library(live)
     // Without an index nothing counts the changes, and there is little to draw.
     if live.facets.stale || live.facets_seen != live.desktop.facets.revision || !live.state.chrome.facets.loaded {
         build_facets(mut live)
@@ -603,6 +628,7 @@ priv fn facets_sync(mut live: Live) {
         live.facets.reveal = false
         show_cursor(mut live)
     }
+    live.state.chrome.facets.preset = live.facets.active.is_some()
     live.state.chrome.facets.from_more = open && live.facets.opener == .Posters(.More)
     live.state.chrome.facets.typing = live.facets.typing != .Nothing
     live.state.chrome.facets.cursor = if live.facets.focused && (live.facets.keys || live.facets.typing != .Nothing) { .Some(live.facets.cursor) } else { .None }
@@ -628,7 +654,7 @@ priv struct ExplorerPanel {
     reveal: bool = false,
     /// Whether it lay over the library: it never opens by itself on top of the games.
     covered: bool = true,
-    /// Where the keyboard was when it opened.
+    /// Where the keyboard was when it opened: the zone, and which of its buttons in the rail or the top bar.
     back: Option<(playcaddy.navigation.FocusZone, u64)> = .None,
 }
 
@@ -658,19 +684,20 @@ priv fn explorer_keep(mut live: Live, open: bool, expanded: Vec<str>) {
     settings_quietly(mut live, playcaddy.settings.AppSettings { explorer_open: open, explorer_expanded_keys: expanded.clone(), ..saved })
 }
 
-priv fn explorer_covers(live: Live) -> bool { playcaddy.renderer.explorer_covers(live.state.chrome, live.state.last_viewport.width) }
+priv fn explorer_covers(live: Live) -> bool { playcaddy.renderer.explorer_covers(live.state.last_viewport.width) }
 
 priv fn explorer_open(mut live: Live) {
     if live.state.chrome.page != .Library { go(mut live, .Library) }
     let nav = live.desktop.nav
-    live.explorer.back = .Some((nav.zone, nav.toolbar_index))
+    live.explorer.back = .Some((nav.zone, if nav.zone == .Sidebar { nav.sidebar_index } else { nav.toolbar_index }))
     live.state.chrome.explorer.open = true
     live.explorer.focused = true
     live.explorer.stale = true
     live.explorer.reveal = true
     live.facets.focused = false
     stop_typing(mut live)
-    if explorer_covers(live) { close_facets(mut live) }
+    // One panel at a time.
+    close_facets(mut live)
     let expanded = live.settings.saved().explorer_expanded_keys.clone()
     explorer_keep(mut live, true, expanded)
 }
@@ -682,6 +709,7 @@ priv fn explorer_close(mut live: Live) {
     if live.explorer.focused && live.explorer.back is .Some((zone, at)) {
         let _ = live.desktop.nav.dispatch(.Focus(zone))
         if zone == .Toolbar { live.desktop.nav.toolbar_index = at }
+        if zone == .Sidebar { live.desktop.nav.sidebar_index = at }
     }
     live.explorer.focused = false
     live.explorer.back = .None
@@ -693,7 +721,8 @@ priv fn explorer_close(mut live: Live) {
 
 priv fn explorer_message(mut live: Live, msg: playcaddy.renderer.ExplorerMsg) {
     match msg {
-        .Toggle => if live.state.chrome.explorer.open { explorer_close(mut live) } else { explorer_open(mut live) },
+        // Left open in the library it is out of sight from the lounge: there he asks to see it, not to put it away.
+        .Toggle => if live.state.chrome.explorer.open && live.state.chrome.page == .Library { explorer_close(mut live) } else { explorer_open(mut live) },
         .Close => explorer_close(mut live),
         // Only the values: the view he is in, the store and what he searches stay.
         .Clear => {
@@ -726,8 +755,15 @@ priv fn explorer_press(mut live: Live, i: u64) {
 /// True when the tree used the key. Escape puts away what lies over the games, and gives the keyboard back when it stands
 /// beside them.
 priv fn explorer_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
-    if !live.state.chrome.explorer.open || !live.explorer.focused || live.state.chrome.page != .Library || live.desktop.overlay.is_some() || live.desktop.nav.activity_open
+    if !live.state.chrome.explorer.open || live.state.chrome.page != .Library || live.desktop.overlay.is_some() || live.desktop.nav.activity_open
         || live.desktop.toolbar.search_focused || mods.ctrl || mods.cmd || mods.opt || key is .F(_) { return false }
+    if !live.explorer.focused {
+        if !enters_dock(live, key, mods) { return false }
+        live.explorer.focused = true
+        live.explorer.keys = true
+        live.explorer.reveal = true
+        return true
+    }
     live.explorer.keys = true
     let covers = explorer_covers(live)
     if key == .Escape && covers {
@@ -770,7 +806,7 @@ priv fn explorer_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
 /// The wheel over the tree moves its lines. True when the pointer is there, or when it covers the games.
 priv fn explorer_wheel(mut live: Live, forward: bool) -> bool {
     if !live.state.chrome.explorer.open || live.state.chrome.page != .Library { return false }
-    let left = live.state.nav.layout.sidebar_width - live.state.chrome.posters.aside
+    let left = rail_end(live)
     if live.pointer_x < left || live.pointer_x >= left + playcaddy.renderer.EXPLORER { return explorer_covers(live) }
     let most = playcaddy.renderer.explorer_most(live.state.chrome, live.state.last_viewport.height)
     let step: f32 = playcaddy.renderer.EXPLORER_ROW * 3.0
@@ -786,14 +822,15 @@ priv fn explorer_wheel(mut live: Live, forward: bool) -> bool {
 priv fn explorer_sync(mut live: Live) {
     let covers = explorer_covers(live)
     if covers != live.explorer.covered {
-        // Room for it again: it comes back if he left it open. No room: it steps aside instead of covering the games.
+        // Room for it again: it comes back if he left it open and the filters have not taken its place. No room: it steps
+        // aside instead of covering the games.
         live.explorer.covered = covers
-        live.state.chrome.explorer.open = !covers && live.settings.saved().explorer_open
+        live.state.chrome.explorer.open = !covers && !live.state.chrome.filters_open && live.settings.saved().explorer_open
         live.explorer.focused = false
         live.explorer.stale = true
     }
     let open = live.state.chrome.explorer.open
-    live.state.chrome.posters.aside = if open && !covers && live.state.chrome.page == .Library { playcaddy.renderer.EXPLORER } else { 0.0 }
+    live.state.chrome.posters.aside = playcaddy.renderer.dock_width(live.state.chrome, live.state.last_viewport.width)
     if live.desktop.toolbar.search_focused || live.state.chrome.page != .Library || live.facets.focused { live.explorer.focused = false }
     if !open {
         if !live.explorer.nodes.is_empty() {
