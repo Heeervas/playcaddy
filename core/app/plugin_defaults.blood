@@ -300,18 +300,39 @@ pub fn record_worker_consent_digest(
 /// The initial restriction ends on revocation or an explicit grant for a replacement program.
 priv fn update_grants(mut db: playcaddy.db.Database, folder: str, value: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     let grants = std.json.decode<Vec<str>>(value) catch { _ => fail playcaddy.db.DbError.InvalidArgument { detail: "invalid worker consents" } }
-    if playcaddy.db.get_setting(mut db, WORKER_CONSENT_RECORDS)? is .Some(raw_recs) {
-        let records = std.json.decode<Vec<playcaddy.model.WorkerConsentRecord>>(raw_recs) catch {
+    let records: Vec<playcaddy.model.WorkerConsentRecord> = if playcaddy.db.get_setting(mut db, WORKER_CONSENT_RECORDS)? is .Some(raw_recs) {
+        std.json.decode<Vec<playcaddy.model.WorkerConsentRecord>>(raw_recs) catch {
             _ => fail playcaddy.db.DbError.InvalidArgument { detail: "corrupted worker_consent_records setting" }
         }
-        let before_len = records.len()
-        records.retain { r => grants.contains(r.plugin_id) }
-        if records.len() != before_len {
-            playcaddy.db.set_setting(mut db, WORKER_CONSENT_RECORDS, std.json.encode(records))?
+    } else { [] }
+    let records_changed = false
+    let before_len = records.len()
+    records.retain { r => grants.contains(r.plugin_id) }
+    if records.len() != before_len { records_changed = true }
+    let bundled_opt: Option<Vec<str>> = if playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)? is .Some(raw) {
+        .Some(std.json.decode<Vec<str>>(raw) catch { _ => fail playcaddy.db.DbError.InvalidArgument { detail: "invalid bundled worker list" } })
+    } else { .None }
+    // When the user explicitly trusts a worker not covered by bundled grants, bind consent to its on-disk SHA-256.
+    for id in grants {
+        if records.any({ r => r.plugin_id == id }) { continue }
+        if bundled_opt is .Some(bundled) && bundled.contains(id) { continue }
+        let dir = std.path.join(folder, id)
+        if (try manifest_at(dir)).ok() is .Some(m) && m.id == id && m.runtime == .TrustedWorker {
+            if entry_file_sha256(dir, m) is .Some(digest) {
+                records.push(playcaddy.model.WorkerConsentRecord {
+                    plugin_id: id.clone(),
+                    version: m.version.trim().clone(),
+                    entry_sha256: digest,
+                    granted_at: "",
+                })
+                records_changed = true
+            }
         }
     }
-    let .Some(raw) = playcaddy.db.get_setting(mut db, BUNDLED_WORKERS)? else { return }
-    let bundled = std.json.decode<Vec<str>>(raw) catch { _ => fail playcaddy.db.DbError.InvalidArgument { detail: "invalid bundled worker list" } }
+    if records_changed {
+        playcaddy.db.set_setting(mut db, WORKER_CONSENT_RECORDS, std.json.encode(records))?
+    }
+    let .Some(bundled) = bundled_opt else { return }
     let keep: Vec<str> = []
     for (id, _) in WORKERS {
         if !bundled.contains(id) || !grants.contains(id) { continue }
