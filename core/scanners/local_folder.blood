@@ -11,8 +11,13 @@ pub struct WatchedFolderConfig {
     pub max_depth: u64 = 4,
     /// Minimum score lead required between the #1 and #2 executables to auto-match cleanly.
     pub ambiguity_margin: i64 = 15,
-    /// Maximum directory entries inspected across the scan before truncating cleanly.
+    /// Take the only program of a folder as its game whatever its name. For a preview he looks at before adding
+    /// anything: `scan`, which nobody reviews, goes on asking for a name that matches.
+    pub lone_program: bool = false,
+    /// Maximum directory entries inspected inside each game folder. A huge game leaves the others untouched.
     pub max_entries: u64 = 5000,
+    /// Maximum directory entries inspected across the whole scan before truncating cleanly.
+    pub max_total_entries: u64 = 200_000,
     /// Maximum surviving `.exe` candidates retained per game folder.
     pub max_candidates_per_folder: u64 = 16,
     /// Maximum top-level result entries returned before emitting a truncation notice.
@@ -83,6 +88,8 @@ priv const SHALLOW_BIN_DIRS: [str; 11] = [
 priv const GENERIC_LAUNCHERS: [str; 5] = [
     "launcher", "start", "play", "bootstrap", "stub",
 ]
+
+priv const UNREADABLE: str = "No se pudo leer; el resto de la carpeta se ha revisado"
 
 priv fn matches_exclude(rules: Vec<str>, relative: str, folded_name: str) -> bool {
     let path = relative.lower()
@@ -225,9 +232,16 @@ priv fn score_name_match(folder_name: str, raw_stem: str, stripped_stem: str) ->
     if !folder_slug.is_empty() && (raw_slug == folder_slug || stem_slug == folder_slug) {
         return (60, .Some("coincide con el nombre de la carpeta"))
     }
-    let acronym = acronym_of(folder_tokens)
-    if acronym.len() >= 2 && (raw_slug == acronym || stem_slug == acronym) {
-        return (45, .Some("coincide con las iniciales de la carpeta"))
+    // The same title may be written with other numerals or accents: `Final Fantasy VII/FinalFantasy7.exe`.
+    let folder_form = playcaddy.model.title_form(folder_name)
+    let stem_form = playcaddy.model.title_form(stripped_stem).replace(" ", "")
+    if !stem_form.is_empty() && stem_form == folder_form.replace(" ", "") {
+        return (60, .Some("coincide con el nombre de la carpeta"))
+    }
+    for initials in [acronym_of(folder_tokens), playcaddy.model.form_initials(folder_form), playcaddy.model.form_initials(folder_form, true)] {
+        if initials.len() >= 2 && (raw_slug == initials || stem_slug == initials) {
+            return (45, .Some("coincide con las iniciales de la carpeta"))
+        }
     }
     if !folder_slug.is_empty() && !stem_slug.is_empty()
         && ((stem_slug.len() >= 4 && folder_slug.contains(stem_slug))
@@ -333,29 +347,49 @@ priv fn insert_bounded_candidate(
     true
 }
 
+priv struct FolderOutcome {
+    entry: FolderScanEntry,
+    visited: u64,
+    /// The folder has more entries than its share or than what is left of the scan.
+    truncated: bool = false,
+    /// What could not be read inside it, relative to the folder.
+    unreadable: Vec<str> = [],
+}
+
+/// Looks at most at `budget` entries, the nearest to the folder first: the executable is rarely the deepest.
 priv fn scan_game_folder(
     config: WatchedFolderConfig,
     game_dir: str,
     folder_name: str,
-    entries_visited: u64,
-    list: str -> Vec<std.sys.DirEntry> fails E,
-    stat: str -> std.sys.Stat fails E,
-) -> (FolderScanEntry, u64, bool) fails E {
+    budget: u64,
+    list: str -> Result<Vec<std.sys.DirEntry>, std.sys.IoError>,
+    stat: str -> Result<std.sys.Stat, std.sys.IoError>,
+) -> FolderOutcome {
     let pending: Vec<(str, u64)> = [("", 0)]
+    let next: u64 = 0
     let candidates: Vec<LocalExeCandidate> = []
+    let unreadable: Vec<str> = []
     let total_exes: u64 = 0
-    let visited = entries_visited
-    let entries_truncated = false
+    let visited: u64 = 0
+    let truncated = false
     let candidates_capped = false
 
-    while !entries_truncated && (try pending.pop()).ok() is .Some(item) {
-        let cur_rel = item.0
-        let depth = item.1
+    while !truncated && next < pending.len() {
+        let (cur_rel, depth) = pending[next].clone()
+        next += 1
         let cur_dir = std.path.join(game_dir, cur_rel)
-        if stat(cur_dir)?.kind != .Dir { continue }
-        for entry in list(cur_dir)? {
-            if visited >= config.max_entries {
-                entries_truncated = true
+        let .Ok(here) = stat(cur_dir) else {
+            unreadable.push(cur_rel)
+            continue
+        }
+        if here.kind != .Dir { continue }
+        let .Ok(entries) = list(cur_dir) else {
+            unreadable.push(cur_rel)
+            continue
+        }
+        for entry in entries {
+            if visited >= budget {
+                truncated = true
                 break
             }
             visited += 1
@@ -369,7 +403,10 @@ priv fn scan_game_folder(
                 }
             } else if entry.kind == .File && folded.ends_with(".exe") {
                 let full_path = std.path.join(cur_dir, entry.name)
-                let info = stat(full_path)?
+                let .Ok(info) = stat(full_path) else {
+                    if !is_excluded_exe(folded) { unreadable.push(rel) }
+                    continue
+                }
                 if info.kind != .File { continue }
                 total_exes += 1
                 if is_excluded_exe(folded) { continue }
@@ -392,60 +429,55 @@ priv fn scan_game_folder(
         }
     }
 
-    if entries_truncated {
-        return (
-            .Skipped {
-                folder: game_dir.clone(),
-                reason: "Escaneo truncado: se alcanzó el límite máximo de entradas (${config.max_entries})",
-            },
-            visited,
-            true,
-        )
-    }
-
     if candidates.is_empty() {
-        let reason = if total_exes == 0 {
+        let reason = if truncated {
+            "Escaneo truncado: la carpeta tiene demasiadas entradas y no apareció ningún ejecutable entre las $visited primeras"
+        } else if !unreadable.is_empty() {
+            "No se encontró ningún ejecutable (.exe) y hay partes que no se pudieron leer"
+        } else if total_exes == 0 {
             "No se encontró ningún ejecutable (.exe) en la carpeta"
         } else {
             "Solo se encontraron ejecutables auxiliares excluidos (instaladores, redistribuibles o reportes de fallos)"
         }
-        return (.Skipped { folder: game_dir.clone(), reason: reason.clone() }, visited, false)
+        return FolderOutcome { entry: .Skipped { folder: game_dir.clone(), reason: reason.clone() }, visited, truncated, unreadable }
     }
 
     candidates.sort_by(compare_candidates)
 
     let winner = candidates[0]
-    let matched_name = has_folder_name_match(folder_name, winner.file_name)
-    let clear_lead = candidates.len() == 1 || candidates[0].score - candidates[1].score >= config.ambiguity_margin
-    if matched_name && clear_lead && !candidates_capped {
-        return (
-            .Matched(playcaddy.model.ScannerProposal {
-                source_key: "local:${winner.path.lower()}",
-                name: folder_name.trim().clone(),
-                platform: config.platform.clone(),
-                emulator: "",
-                path: winner.path.clone(),
-                install_directory: game_dir.clone(),
-            }),
-            visited,
-            false,
-        )
-    }
-
-    (.Ambiguous { folder: game_dir.clone(), candidates }, visited, false)
+    let named = has_folder_name_match(folder_name, winner.file_name)
+    // A lone one only counts as such when the whole folder could be read.
+    let sure = if candidates.len() == 1 { named || (config.lone_program && unreadable.is_empty()) }
+        else { named && winner.score - candidates[1].score >= config.ambiguity_margin }
+    let entry: FolderScanEntry = if sure && !candidates_capped && !truncated {
+        .Matched(playcaddy.model.ScannerProposal {
+            source_key: "local:${winner.path.lower()}",
+            name: folder_name.trim().clone(),
+            platform: config.platform.clone(),
+            emulator: "",
+            path: winner.path.clone(),
+            install_directory: game_dir.clone(),
+        })
+    } else { .Ambiguous { folder: game_dir.clone(), candidates } }
+    FolderOutcome { entry, visited, truncated, unreadable }
 }
 
+/// Only a root that cannot be read stops the scan. Below it, what cannot be read is one `.Skipped` row of its own.
 priv fn walk_local_folder(
     config: WatchedFolderConfig,
-    list: str -> Vec<std.sys.DirEntry> fails E,
-    stat: str -> std.sys.Stat fails E,
-) -> Vec<FolderScanEntry> fails { E, ConfigError } {
+    list: str -> Result<Vec<std.sys.DirEntry>, std.sys.IoError>,
+    stat: str -> Result<std.sys.Stat, std.sys.IoError>,
+) -> Vec<FolderScanEntry> fails { std.sys.IoError, ConfigError } {
     if config.max_depth > 64 { fail .InvalidDepth }
-    if config.max_entries == 0 || config.max_candidates_per_folder == 0 || config.max_results == 0 {
+    if config.max_entries == 0 || config.max_total_entries == 0 || config.max_candidates_per_folder == 0 || config.max_results == 0 {
         fail .BadField
     }
     let root = normalized_root(config.root)?
-    let entries = list(root)?
+    let listed = list(root)
+    let entries = match move listed {
+        .Ok(rows) => rows,
+        .Err(why) => fail why,
+    }
     entries.sort_by { a, b =>
         let al = a.name.lower()
         let bl = b.name.lower()
@@ -455,10 +487,10 @@ priv fn walk_local_folder(
     let results: Vec<FolderScanEntry> = []
     let entries_visited: u64 = 0
     for entry in entries {
-        if entries_visited >= config.max_entries {
+        if entries_visited >= config.max_total_entries {
             results.push(.Skipped {
                 folder: root.clone(),
-                reason: "Escaneo truncado: se alcanzó el límite máximo de entradas (${config.max_entries})",
+                reason: "Escaneo truncado: se alcanzó el límite máximo de entradas (${config.max_total_entries})",
             })
             break
         }
@@ -466,47 +498,46 @@ priv fn walk_local_folder(
         let folded = entry.name.lower()
         if folded is "." | ".." || folded.contains("/") || folded.contains("\\") || folded.contains(":") { continue }
         if matches_exclude(config.exclude, entry.name, folded) { continue }
-        if entry.kind == .Dir {
-            if is_excluded_subdir(folded) { continue }
-            let game_dir = std.path.join(root, entry.name)
-            if stat(game_dir)?.kind != .Dir { continue }
-            if results.len() >= config.max_results {
-                results.push(.Skipped {
-                    folder: root.clone(),
-                    reason: "Escaneo truncado: se alcanzó el límite máximo de resultados (${config.max_results})",
-                })
-                break
+        let folder = entry.kind == .Dir && !is_excluded_subdir(folded)
+        let program = entry.kind == .File && folded.ends_with(".exe") && !is_excluded_exe(folded)
+        if !folder && !program { continue }
+        if results.len() >= config.max_results {
+            results.push(.Skipped {
+                folder: root.clone(),
+                reason: "Escaneo truncado: se alcanzó el límite máximo de resultados (${config.max_results})",
+            })
+            break
+        }
+        let path = std.path.join(root, entry.name)
+        let .Ok(info) = stat(path) else {
+            results.push(.Skipped { folder: path, reason: UNREADABLE.clone() })
+            continue
+        }
+        if folder {
+            if info.kind != .Dir { continue }
+            let left = config.max_total_entries - entries_visited
+            let found = scan_game_folder(config, path, entry.name, std.num.min(config.max_entries, left), list, stat)
+            entries_visited += found.visited
+            let whole = found.unreadable.contains("")
+            let doubtful = found.entry is .Ambiguous { .. }
+            results.push(if whole { .Skipped { folder: path.clone(), reason: UNREADABLE.clone() } } else { found.entry.clone() })
+            if found.truncated && doubtful {
+                results.push(.Skipped { folder: path.clone(), reason: "Escaneo truncado: la carpeta tiene más de ${found.visited} entradas y puede haber otros ejecutables" })
             }
-            let (outcome, next_visited, truncated) = scan_game_folder(
-                config,
-                game_dir,
-                entry.name,
-                entries_visited,
-                list,
-                stat,
-            )?
-            entries_visited = next_visited
-            results.push(outcome)
-            if truncated { break }
-        } else if entry.kind == .File && folded.ends_with(".exe") {
-            if is_excluded_exe(folded) { continue }
-            let full_path = std.path.join(root, entry.name)
-            if stat(full_path)?.kind != .File { continue }
+            if whole { continue }
+            for rel in found.unreadable {
+                if results.len() >= config.max_results { break }
+                results.push(.Skipped { folder: std.path.join(path, rel), reason: UNREADABLE.clone() })
+            }
+        } else if info.kind == .File {
             let title = entry.name[..entry.name.len() - 4].trim().clone()
             if title.is_empty() { continue }
-            if results.len() >= config.max_results {
-                results.push(.Skipped {
-                    folder: root.clone(),
-                    reason: "Escaneo truncado: se alcanzó el límite máximo de resultados (${config.max_results})",
-                })
-                break
-            }
             results.push(.Matched(playcaddy.model.ScannerProposal {
-                source_key: "local:${full_path.lower()}",
+                source_key: "local:${path.lower()}",
                 name: title,
                 platform: config.platform.clone(),
                 emulator: "",
-                path: full_path,
+                path,
                 install_directory: root.clone(),
             }))
         }
@@ -515,16 +546,14 @@ priv fn walk_local_folder(
 }
 
 /// Scans a watched local PC games root folder read-only without following symlinks.
-/// Returns `.Matched` for clear main executables, `.Ambiguous` when top candidates tie
-/// for user review, and `.Skipped` with an explicit read-only reason when no valid exe exists.
+/// Returns `.Matched` for clear main executables (with `lone_program`, also the only one of a folder), `.Ambiguous` when
+/// top candidates tie for user review, and `.Skipped` with an explicit read-only reason when no valid exe exists.
 pub fn scan_local_folder(config: WatchedFolderConfig) -> Vec<FolderScanEntry>
     needs { std.sys.Fs } fails { std.sys.IoError, ConfigError } {
-    walk_local_folder(
-        config,
-        { dir =>
-            if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.NotDir, dir) }
-            std.sys.Fs.list(dir)?
-        },
-        { path => std.sys.Fs.lstat(path)? },
-    )?
+    walk_local_folder(config, { dir => try list_folder(dir) }, { path => try std.sys.Fs.lstat(path) })?
+}
+
+priv fn list_folder(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.NotDir, dir) }
+    std.sys.Fs.list(dir)?
 }

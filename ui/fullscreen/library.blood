@@ -95,6 +95,8 @@ pub fn sort_field_label(field: playcaddy.model.SortField) -> str {
 pub struct FullscreenLibrary {
     pub games: Vec<FullscreenGame>,
     priv index_by_id: Map<i64, u64>,
+    /// Parallel to `games`.
+    priv titles: Vec<TitleForms>,
     /// Titles that are software, not games: they stay in the library but are never "continued".
     pub tools: Vec<i64> = [],
     /// Titles whose store can be asked to install them. No other uninstalled title has a main action.
@@ -103,12 +105,30 @@ pub struct FullscreenLibrary {
     pub playable: Set<i64> = [],
 }
 
+/// The titles of a game as a search reads them, prepared once so that typing does not spell the library again.
+@derive(Eq)
+priv struct TitleForms {
+    /// `title_form` of both names, where "VII" is 7, and its initials.
+    name: str, sorting: str, initials: str,
+    /// `title_fold` of both, for a numeral half written: "final fantasy v" is on its way to VII.
+    plain: str, plain_sorting: str,
+}
+
+priv fn title_forms(game: playcaddy.model.GameSummary) -> TitleForms {
+    let name = playcaddy.model.title_form(game.name)
+    let initials = playcaddy.model.form_initials(name)
+    TitleForms { name: move name, sorting: playcaddy.model.title_form(game.sorting_name), initials: move initials,
+        plain: playcaddy.model.title_fold(game.name), plain_sorting: playcaddy.model.title_fold(game.sorting_name) }
+}
+
 pub fn FullscreenLibrary.new(move games: Vec<FullscreenGame>) -> FullscreenLibrary {
     let idx: Map<i64, u64> = Map.new()
+    let titles: Vec<TitleForms> = Vec.with_capacity(games.len())
     for i in 0..games.len() {
         idx.insert(games[i].summary.id, i)
+        titles.push(title_forms(games[i].summary))
     }
-    FullscreenLibrary { games: move games, index_by_id: move idx }
+    FullscreenLibrary { games: move games, index_by_id: move idx, titles: move titles }
 }
 
 pub fn FullscreenLibrary.find_index(lib: FullscreenLibrary, game_id: i64) -> Option<u64> {
@@ -136,12 +156,15 @@ pub fn FullscreenLibrary.find(lib: FullscreenLibrary, game_id: i64) -> Option<Fu
 
 pub fn FullscreenLibrary.upsert(mut lib: FullscreenLibrary, move game: FullscreenGame) {
     let gid = game.summary.id
+    let forms = title_forms(game.summary)
     if lib.find_index(gid) is .Some(i) {
+        lib.titles[i] = move forms
         lib.games[i] = move game
         lib.index_by_id.insert(gid, i)
         return
     }
     let next_idx = lib.games.len()
+    lib.titles.push(move forms)
     lib.games.push(move game)
     lib.index_by_id.insert(gid, next_idx)
 }
@@ -172,12 +195,57 @@ pub fn FullscreenLibrary.available_sources(lib: FullscreenLibrary) -> Vec<str> {
     out
 }
 
+/// What he typed, prepared once for the whole library.
+priv struct TitleQuery {
+    /// Lower case, for the name of a store and for queries of signs alone.
+    raw: str,
+    words: Vec<str>,
+    plain: Vec<str>,
+    /// The words together: `spiderman`, `gta5`.
+    joined: str,
+}
+
+priv fn title_query(text: str) -> TitleQuery {
+    let words = playcaddy.model.form_words(playcaddy.model.title_form(text))
+    let joined = std.text.join(words, "")
+    TitleQuery { raw: ascii_lower(text.trim()), words: move words, plain: playcaddy.model.form_words(playcaddy.model.title_fold(text)), joined: move joined }
+}
+
+/// Every word starts a word of a title, in any spelling: what a Desktop search looks for first.
+priv fn TitleQuery.names(q: TitleQuery, t: TitleForms) -> bool {
+    playcaddy.model.form_matches(t.name, q.words) || playcaddy.model.form_matches(t.sorting, q.words)
+        || playcaddy.model.form_matches(t.plain, q.plain) || playcaddy.model.form_matches(t.plain_sorting, q.plain)
+}
+
+/// A title he shortened: its initials, its words run together, or letters from the middle of one.
+priv fn TitleQuery.hints(q: TitleQuery, t: TitleForms) -> bool {
+    if q.joined.len() < 2 { return false }
+    t.initials.starts_with(q.joined) || holds_joined(t.name, q.joined) || holds_joined(t.sorting, q.joined)
+}
+
+/// Whether `title` has all the letters of `joined` in a row once its spaces are gone.
+priv fn holds_joined(title: str, joined: str) -> bool {
+    for from in 0..title.len() {
+        let at = from
+        let seen: u64 = 0
+        while at < title.len() && seen < joined.len() && (title.byte(at) == joined.byte(seen) || (seen > 0 && title.byte(at) == ' ')) {
+            if title.byte(at) != ' ' { seen += 1 }
+            at += 1
+        }
+        if seen == joined.len() { return true }
+    }
+    false
+}
+
 /// Queries visible (non-hidden) games matching `filter`, ordered by `(sort_by, sort_dir)`
 /// using O(n log n) lightweight index merge-sort (zero `FullscreenGame` deep clones).
+///
+/// As on the Desktop, a search looks for the words of a title and only when no game has them for shorter ways to write it.
 pub fn FullscreenLibrary.query(lib: FullscreenLibrary, filter: FullscreenFilter) -> Vec<i64> {
-    let q = ascii_lower(filter.query.trim())
+    let q = title_query(filter.query)
     let src_wanted = ascii_lower(filter.source_plugin.trim())
     let indices: Vec<u64> = []
+    let hinted: Vec<u64> = []
 
     for i in 0..lib.games.len() {
         let s = lib.games[i].summary
@@ -196,17 +264,14 @@ pub fn FullscreenLibrary.query(lib: FullscreenLibrary, filter: FullscreenFilter)
         if !src_wanted.is_empty() && ascii_lower(s.primary_source.trim()) != src_wanted {
             continue
         }
-        if !q.is_empty() {
-            let name_l = ascii_lower(s.name)
-            let sort_l = ascii_lower(s.sorting_name)
-            let src_l = ascii_lower(s.primary_source)
-            if !name_l.contains(q) && !sort_l.contains(q) && !src_l.contains(q) {
-                continue
-            }
+        if q.raw.is_empty() || q.names(lib.titles[i]) || ascii_lower(s.primary_source).contains(q.raw) {
+            indices.push(i)
+        } else if q.hints(lib.titles[i]) || (q.words.is_empty() && s.name.contains(q.raw)) {
+            hinted.push(i)
         }
-        indices.push(i)
     }
 
+    if indices.is_empty() { indices = move hinted }
     sort_game_indices(lib.games, mut indices, filter.sort_by, filter.sort_dir)
     let ids: Vec<i64> = Vec.with_capacity(indices.len())
     for idx in indices {
