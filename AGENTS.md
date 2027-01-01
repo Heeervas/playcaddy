@@ -14,7 +14,7 @@ Read order on entry:
 2. `STATE.md` (current snapshot: authority, active wave, blockers, latest evidence)
 3. `.agents/validation.md` (sole executable validation & performance gate command owner)
 4. Active task record, when present: `tasks/<task-id>/task.md` (sole plan, checkpoint, and evidence owner). `tasks/` is local-only, gitignored and held by the task owner. Keep public instructions and tests independent of it.
-5. Contracts: `docs/contracts/{plugin,theme,import,flow}-v1.md`
+5. Contracts: `docs/contracts/{plugin,theme,import,flow,updater}-v1.md`
 6. Spotted patterns / lessons: [docs/SPOTTED-PATTERNS.md](docs/SPOTTED-PATTERNS.md) (read before planning, building, or reviewing; add new repeatable anti-patterns with fix commits; global preferences live in `samsk` outside this repo)
 
 ## Non-Negotiable Engineering Invariants
@@ -32,3 +32,8 @@ Read order on entry:
 - Swarming WIP cap: max 4 concurrent disjoint writers (5 for fully independent `/plugins/<slug>/` packages), each in its own worktree. Coordinator owns root manifests, contracts, and serialized integration.
 - **Landing queue (`wheelsdown`):** Land ALL parallel worktree branches onto `main` via `wheelsdown land <branch> --json` (never merge or reset `main` by hand; commit on the branch first; use `--check --json` for pre-review evidence).
 - Git author/committer: `eve-ai-dev <eve.ai.ahh@gmail.com>`. Never push or create remotes without explicit authorization.
+
+## Release & Auto-Update Cadence
+- **Cut both `Estable` and `Desarrollo` releases regularly:** Publish periodic GitHub releases on **Estable** (`vMAJOR.MINOR.PATCH`) and **Desarrollo** (`main-YYYYMMDD-<sha>` prereleases per [docs/contracts/updater-v1.md](docs/contracts/updater-v1.md)) as meaningful batches land on `main` — do not leave either channel stale even with a single user.
+- **Keep the real in-app updater working end-to-end:** Even for one user, the full Windows in-app update experience must work reliably: passive non-intrusive check & notification when a newer release exists (*"hay actualización nueva"* — never a modal popup or focus steal), verified SHA-256 download, and atomic restart-apply (`ReplaceFileW` + rollback).
+- **Release gate:** Bump `APP_VERSION` in `core/app/main.blood`, verify `PlayCaddy.exe --version`, pass `scripts/win-e2e-smoke.ps1` + `scripts/win-pack-share.ps1`, and publish `PlayCaddy-<tag>-win-x64.zip`, standalone `PlayCaddy.exe`, and `SHA256SUMS.txt` matching `updater-v1.md`.
