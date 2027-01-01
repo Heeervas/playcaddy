@@ -129,12 +129,34 @@ priv fn folded(text: str) -> str {
     out.trim()
 }
 
+priv const ROMAN: [str; 20] = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x",
+    "xi", "xii", "xiii", "xiv", "xv", "xvi", "xvii", "xviii", "xix", "xx"]
+
+// A folded title with Roman numerals as figures: "gta v" and "gta 5" are one. The first word may be
+// a pronoun or a name ("I Am Alive", "V Rising"), so it stays. Same rule as Core's `title_form`.
+priv fn numbered(text: str) -> str {
+    let words = text.split_whitespace()
+    for i in 1..words.len() {
+        if ROMAN.find_index({ r => r == words[i] }) is .Some(at) { words[i] = "${at + 1}" }
+    }
+    std.text.join(words, " ")
+}
+
+// One spelling of what was typed.
+priv struct Spelling { text: str = "", terms: Vec<str> = [], joined: str = "" }
+
+priv fn spelling(text: str) -> Spelling {
+    let terms = text.split_whitespace()
+    Spelling { text: text.clone(), joined: std.text.join(terms, ""), terms }
+}
+
 priv struct Query {
     favorites: bool = false,
     installed: bool = false,
     verb: str = "launch",
     text: str = "",
     terms: Vec<str> = [],
+    forms: Vec<Spelling> = [],
 }
 
 priv fn parse_query(search: str) -> Query {
@@ -151,6 +173,7 @@ priv fn parse_query(search: str) -> Query {
     }
     q.text = folded(std.text.join(words, " "))
     q.terms = q.text.split_whitespace()
+    q.forms = [spelling(q.text), spelling(numbered(q.text))]
     q
 }
 
@@ -167,18 +190,50 @@ priv fn subsequence(needle: str, title: str) -> bool {
     false
 }
 
+// The better of both spellings: as written, and with every numeral as a figure.
 priv fn rank(q: Query, title: str) -> u64 {
     if q.text.is_empty() { return 100 }
     let key = folded(title)
+    let best = rank_form(q.forms[0], key)
+    let figures = numbered(key)
+    if best == 600 || (figures == key && q.forms[1].text == q.text) { return best }
+    std.num.max(best, rank_form(q.forms[1], figures))
+}
+
+priv fn rank_form(q: Spelling, key: str) -> u64 {
     if key == q.text { return 600 }
     if key.starts_with(q.text) { return 500 }
     let words = key.words_views()
     if q.terms.all({ term => words.any { word => word.starts_with(term) } }) { return 400 }
-    if q.terms.len() != 1 { return 0 }
-    let initials = ""
-    for word in words { initials.push_char(std.text.decode_char(word, 0).c) }
-    if initials.starts_with(q.text) { return 300 }
-    if subsequence(q.text, key) { 200 } else { 0 }
+    // Initials may be typed apart, with the number whole and written either way: "gta v", "gtav", "ff 7".
+    let close = false
+    for roman in [false, true] {
+        let short = initials(words.view_of(), roman)
+        if short == q.joined { return 320 }
+        close = close || short.starts_with(q.joined)
+    }
+    if close { return 300 }
+    if q.terms.len() == 1 && subsequence(q.text, key) { 200 } else { 0 }
+}
+
+priv fn initials(words: [view str], roman: bool) -> str {
+    let out = ""
+    for i in 0..words.len {
+        let word = words[i]
+        if is_number(word) {
+            let n = if roman { std.num.parse_u64(word) ?? 0 } else { 0 }
+            if n >= 1 && n <= 20 { out.push(ROMAN[n - 1]) } else { out.push(word) }
+        } else if i > 0 && ROMAN.any({ r => r == word }) { out.push(word) }
+        else { out.push_char(std.text.decode_char(word, 0).c) }
+    }
+    out
+}
+
+priv fn is_number(word: str) -> bool {
+    for i in 0..word.len() {
+        if word.byte(i) < '0' || word.byte(i) > '9' { return false }
+    }
+    !word.is_empty()
 }
 
 @derive(std.Json)
@@ -411,6 +466,22 @@ test "ranking prefers title then prefix then initials then subsequence, bounded 
     games.push(Game { id: 21, name: "Alias", sorting_name: "GTA" })
     let rows = search(games, q)
     assert rows.len() == 16 && rows[0].Title == "Alias" && rows[1].Title == "Agatha 1"
+}
+
+test "initials and numerals find a title however they are written" {
+    for text in ["gta v", "gta 5", "gta5", "gtav", "GTA V", "grand theft auto 5", "grand theft auto v"] {
+        assert rank(parse_query(text), "Grand Theft Auto V") >= 300 && rank(parse_query(text), "Grand Theft Auto 5") >= 300
+    }
+    for text in ["ff7", "ff 7", "ff vii", "ffvii", "final fantasy 7"] { assert rank(parse_query(text), "Final Fantasy VII") > 0 }
+    for (text, title) in [("gta 5", "Grand Theft Auto: San Andreas"), ("gta 5", "Grand Theft Auto IV"), ("ff7", "Final Fantasy VIII"), ("ff 7", "Final Fight"), ("grd th", "Grand Theft")] {
+        assert rank(parse_query(text), title) == 0
+    }
+    // The whole initials come before the start of longer ones.
+    assert rank(parse_query("ffv"), "Final Fantasy V") > rank(parse_query("ffv"), "Final Fantasy VII")
+    assert rank(parse_query("gta v"), "Grand Theft Auto V") > rank(parse_query("gta v"), "Grand Theft Auto: Vice City")
+    let rows = search([Game { id: 1, name: "Grand Theft Auto: Vice City" }, Game { id: 2, name: "Grand Theft Auto V" }, Game { id: 3, name: "Final Fantasy VII" }], parse_query("gta 5"))
+    assert rows.len() == 1 && rows[0].Title == "Grand Theft Auto V"
+    assert numbered("i am alive ii") == "i am alive 2" && numbered("v rising") == "v rising" && numbered("quest xxi") == "quest xxi"
 }
 
 test "Executable_V2 query over stdio reads the projection and returns an actionable row" {

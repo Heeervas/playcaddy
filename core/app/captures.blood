@@ -21,13 +21,16 @@ priv struct CaptureLimits {
     budget_ns: u64 = 1_500_000_000,
 }
 
-/// What says that a capture is of this game: its number in Steam, or its whole name when no other game shares it.
+/// What says that a capture is of this game: its number in Steam, or its whole name when no other game shares it. His
+/// copies of it in other stores, grouped as one, are not another game.
 priv struct CaptureScope {
     game: i64 = 0,
     /// When looking for them began: reading the library counts too. Zero for now.
     since: u64 = 0,
     appid: str = "",
     title: str = "",
+    /// The title without its edition, when no other game is left with the same.
+    base: str = "",
     steam: Vec<str> = [],
     videos: Vec<str> = [],
 }
@@ -73,16 +76,27 @@ priv fn capture_scope(app: AppRuntime, game_id: i64) -> CaptureScope needs { std
         if playcaddy.components.store_banner_label(row.vals[0].as_str() ?? "") == "Steam" && digits(id, 20) { scope.appid = id }
     }
     // Another game of the same name: the name alone does not say which one it was. Not all of them looked at? Then it
-    // is not known to be the only one either.
-    let games = db.query_params("SELECT name FROM games WHERE id<>?", [.Int(game_id)]) catch { _ => fail AppError.Database }
+    // is not known to be the only one either. Copies count as this game only when they are grouped with it: two games
+    // may share a name and even a year.
+    let games = db.query_params("""
+        SELECT name FROM games WHERE id<>? AND id NOT IN (SELECT game_id FROM duplicate_members
+            WHERE group_id IN (SELECT group_id FROM duplicate_members WHERE game_id=?))
+        """, [.Int(game_id), .Int(game_id)]) catch { _ => fail AppError.Database }
+    let base = capture_base(title)
     let only = true
+    let only_base = true
     for row in games.rows {
-        if std.perf.now_ns() >= scope.since + limits.budget_ns || capture_title(row.vals[0].as_str() ?? "") == title {
+        let other = capture_title(row.vals[0].as_str() ?? "")
+        if std.perf.now_ns() >= scope.since + limits.budget_ns || other == title {
             only = false
             break
         }
+        if only_base && capture_base(other) == base { only_base = false }
     }
-    if only { scope.title = title }
+    if only {
+        scope.title = title
+        if only_base { scope.base = base }
+    }
     let places = db.query("SELECT DISTINCT install_directory FROM games WHERE install_directory LIKE '%steamapps%' LIMIT 4000") catch { _ => fail AppError.Database }
     scope.steam = steam_homes(app.root, [(row.vals[0].as_str() ?? "").clone() for row in places.rows])
     if user_home(app.root) is .Some(home) { scope.videos = [std.path.join(home, "Videos")] }
@@ -122,17 +136,17 @@ priv fn find_captures(scope: CaptureScope, limits: CaptureLimits) -> CaptureWalk
             let users = std.path.join(home, "userdata")
             for user in capture_folders(mut walk, users) {
                 if !digits(user, 20) { continue }
-                walk_captures(mut walk, std.path.join(users, "$user/760/remote/${scope.appid}/screenshots"), "", 0)
+                walk_captures(mut walk, std.path.join(users, "$user/760/remote/${scope.appid}/screenshots"), "", "", 0)
             }
         }
     }
     if !scope.title.is_empty() {
         for videos in scope.videos {
             // Game Bar keeps those of every game together.
-            walk_captures(mut walk, std.path.join(videos, "Captures"), scope.title, 0)
+            walk_captures(mut walk, std.path.join(videos, "Captures"), scope.title, scope.base, 0)
             for place in [videos.clone(), std.path.join(videos, "NVIDIA"), std.path.join(videos, "Radeon ReLive")] {
                 for folder in capture_folders(mut walk, place) {
-                    if capture_title(folder) == scope.title && folder != "Captures" { walk_captures(mut walk, std.path.join(place, folder), scope.title, limits.depth) }
+                    if folder != "Captures" && says_title(capture_title(folder), scope.title, scope.base) { walk_captures(mut walk, std.path.join(place, folder), scope.title, scope.base, limits.depth) }
                 }
             }
         }
@@ -163,7 +177,7 @@ priv fn capture_folders(mut w: CaptureWalk, dir: str) -> Vec<str> needs { std.sy
 }
 
 /// `title` is what each file has to say before its date; empty where the folder is of this game only.
-priv fn walk_captures(mut w: CaptureWalk, dir: str, title: str, depth: u64) needs { std.sys.Fs } {
+priv fn walk_captures(mut w: CaptureWalk, dir: str, title: str, base: str, depth: u64) needs { std.sys.Fs } {
     if w.spent() || !safe_game_directory(dir) { return }
     let below: Vec<str> = []
     for entry in std.sys.Fs.list(dir) ?? [] {
@@ -175,14 +189,14 @@ priv fn walk_captures(mut w: CaptureWalk, dir: str, title: str, depth: u64) need
         }
         if entry.kind != .File { continue }
         let .Some(kind) = capture_kind(entry.name) else { continue }
-        if !title.is_empty() && !names_capture(entry.name, title) { continue }
+        if !title.is_empty() && !names_capture(entry.name, title, base) { continue }
         let path = std.path.join(dir, entry.name)
         let .Ok(info) = (try std.sys.Fs.lstat(path)) else { continue }
         if info.kind != .File || info.len == 0 { continue }
         w.items.push(playcaddy.model.CaptureItem { id: "", game_id: w.game, path, kind, byte_size: info.len, modified_ns: info.modified.ns,
             captured_at: std.time.format_rfc3339(std.time.Timestamp { ns: info.modified.ns }), width: 0, height: 0 })
     }
-    for folder in below { walk_captures(mut w, folder, title, depth - 1) }
+    for folder in below { walk_captures(mut w, folder, title, base, depth - 1) }
 }
 
 priv fn capture_kind(name: str) -> Option<playcaddy.model.CaptureMediaKind> {
@@ -191,32 +205,43 @@ priv fn capture_kind(name: str) -> Option<playcaddy.model.CaptureMediaKind> {
     if small.ends_with(".mp4") || small.ends_with(".mkv") { .Some(.Clip) } else { .None }
 }
 
-/// A name as the capture programs write it: Windows has no `:` or `?`, and none of them keeps a trade mark.
+/// A name as the capture programs write it: Windows has no `:` or `?`, and none of them keeps a trade mark. Some lose
+/// the accents. An apostrophe is a gap, for those that write another sign in its place.
 priv fn capture_title(name: str) -> str {
     let out = ""
     let gap = false
-    for c in std.text.lower(name).chars() {
-        if c is '™' | '®' | '©' { continue }
-        if !std.text.is_alphanumeric(c) {
+    for c in name.chars() {
+        let letter: std.text.Char = if c is '\'' | '’' | '‘' { ' ' } else { playcaddy.model.plain_letter(c) ?? continue }
+        if !std.text.is_alphanumeric(letter) {
             gap = !out.is_empty()
             continue
         }
         if gap { out.push(" ") }
         gap = false
-        out.push_char(c)
+        out.push_char(letter)
     }
     out
 }
 
+/// `title`, from `capture_title`, without an edition that leaves no doubt of being one.
+priv fn capture_base(title: str) -> str {
+    edition_parts(title.replace(" director s cut", " directors cut"), true).0
+}
+
+/// Whether a file or a folder says this game: its title, or the same one in another edition while that is no other game.
+priv fn says_title(said: str, title: str, base: str) -> bool {
+    said == title || (!base.is_empty() && capture_base(said) == base)
+}
+
 /// "Nova 12_31_2025 4_05_06 PM.png", "Nova 2025.12.31 - 16.05.06.07.DVR.mp4", "Nova Screenshot 2025.12.31 - 16.05.png".
-priv fn names_capture(file: str, title: str) -> bool {
+priv fn names_capture(file: str, title: str, base: str = "") -> bool {
     let end = file.len()
     for i in 0..file.len() { if file.byte(i) == '.' { end = i } }
     for i in 1..end {
         if !(file.byte(i - 1) is ' ' | '_' | '-') || file.byte(i) < '0' || file.byte(i) > '9' { continue }
         if !capture_stamp(file[i..end].clone()) { continue }
         let said = capture_title(file[..i].clone())
-        return said == title || said == "$title screenshot"
+        return says_title(said, title, base) || (said.ends_with(" screenshot") && says_title(said[..said.len() - " screenshot".len()].clone(), title, base))
     }
     false
 }

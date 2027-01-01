@@ -31,7 +31,7 @@ test "local_folder excludes uninstallers, crash handlers, redistributables, upda
     fs.write("games/OnlyJunk/vcredist_x64.exe", filled_bytes(4096))?
 
     let config = WatchedFolderConfig { root: "games" }
-    let results = walk_local_folder(config, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    let results = walk_local_folder(config, { d => try fs.list(d) }, { p => try fs.stat(p) })?
     assert results.len() == 3
 
     assert results[0] is .Skipped { folder, reason } && folder == "games/EmptyFolder" && reason.contains(".exe")
@@ -55,7 +55,7 @@ test "local_folder prefers Unreal Binaries/Win64 Shipping binary over tiny root 
     fs.write("games/StarRift/Engine/Extras/Redist/en-us/UE4PrereqSetup_x64.exe", filled_bytes(4096))?
 
     let config = WatchedFolderConfig { root: "games", max_depth: 4 }
-    let results = walk_local_folder(config, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    let results = walk_local_folder(config, { d => try fs.list(d) }, { p => try fs.stat(p) })?
     assert results.len() == 1
     assert results[0] is .Matched(game)
         && game.name == "StarRift"
@@ -74,7 +74,7 @@ test "local_folder emits Ambiguous when multiple top executables tie for user re
     fs.write("games/ArcadePack/Beta.exe", filled_bytes(8192))?
 
     let config = WatchedFolderConfig { root: "games" }
-    let results = walk_local_folder(config, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    let results = walk_local_folder(config, { d => try fs.list(d) }, { p => try fs.stat(p) })?
     assert results.len() == 2
 
     assert results[0] is .Ambiguous { folder, candidates }
@@ -107,7 +107,7 @@ test "local_folder respects acronym match, custom excludes, depth bounds and nev
         exclude: ["*helper*"],
         max_depth: 1,
     }
-    let results = walk_local_folder(config, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    let results = walk_local_folder(config, { d => try fs.list(d) }, { p => try fs.stat(p) })?
     // LinkedGame symlink is ignored; DeepGame exe is deeper than max_depth=1 -> Skipped
     assert results.len() == 3
     assert results[0] is .Matched(bg3) && bg3.name == "Baldur's Gate 3" && bg3.path == "games/Baldur's Gate 3/bin/bg3_dx11.exe"
@@ -174,12 +174,12 @@ test "local_folder size tie-breaker separates large main binaries from tiny stub
     fs.make_dir_all("games")?
     fs.write("games/PortableGame.exe", filled_bytes(4096))?
     fs.write("games/setup.exe", filled_bytes(4096))?
-    let results = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    let results = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => try fs.list(d) }, { p => try fs.stat(p) })?
     assert results.len() == 1
     assert results[0] is .Matched(g) && g.name == "PortableGame" && g.path == "games/PortableGame.exe" && g.install_directory == "games"
 }
 
-test "local_folder sends a lone unrelated exe with zero folder-name match to Ambiguous" {
+test "local_folder matches the only program of a folder whatever its name" {
     let fs = std.r#test.MemFs.new()
     fs.make_dir_all("games/CyberQuest")?
     fs.write("games/CyberQuest/CrashReportClient.exe", filled_bytes(4096))?
@@ -191,16 +191,56 @@ test "local_folder sends a lone unrelated exe with zero folder-name match to Amb
     fs.write("games/CyberQuest/remove.exe", filled_bytes(4096))?
     fs.write("games/CyberQuest/random_binary.exe", filled_bytes(32_768))?
 
-    let results = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => fs.list(d)? }, { p => fs.stat(p)? })?
+    let results = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => try fs.list(d) }, { p => try fs.stat(p) })?
     assert results.len() == 1
-    assert results[0] is .Ambiguous { folder, candidates }
-        && folder == "games/CyberQuest"
-        && candidates.len() == 1
-        && candidates[0].file_name == "random_binary.exe"
+    assert results[0] is .Matched(game) && game.name == "CyberQuest" && game.path == "games/CyberQuest/random_binary.exe"
+
+    // A second program he could mean brings the doubt back.
+    fs.write("games/CyberQuest/other.exe", filled_bytes(32_768))?
+    let two = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => try fs.list(d) }, { p => try fs.stat(p) })?
+    assert two.len() == 1 && two[0] is .Ambiguous { candidates, .. } && candidates.len() == 2
 }
 
-test "local_folder enforces max_entries, max_candidates_per_folder and max_results caps cleanly" {
-    // 1. max_entries cap truncates oversized folder cleanly as .Skipped and stops traversal
+test "local_folder reads numerals and accents alike in a folder and in its program" {
+    for (folder, file) in [("Grand Theft Auto V", "GTA5"), ("Grand Theft Auto V", "gtav"), ("Grand Theft Auto 5", "GTAV"), ("Final Fantasy VII", "ff7"),
+        ("Final Fantasy VII", "FinalFantasy7-Win64-Shipping"), ("Pokémon Uranium", "PokemonUranium")] {
+        assert has_folder_name_match(folder, "$file.exe") && score_candidate(folder, "$file.exe", "$file.exe", 0, 1).0 >= 65
+    }
+    assert !has_folder_name_match("Grand Theft Auto V", "GTA4.exe")
+    let fs = std.r#test.MemFs.new()
+    fs.make_dir_all("games/Grand Theft Auto V")?
+    for name in ["GTA5.exe", "PlayGTAV.exe", "helper.exe"] { fs.write("games/Grand Theft Auto V/$name", filled_bytes(64))? }
+    let results = walk_local_folder(WatchedFolderConfig { root: "games" }, { d => try fs.list(d) }, { p => try fs.stat(p) })?
+    assert results.len() == 1 && results[0] is .Matched(game) && game.path == "games/Grand Theft Auto V/GTA5.exe"
+}
+
+test "local_folder skips alone what it cannot read" {
+    let fs = std.r#test.MemFs.new()
+    for dir in ["Alpha/locked", "Beta/locked", "Gamma", "Locked", "Zeta"] { fs.make_dir_all("games/$dir")? }
+    for path in ["Alpha/Alpha.exe", "Beta/thing.exe", "Zeta/Zeta.exe", "Locked/Locked.exe"] { fs.write("games/$path", filled_bytes(64))? }
+    let results = walk_local_folder(WatchedFolderConfig { root: "games" },
+        { d =>
+            if d.lower().ends_with("locked") { .Err(std.sys.io(.Denied, d)) } else { try fs.list(d) }
+        }, { p => try fs.stat(p) })?
+    assert results.len() == 7
+    // A program with the name of the folder is the game even so; another lone one may have company he cannot see.
+    assert results[0] is .Matched(a) && a.name == "Alpha"
+    assert results[1] is .Skipped { folder, reason } && folder == "games/Alpha/locked" && reason.contains("No se pudo leer")
+    assert results[2] is .Ambiguous { folder, candidates } && folder == "games/Beta" && candidates.len() == 1
+    assert results[3] is .Skipped { folder, .. } && folder == "games/Beta/locked"
+    assert results[4] is .Skipped { folder, reason } && folder == "games/Gamma" && reason.contains(".exe")
+    assert results[5] is .Skipped { folder, reason } && folder == "games/Locked" && reason.contains("No se pudo leer")
+    assert results[6] is .Matched(z) && z.name == "Zeta"
+    // Without its root there is nothing to look at.
+    let broken: Option<Vec<FolderScanEntry>> = try walk_local_folder(WatchedFolderConfig { root: "games/Locked" },
+        { d =>
+            if d.lower().ends_with("locked") { .Err(std.sys.io(.Denied, d)) } else { try fs.list(d) }
+        }, { p => try fs.stat(p) })
+    assert broken.is_none()
+}
+
+test "local_folder enforces entry budgets, max_candidates_per_folder and max_results caps cleanly" {
+    // 1. max_entries cuts an oversized folder short, leaves what it found for review and goes on with the next
     let fs = std.r#test.MemFs.new()
     fs.make_dir_all("games/HugePack")?
     fs.make_dir_all("games/ZetaGame")?
@@ -211,19 +251,30 @@ test "local_folder enforces max_entries, max_candidates_per_folder and max_resul
 
     let capped_entries = walk_local_folder(
         WatchedFolderConfig { root: "games", max_entries: 10 },
-        { d => fs.list(d)? },
-        { p => fs.stat(p)? },
+        { d => try fs.list(d) },
+        { p => try fs.stat(p) },
     )?
-    assert capped_entries.len() == 1
-    assert capped_entries[0] is .Skipped { folder, reason }
+    assert capped_entries.len() == 3
+    assert capped_entries[0] is .Ambiguous { folder, candidates } && folder == "games/HugePack" && candidates.len() == 10
+    assert capped_entries[1] is .Skipped { folder, reason }
         && folder == "games/HugePack"
         && reason.contains("truncado")
+    assert capped_entries[2] is .Matched(z) && z.name == "ZetaGame"
+
+    // The cap for the whole scan does stop it.
+    let capped_total = walk_local_folder(
+        WatchedFolderConfig { root: "games", max_entries: 10, max_total_entries: 8 },
+        { d => try fs.list(d) },
+        { p => try fs.stat(p) },
+    )?
+    assert capped_total.len() == 3 && capped_total[0] is .Ambiguous { candidates, .. } && candidates.len() == 7
+    assert capped_total[2] is .Skipped { folder, reason } && folder == "games" && reason.contains("límite máximo de entradas (8)")
 
     // 2. max_candidates_per_folder bounds candidates returned for noisy folders
     let capped_cands = walk_local_folder(
         WatchedFolderConfig { root: "games", max_entries: 500, max_candidates_per_folder: 4 },
-        { d => fs.list(d)? },
-        { p => fs.stat(p)? },
+        { d => try fs.list(d) },
+        { p => try fs.stat(p) },
     )?
     assert capped_cands.len() == 2
     assert capped_cands[0] is .Ambiguous { folder, candidates }
@@ -239,8 +290,8 @@ test "local_folder enforces max_entries, max_candidates_per_folder and max_resul
     }
     let capped_results = walk_local_folder(
         WatchedFolderConfig { root: "games", max_results: 2 },
-        { d => fs_many.list(d)? },
-        { p => fs_many.stat(p)? },
+        { d => try fs_many.list(d) },
+        { p => try fs_many.stat(p) },
     )?
     assert capped_results.len() == 3
     assert capped_results[0] is .Matched(a) && a.name == "Alpha"

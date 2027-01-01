@@ -254,8 +254,13 @@ pub fn follow_list<T: std.Clone>(mine: Vec<T>, base: Vec<T>, now: Vec<T>, same: 
     out
 }
 
-/// Without the spaces around names and addresses, which are never saved.
+/// Without the spaces around names and addresses, which are never saved, and with dates and scores as they are stored.
 pub fn GameForm.tidy(mut f: GameForm) {
+    f.release_date = stored_date(f.release_date)
+    f.added = stored_date(f.added)
+    f.user_score = stored_score(f.user_score)
+    f.critic_score = stored_score(f.critic_score)
+    f.community_score = stored_score(f.community_score)
     for link in mut f.links {
         link.name = link.name.trim().clone()
         link.target = link.target.trim().clone()
@@ -295,6 +300,33 @@ pub fn valid_partial_date(text: str) -> bool {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
     let last: u64 = if month == 2 { if leap { 29 } else { 28 } } else if month is 4 | 6 | 9 | 11 { 30 } else { 31 }
     day >= 1 && day <= last
+}
+
+/// "31/12/2024", "2024/12/31", "1.2.2024" and "12/2024" as the editor stores them: year, month, day. Between two numbers
+/// that could both be the month, the day is the one farther from the year. What is no date stays as it was written, for
+/// `problem` to point at: it is never guessed.
+pub fn stored_date(text: str) -> str {
+    let clean = text.replace(" ", "")
+    if valid_partial_date(clean) { return text.clone() }
+    let parts = clean.replace("/", "-").replace(".", "-").split("-")
+    if parts.len() < 2 || parts.len() > 3 { return text.clone() }
+    if parts[0].len() != 4 { parts.reverse() }
+    for i in 1..parts.len() {
+        if parts[i].len() == 1 { parts[i] = "0${parts[i]}" }
+    }
+    let date = std.text.join(parts, "-")
+    if valid_partial_date(date) { date } else { text.clone() }
+}
+
+/// Scores go from 0 to 100 and are whole: "85.5" and "85,5" become "86". The scale never changes, so 8 is 8 out of 100.
+/// A decimal up to 10, such as "8.5", may mean 8.5 out of 10: it stays as written and `problem` asks for a whole number.
+pub fn stored_score(text: str) -> str {
+    let parts = text.trim().replace(",", ".").split(".")
+    if parts.len() != 2 || !digits(parts[0]) || !digits(parts[1]) || parts[0].len() > 3 { return text.clone() }
+    let whole = std.num.parse_i64(parts[0]) ?? 0
+    let exact = parts[1].replace("0", "").is_empty()
+    if whole <= 10 || (whole >= 100 && !exact) { return text.clone() }
+    "${if parts[1].byte(0) >= '5' { whole + 1 } else { whole }}"
 }
 
 /// `Ok(None)` when empty; an error when it is not a whole number up to `top`.
@@ -341,6 +373,93 @@ pub fn GameForm.problem(f: GameForm) -> Option<FormProblem> {
         if action.path.trim().is_empty() && action.kind != "Emulator" { return .Some(.Action) }
     }
     .None
+}
+
+// One spelling for a title, shared by the searches, the scanner, the duplicates and the captures
+
+/// Base letters of U+00E0..U+00FF and of U+0100..U+017F, in order.
+priv const LATIN1_LETTERS: str = "aaaaaaaceeeeiiiidnooooo ouuuuypy"
+priv const LATIN_A_LETTERS: str = "aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkkllllllllllnnnnnnnnnoooooooorrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+
+/// Roman numerals from 1 to 20, in order. Titles do not go further, and "mix" or "dl" are words.
+priv const ROMAN: [str; 20] = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x",
+    "xi", "xii", "xiii", "xiv", "xv", "xvi", "xvii", "xviii", "xix", "xx"]
+
+/// A letter of a title in lower case and without its accent. None for what nobody types: trade marks, apostrophes and
+/// accents written as a sign of their own.
+pub fn plain_letter(c: std.text.Char) -> Option<std.text.Char> {
+    if c is '™' | '®' | '©' | '\'' | '’' | '‘' || (c >= 0x300 && c <= 0x36F) { return .None }
+    let low = std.text.fold_char(c)
+    if low == 0xDF { return .Some('s') }
+    if low >= 0xE0 && low <= 0xFF { return .Some(std.text.Char(LATIN1_LETTERS.byte((low - 0xE0).to_u64()).to_u32())) }
+    if low >= 0x100 && low <= 0x17F { return .Some(std.text.Char(LATIN_A_LETTERS.byte((low - 0x100).to_u64()).to_u32())) }
+    .Some(low)
+}
+
+/// A title in lower-case words with one space between them: no accents or signs, and "&" as "and".
+pub fn title_fold(name: str) -> str {
+    // Imported names may still carry the HTML entity.
+    let text = if name.contains("&amp;") { name.replace("&amp;", "&") } else { name.clone() }
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        let .Some(letter) = plain_letter(c) else { continue }
+        if letter == '&' {
+            out.push(if out.is_empty() { "and" } else { " and" })
+            gap = true
+        } else if std.text.is_alphanumeric(letter) {
+            if gap { out.push(" ") }
+            gap = false
+            out.push_char(letter)
+        } else { gap = !out.is_empty() }
+    }
+    out
+}
+
+/// `title_fold` with its Roman numerals up to XX as figures: "Final Fantasy VII" and "final fantasy 7" are one. The first
+/// word stays as it is, for "I Am Alive" and "V Rising". It is for finding and suggesting, never for hiding a game.
+pub fn title_form(name: str) -> str {
+    let words = title_fold(name).split(" ")
+    for i in 1..words.len() {
+        if ROMAN.find_index({ r => r == words[i] }) is .Some(at) { words[i] = "${at + 1}" }
+    }
+    std.text.join(words, " ")
+}
+
+/// The words of a `title_form`, none for an empty one.
+pub fn form_words(form: str) -> Vec<str> { if form.is_empty() { [] } else { form.split(" ") } }
+
+/// Whether every one of `words` starts a word of `form`, both out of `title_form`. A number has to be the whole one: 1 does
+/// not find XV. It makes no copies, so a search can ask it of every game.
+pub fn form_matches(form: str, words: Vec<str>) -> bool {
+    !words.is_empty() && words.all({ w => starts_form_word(form, w) })
+}
+
+priv fn starts_form_word(form: str, word: str) -> bool {
+    let whole = digits(word)
+    for i in 0..form.len() {
+        if (i > 0 && form.byte(i - 1) != ' ') || !std.text.matches_at(form, i, word) { continue }
+        let end = i + word.len()
+        if !whole || end == form.len() || form.byte(end) == ' ' { return true }
+    }
+    false
+}
+
+/// The initials of a `title_form`, with its numbers whole: "gta5", "ff7". With `roman`, the numbers up to XX go in Roman
+/// numerals: "gtav". Empty for a single word.
+pub fn form_initials(form: str, roman: bool = false) -> str {
+    let words = form_words(form)
+    if words.len() < 2 { return "" }
+    let out = ""
+    for word in words {
+        if !digits(word) {
+            out.push_char(std.text.decode_char(word, 0).c)
+            continue
+        }
+        let n = if roman { std.num.parse_u64(word) ?? 0 } else { 0 }
+        out.push(if n >= 1 && n <= ROMAN.len() { ROMAN[n - 1].clone() } else { word.clone() })
+    }
+    out
 }
 
 test "a draft names the first thing to correct" {
@@ -395,4 +514,47 @@ test "what he has not touched follows the record, field by field and entry by en
     // Half of a time is still a time of his.
     mine.hours = "3"
     assert mine.follow(base, now).minutes == "30" && base.follow(base, now) == now.follow(now, now)
+}
+
+test "dates and scores as people write them are stored in one way, and nothing is guessed" {
+    for (typed, stored) in [("31/12/2024", "2024-12-31"), ("2024/12/31", "2024-12-31"), ("1.2.2024", "2024-02-01"), ("3/4/2024", "2024-04-03"),
+        ("12/2024", "2024-12"), ("2024-12-31", "2024-12-31"), ("2024", "2024"), ("", ""), ("85.5", "85.5"),
+        ("12/25/2024", "12/25/2024"), ("31/02/2024", "31/02/2024"), ("1/2/24", "1/2/24"), ("ayer", "ayer"), ("1/2/3/2024", "1/2/3/2024")] {
+        assert stored_date(typed) == stored
+    }
+    for (typed, stored) in [("85.5", "86"), ("85,4", "85"), ("99.5", "100"), ("100.0", "100"), ("8", "8"), ("100", "100"), ("", ""),
+        ("8.5", "8.5"), ("10.0", "10.0"), ("100.1", "100.1"), ("85.", "85."), ("8.5.1", "8.5.1"), ("-20.5", "-20.5"), ("1e2.0", "1e2.0")] {
+        assert stored_score(typed) == stored
+    }
+    let f = GameForm { name: "Nova", release_date: " 31/12/2024 ", added: "2025/1/2", user_score: "85.5", critic_score: "70" }
+    f.tidy()
+    assert f.problem().is_none() && f.release_date == "2024-12-31" && f.added == "2025-01-02" && f.user_score == "86" && f.critic_score == "70"
+    f.user_score = "8.5"
+    f.tidy()
+    assert f.problem() == .Some(.Score)
+    f.user_score = ""
+    f.release_date = "12/25/2024"
+    f.tidy()
+    assert f.problem() == .Some(.ReleaseDate)
+    // Hours are not scores: half an hour is not rounded away.
+    f.release_date = ""
+    f.hours = "2.5"
+    f.tidy()
+    assert f.problem() == .Some(.Playtime)
+}
+
+test "one spelling joins accents, signs and numerals, and keeps different titles apart" {
+    for (name, form) in [("Grand Theft Auto V", "grand theft auto 5"), ("FINAL FANTASY® VII", "final fantasy 7"), ("The Elder Scrolls V: Skyrim", "the elder scrolls 5 skyrim"),
+        ("Ratchet & Clank", "ratchet and clank"), ("Ratchet &amp; Clank", "ratchet and clank"), ("R&D", "r and d"), ("Pokémon – Ōkami", "pokemon okami"),
+        ("Baldur’s Gate 3", "baldurs gate 3"), ("Marvel's Spider-Man", "marvels spider man"), ("I Am Alive", "i am alive"), ("V Rising", "v rising"),
+        ("Civilization XX", "civilization 20"), ("Quest XXI", "quest xxi"), ("東京 II", "東京 2"), ("???", ""), ("", "")] {
+        assert title_form(name) == form
+    }
+    assert title_fold("Quest II & III") == "quest ii and iii"
+    assert LATIN1_LETTERS.len() == 32 && LATIN_A_LETTERS.len() == 128
+    assert form_initials("grand theft auto 5") == "gta5" && form_initials("grand theft auto 5", true) == "gtav"
+    assert form_initials("final fantasy 7", true) == "ffvii" && form_initials("fifa 2024", true) == "f2024" && form_initials("doom").is_empty()
+    let finds: fn(str, str) -> bool = { name, query => form_matches(title_form(name), form_words(title_form(query))) }
+    assert finds("Final Fantasy VII", "final fantasy 7") && finds("Final Fantasy 7", "final fantasy vii") && finds("Ratchet & Clank", "ratchet and cl")
+    assert !finds("Final Fantasy XV", "final fantasy 1") && !finds("Final Fantasy VII", "") && !finds("Portal", "ortal")
 }

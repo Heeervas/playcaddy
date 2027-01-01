@@ -94,11 +94,11 @@ priv fn is_ascii_whitespace(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
-priv fn has_shell_metachar_strict(s: str) -> bool {
+priv fn has_shell_metachar_strict(s: str, allow_ampersand: bool = false) -> bool {
     for i in 0u64..s.len() {
         let b = s.byte(i)
         if b == 124u8      // |
-            || b == 38u8   // &
+            || (b == 38u8 && !allow_ampersand) // &
             || b == 59u8   // ;
             || b == 96u8   // `
             || b == 36u8   // $
@@ -112,6 +112,28 @@ priv fn has_shell_metachar_strict(s: str) -> bool {
         }
     }
     false
+}
+
+/// Whether each `&` of a Windows path is only part of a folder's name, as in `D:\Games\Ratchet & Clank\game.exe`.
+/// `game.exe & calc.exe` is two commands in one field and never passes. Ask it only for an `.exe`, which
+/// starts without a shell: `cmd.exe` reads the `&` of a `.bat`.
+pub fn safe_ampersands(path: str, program: bool) -> bool {
+    if !path.contains("&") { return true }
+    let parts = to_ascii_lower(path.trim()).replace("/", "\\").split("\\")
+    if program && (!parts[parts.len() - 1u64].ends_with(".exe") || parts[parts.len() - 1u64].contains("&")) { return false }
+    for part in parts {
+        if !part.contains("&") { continue }
+        for sign in ["&&", ":", ".exe", ".com", ".bat", ".cmd"] {
+            if part.contains(sign) { return false }
+        }
+    }
+    true
+}
+
+/// An action whose program is an `.exe` by its path, so that no shell reads any of its fields.
+priv fn starts_without_shell(kind: str, path: str) -> bool {
+    let lower = to_ascii_lower(path.trim())
+    kind != "url" && kind != "uri" && extract_uri_scheme(path).is_none() && lower.ends_with(".exe") && lower != "explorer.exe"
 }
 
 /// Checks whether a normalized lowercase URI scheme is on the safe launcher allowlist.
@@ -372,7 +394,8 @@ pub fn parse_url_shortcut(text: str) -> Option<str> {
     .None
 }
 
-priv fn validate_path_field(field: str, path: str, allow_empty: bool) -> str fails { LaunchError } {
+/// With `direct`, the program starts without a shell and the `&` of a folder's name is allowed.
+priv fn validate_path_field(field: str, path: str, allow_empty: bool, direct: bool = false) -> str fails { LaunchError } {
     if has_control_char(path) {
         fail .UnsafeInput { field: field.clone(), reason: "$field contains control characters" }
     }
@@ -383,20 +406,21 @@ priv fn validate_path_field(field: str, path: str, allow_empty: bool) -> str fai
         }
         fail .EmptyTarget
     }
-    if has_shell_metachar_strict(trimmed) {
+    let program = field == "program" || field == "emulator"
+    if has_shell_metachar_strict(trimmed, direct && safe_ampersands(trimmed, program)) {
         fail .UnsafeInput { field: field.clone(), reason: "$field contains shell metacharacters" }
     }
     trimmed
 }
 
-priv fn expand_install_dir(template: str, install_dir: str) -> str fails { LaunchError } {
+priv fn expand_install_dir(template: str, install_dir: str, direct: bool) -> str fails { LaunchError } {
     if !template.contains("{InstallDir}") {
         return template.clone()
     }
     if install_dir.trim().is_empty() {
         fail .MissingInstallDir
     }
-    let clean_dir = validate_path_field("install_directory", install_dir, false)?
+    let clean_dir = validate_path_field("install_directory", install_dir, false, direct)?
     // A folder is stored with or without its last "\\". Before another one it would be written twice, which
     // some games refuse. Alone it stays: "C:" is not the folder "C:\\".
     let bare = clean_dir.clone()
@@ -404,10 +428,10 @@ priv fn expand_install_dir(template: str, install_dir: str) -> str fails { Launc
     template.replace("{InstallDir}\\", "$bare\\").replace("{InstallDir}/", "$bare/").replace("{InstallDir}", clean_dir)
 }
 
-priv fn expand_install_dir_argv(raw_args: [str], install_dir: str) -> Vec<str> fails { LaunchError } {
+priv fn expand_install_dir_argv(raw_args: [str], install_dir: str, direct: bool) -> Vec<str> fails { LaunchError } {
     let out: Vec<str> = Vec.with_capacity(raw_args.len)
     for tok in raw_args {
-        out.push(expand_install_dir(tok, install_dir)?)
+        out.push(expand_install_dir(tok, install_dir, direct)?)
     }
     out
 }
@@ -554,18 +578,19 @@ pub fn plan_action_with_origin(
     install_directory: str,
 ) -> LaunchPlan fails { LaunchError } {
     let kind = to_ascii_lower(action.action_type.trim())
-    let raw_path = expand_install_dir(action.path, install_directory)?
-    let raw_cwd = expand_install_dir(action.working_dir, install_directory)?
+    let direct = starts_without_shell(kind, action.path)
+    let raw_path = expand_install_dir(action.path, install_directory, direct)?
+    let raw_cwd = expand_install_dir(action.working_dir, install_directory, direct)?
     // Parse arguments BEFORE expanding {InstallDir} so spaces/quotes inside install_directory
     // can never split or inject extra arguments.
     let parsed_args = parse_safe_arguments(action.arguments)?
-    let expanded_args = expand_install_dir_argv(parsed_args.view_of(), install_directory)?
+    let expanded_args = expand_install_dir_argv(parsed_args.view_of(), install_directory, direct)?
     let action_name = if action.name.trim().is_empty() { "Play" } else { action.name.trim() }
 
     let target = if kind == "emulator" || kind == "emulator_rom" {
-        let emu = validate_path_field("emulator", raw_path, false)?
+        let emu = validate_path_field("emulator", raw_path, false, direct)?
         validate_program(emu, false)?
-        let cwd = validate_path_field("working_dir", raw_cwd, true)?
+        let cwd = validate_path_field("working_dir", raw_cwd, true, direct)?
         if expanded_args.is_empty() {
             fail .InvalidArguments { reason: "emulator action requires a ROM path argument" }
         }
@@ -583,10 +608,10 @@ pub fn plan_action_with_origin(
             uri: raw_path.trim(),
         }
     } else {
-        let program = validate_path_field("program", raw_path, false)?
+        let program = validate_path_field("program", raw_path, false, direct)?
         let allow_batch = origin == "playcaddy"
         validate_program(program, action.is_play_action, allow_batch)?
-        let cwd = validate_path_field("working_dir", raw_cwd, true)?
+        let cwd = validate_path_field("working_dir", raw_cwd, true, direct)?
         LaunchTarget.Executable {
             program: program,
             args: expanded_args,
