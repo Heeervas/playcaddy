@@ -25,7 +25,8 @@ local function catalog(title)
     for _, item in ipairs(body and body.products or {}) do
         local id = string.match(tostring(item.id), '^%d+$')
         if not id then caddy.stop('GOG ha contestado algo que no se entiende') end
-        rows[#rows + 1] = { id = id, name = item.title, dates = { item.releaseDate }, item = item }
+        rows[#rows + 1] = { id = id, name = item.title, dates = { item.releaseDate }, item = item,
+            link = 'https://www.gogdb.org/product/' .. id }
     end
     return rows
 end

@@ -6,9 +6,57 @@ caddy.service('Nexus Mods', 1)
 local API = 'https://api.nexusmods.com/v1/'
 local KEEP = { name = true, domain_name = true, mods = true, mod_id = true }
 
--- Nexus Mods names its pages after the title, without spaces: a guess that its answer has to confirm.
-local function domain_of(game)
-    return caddy.linked(game, '^https?://w*%.?nexusmods%.com/([%l%d]+)/?$') or (caddy.metadata.title_key(game.name):gsub('[^%l%d]', ''))
+-- The page of a link he saved: of the game itself, or of one of its mods.
+local SITE = '^https?://w*%.?nexusmods%.com/'
+local SECTIONS = { games = true, mods = true, users = true, news = true, about = true, search = true }
+
+local function linked_domain(game)
+    for _, path in ipairs({ 'games/([%l%d]+)/?$', 'games/([%l%d]+)[/?#]', '([%l%d]+)/?$', '([%l%d]+)[/?#]' }) do
+        local domain = caddy.linked(game, SITE .. path)
+        if domain and not SECTIONS[domain] then
+            return domain
+        end
+    end
+end
+
+-- Nexus Mods names its pages after the title, without spaces and often without its article or what follows a colon
+-- ("The Witcher 3: Wild Hunt" is witcher3). Only a title with a number is cut: "Fallout" is not "Fallout: New Vegas".
+-- All of them are guesses that the name of the page has to confirm.
+local function guesses(game)
+    local titles, domains, known = { game.name or '' }, {}, {}
+    local head = titles[1]:match('^(.-)%s*:') or titles[1]:match('^(.-)%s+%-%s')
+    if head and (head:find('%d$') or head:find('%s[IVX]+$')) then
+        titles[2] = head
+    end
+    for i, title in ipairs(titles) do
+        titles[caddy.metadata.title_key(title)] = true
+        titles[i] = title:gsub('^[Tt][Hh][Ee]%s+', '')
+        for _, name in ipairs({ title, titles[i] }) do
+            local domain = caddy.metadata.title_key(name):gsub('[^%l%d]', '')
+            if domain ~= '' and not known[domain] then
+                known[domain] = true
+                domains[#domains + 1] = domain
+            end
+        end
+    end
+    return domains, titles
+end
+
+local function page_of(game, handle)
+    local function ask(domain)
+        return caddy.fetch({ url = API .. 'games/' .. domain .. '.json', auth_handle = handle }, KEEP)
+    end
+    local linked = linked_domain(game)
+    if linked then
+        return ask(linked), linked
+    end
+    local domains, titles = guesses(game)
+    for _, domain in ipairs(domains) do
+        local page = ask(domain)
+        if page and titles[caddy.metadata.title_key(page.name)] then
+            return page, domain
+        end
+    end
 end
 
 local function on_pc(game)
@@ -44,13 +92,9 @@ local function refresh(p)
     if not on_pc(game) then
         caddy.stop('Nexus Mods solo tiene juegos de PC, y este es de otra plataforma')
     end
-    local domain = domain_of(game)
-    if not string.match(domain, '^[%l%d]+$') then
-        caddy.stop('Nexus Mods no tiene página de este juego')
-    end
     local handle = caddy.key('nexus-mods')
-    local page = caddy.fetch({ url = API .. 'games/' .. domain .. '.json', auth_handle = handle }, KEEP)
-    if not page or caddy.metadata.title_key(page.name) ~= caddy.metadata.title_key(game.name) then
+    local page, domain = page_of(game, handle)
+    if not page then
         caddy.stop('Nexus Mods no tiene página de este juego')
     end
     local tracked = caddy.fetch({ url = API .. 'user/tracked_mods.json', auth_handle = handle }, KEEP) or {}

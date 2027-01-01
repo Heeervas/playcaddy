@@ -82,7 +82,17 @@ Request additions to the usual job envelope and matched `game`, then a sample re
 - Result ≤128 KiB UTF-8; ≤18 candidates per role before filtering and after merging sources. No extra, duplicate or null fields. Require the requested role, stable `asset_id` (1–128 ASCII letters/digits or `._-`) and original `url`. The manifest supplies identity; optional `source` must agree.
 - Supply `width` and `height` together as positive integers, or omit both if unknown until download. Core validates the decoded original before saving and checks any advertised dimensions against it.
 - Only return vetted stills. The optional boolean flags `nsfw`, `humor`, `epilepsy` and `animated` each default to `false`; any `true` excludes that candidate.
-- In `caddy.media_search`, a normal `caddy.skip` returns `{"ok":true,"candidates":[]}`, not a skipped job. Failures still return `ok:false`, with `retry_after_s` when applicable.
+- **Optional `query`** in the request: the words the user typed in place of the title, or the name of the game they confirmed. One line, 1–256 bytes of UTF-8, no control characters. Search by it instead of `game.name`, and ignore what else identifies the game (`sources`, `links`, ids). It is absent when it would equal the title. `caddy.media_search` already hands the plugin a `game` with only `id`, this `name` and `platforms`.
+- **Optional `reason`, `message` and `suggestions`** in an `ok:true` reply that has no sure match. Plugins that omit them keep working:
+
+```json
+{"ok":true,"candidates":[],"reason":"no_match","message":"Steam no tiene ningún juego que se llame exactamente así","suggestions":[{"name":"The Elder Scrolls V: Skyrim Special Edition","url":"https://store.steampowered.com/app/489830","year":2016}]}
+```
+
+  - `reason`: a short code such as `no_match` or `ambiguous` (≤128 ASCII letters/digits or `._-`). `message`: one sentence for the user (≤1024 bytes, no control characters).
+  - `suggestions`: at most 5 near games, each only `name` (1–256 bytes), `url` and optional `year` (0–9999; 0 or absent is unknown). `url` is the provider's public page of that game, under the same URL rules as pictures but on any public host: Core never fetches it. An invalid field or an extra key rejects the whole reply.
+  - Never pick one yourself. The user chooses by a volatile token. Core then adds `url` to the game's links, in place of a link to another game in the same folder of that site, and asks that provider again without `query`, with only that link in `game.links`: it must settle the game without comparing titles. Providers that had no pictures are asked with the confirmed name as `query`.
+- In `caddy.media_search`, a normal `caddy.skip` returns an `ok:true` reply with no candidates, its `reason` and `message`, and the near games as `suggestions`, not a skipped job. Failures still return `ok:false`, with `retry_after_s` when applicable.
 - Optional: `thumb_url`, `mime` (`image/png`, `image/jpeg`, `image/webp`), `style` (`official`, `alternate`, `white`, `white_logo`, `clean`, `original`, `custom`) and signed integer `score` (provider-local). Omit unknown optional fields.
 - **URL handles only**: public HTTPS CDN paths (≤2048 bytes each; ASCII letters/digits, `._~-/` and `%20` for spaces), no userinfo, query or fragment. Never include keys, headers, local paths, binary or base64. Recheck both hosts and every redirect against `network` at fetch time; download without credentials. Core verifies original bytes and issues volatile selection tokens, not URL-based commands.
 

@@ -9,7 +9,7 @@ First-party PlayCaddy pilot plugin for fetching high-resolution vertical covers,
 - **Zero Modal Dialogs:** Missing API keys, rate limits, and lookup progress are reported passively via `jobs.progress`.
 
 ## Artwork Selection & Ranking
-Look up the Steam AppID first when available. Autocomplete must match the complete title through the public `caddy.metadata` kit. If the original search yields no unique match, try the expanded franchise name once. Never use a different sequel or a partial match.
+A saved link to a page of SteamGridDB settles the game. Otherwise look up the Steam AppID first when available. Of games with one title, the year of the game decides. Autocomplete must match the complete title through the public `caddy.metadata` kit. If the original search yields no unique match, try the expanded franchise name once. Never use a different sequel or a partial match.
 
 Ask SteamGridDB to exclude NSFW, humor and epilepsy-flagged images for all three roles, and reject any that still arrive. Covers must be vertical (request `600x900`, prefer 2:3), backgrounds must be landscape (prefer 16:9 or wider), and logos have no aspect restriction. Prefer static PNG/JPEG, the target shape, and official, alternate or white-logo styles. Within each tier the highest net votes (or score) win, then resolution and lowest ID. Flags and style labels come from SteamGridDB, not an inspection of the image.
 

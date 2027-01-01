@@ -26,6 +26,14 @@ test('takes the game of his platform, in his language', function()
     same(press(ACTION).message, 'ScreenScraper: no había nada nuevo para este juego')
 end)
 
+test('looks for a dump without the marks of its file', function()
+    found_game()
+    row.name = 'Moonlit Harbor 2 (USA) (Rev 1) [!]'
+    same(press(ACTION).ok, true)
+    same(#asked, 1)
+    same(row.release_date, '1998-04-08')
+end)
+
 test('a game of another platform changes nothing', function()
     found_game()
     row.platforms = json_array({ 'Sony PlayStation 2' })

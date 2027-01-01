@@ -45,7 +45,8 @@ local function search(name)
     end
     for _, item in ipairs(body and body.items or {}) do
         if item.type == 'app' and type(item.id) == 'number' and item.id > 0 and item.id <= 4294967295 and item.id % 1 == 0 then
-            rows[#rows + 1] = { name = item.name, id = string.format('%d', item.id) }
+            local id = string.format('%d', item.id)
+            rows[#rows + 1] = { name = item.name, id = id, link = 'https://store.steampowered.com/app/' .. id }
         end
     end
     return rows
@@ -157,14 +158,14 @@ local function batch(p, helpers)
             supplement = true
         end
     end
-    local ids, apps, found, seen = caddy.list(), {}, {}, {}
+    local ids, apps, linked, found, seen = caddy.list(), {}, {}, {}, {}
     for i, game in ipairs(p.games) do
         local known = game.external_ids or {}
         local link = caddy.linked(game, '^https?://store%.steampowered%.com/app/(%d+)[/?#]')
             or caddy.linked(game, '^https?://store%.steampowered%.com/app/(%d+)$')
         local app = owned_id(game) or link or known.steam or known.steam_appid
         if type(app) == 'string' and valid_app(app) then
-            apps[i] = app
+            apps[i], linked[i] = app, app == link
             if not seen[app] then
                 ids[#ids + 1] = { appid = tonumber(app) }
                 seen[app] = true
@@ -197,7 +198,7 @@ local function batch(p, helpers)
                 local d, m, y = caddy.day(stamp):match('^(%d+)/(%d+)/(%d+)$')
                 date = string.format('%s-%02d-%02d', y, tonumber(m), tonumber(d))
             end
-            if not owned_id(game) then caddy.metadata.check_title(game, { name = item.name, dates = { date } }) end
+            if not owned_id(game) and not linked[i] then caddy.metadata.check_title(game, { name = item.name, dates = { date } }) end
             return { release_date = date,
                 developers = companies(basic.developers), publishers = companies(basic.publishers),
                 links = { { name = 'Steam', url = 'https://store.steampowered.com/app/' .. app } }, pictures = pictures(app) },

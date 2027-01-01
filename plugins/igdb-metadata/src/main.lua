@@ -64,7 +64,9 @@ local function row_of(item)
     for _, date in ipairs(type(item.release_dates) == 'table' and item.release_dates or {}) do
         dates[#dates + 1] = date.y and string.format('%d', date.y) or nil
     end
-    return { name = item.name, platforms = names(item.platforms), dates = dates, item = item }
+    local slug = type(item.slug) == 'string' and item.slug:match('^[%w-]+$')
+    return { name = item.name, platforms = names(item.platforms), dates = dates, item = item,
+        link = slug and 'https://www.igdb.com/games/' .. slug or nil }
 end
 
 local function lookup(game)
@@ -77,7 +79,6 @@ local function lookup(game)
         if found.slug ~= slug then
             caddy.stop('IGDB ha contestado con otro juego')
         end
-        caddy.metadata.check_title(game, row_of(found))
     else
         found = caddy.metadata.choose(game, function(name)
             local rows = {}
@@ -153,13 +154,14 @@ local function refresh(p)
 end
 
 local function batch(p, helpers)
-    local selectors, records, handle = {}, {}, nil
+    local selectors, linked, records, handle = {}, {}, {}, nil
     for start = 1, #p.games, 20 do
         local slugs, ids = {}, {}
         for i = start, math.min(start + 19, #p.games) do
             local game = p.games[i]
             local known = game.external_ids or {}
-            local slug = caddy.linked(game, '^https?://www%.igdb%.com/games/([%w-]+)/?$') or known.igdb_slug
+            linked[i] = caddy.linked(game, '^https?://www%.igdb%.com/games/([%w-]+)/?$')
+            local slug = linked[i] or known.igdb_slug
             local id = tostring(known.igdb or known.igdb_id or '')
             if type(slug) == 'string' and #slug <= 256 and slug:match('^[%w-]+$') then
                 slugs[#slugs + 1] = '"' .. slug .. '"'
@@ -187,7 +189,7 @@ local function batch(p, helpers)
         helpers.game(game, function()
             if not selectors[i] then caddy.skip('needs_individual') end
             local item = records[selectors[i]] or caddy.skip('no_match')
-            caddy.metadata.check_title(game, row_of(item))
+            if not linked[i] then caddy.metadata.check_title(game, row_of(item)) end
             return facts(game, item), { igdb = string.format('%d', item.id), igdb_slug = item.slug }
         end)
     end

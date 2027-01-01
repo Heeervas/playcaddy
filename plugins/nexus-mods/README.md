@@ -1,12 +1,13 @@
 # Nexus Mods
 
 `nexus-mods.check` counts the mods of a PC game and, of the ones he follows, those that were updated lately. Nexus Mods names its
-pages after the title; the page counts only if its name is the title of the game. It does not know which mods are installed.
+pages after the title; a page found that way counts only if its name is the title of the game, or the part before the colon when that
+ends in a number. A saved link to the game, or to one of its mods, counts whatever its name. It does not know which mods are installed.
 
 The app adds his key (personal, of Nexus Mods) to each request; the plugin only has a word that stands for it.
 
 ## Limits
-Two requests, three when he follows mods of the game. Between two jobs it leaves a second for each request. After an answer 429 it asks nothing until
+Two requests, three when he follows mods of the game, and up to three more while it looks for the page. Between two jobs it leaves a second for each request. After an answer 429 it asks nothing until
 the time that the provider gave, or for a minute.
 
 ## Tests

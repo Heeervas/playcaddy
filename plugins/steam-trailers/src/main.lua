@@ -63,8 +63,13 @@ end
 local function youtube_link(game)
     for _, link in ipairs(game.links or {}) do
         local url = tostring(link.url or '')
-        local id = url:match('^https?://www%.youtube%.com/watch%?v=([%w_%-]+)$')
-            or url:match('^https?://youtube%.com/watch%?v=([%w_%-]+)$') or url:match('^https?://youtu%.be/([%w_%-]+)$')
+        -- What he copies may say more than the video, as the second or who shared it (&t=30s, ?si=...). A list is no trailer.
+        local page, rest = url:match('^https?://([^?#]+)%??([^#]*)')
+        local id = page and page:match('^youtu%.be/([%w_%-]+)$')
+        if page == 'www.youtube.com/watch' or page == 'youtube.com/watch' then
+            id = ('&' .. rest .. '&'):match('&v=([%w_%-]+)&')
+        end
+        if rest and ('&' .. rest):find('&list=', 1, true) then id = nil end
         if youtube_id(id) then return id end
     end
 end

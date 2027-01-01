@@ -8,7 +8,7 @@ local KEEP = {
 }
 
 local function app_of(game)
-    return caddy.store_id(game, 'steam-library')
+    return caddy.store_id(game, 'steam-library') or caddy.linked(game, '^https?://store%.steampowered%.com/app/(%d+)')
 end
 
 -- Whole cents. Zero is a price: the game is free.
@@ -26,7 +26,7 @@ end
 
 local function refresh(p)
     local game = caddy.game(p)
-    local app = app_of(game) or caddy.stop('este juego no es de tu biblioteca de Steam')
+    local app = app_of(game) or caddy.stop('este juego no es de tu biblioteca de Steam ni tiene un enlace a su página de Steam')
     local keep = { [app] = true }
     for name in pairs(KEEP) do
         keep[name] = true

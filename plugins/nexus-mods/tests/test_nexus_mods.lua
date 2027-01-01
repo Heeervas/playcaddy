@@ -38,6 +38,29 @@ test('a page of another game is not taken for this one', function()
     same(view('game.badges'), nil)
 end)
 
+test('a page that he saved is the one, whatever its name', function()
+    for _, url in ipairs({ 'https://www.nexusmods.com/skyrimspecialedition', 'https://www.nexusmods.com/games/skyrimspecialedition/',
+        'https://www.nexusmods.com/skyrimspecialedition/mods/266?tab=files', 'https://nexusmods.com/games/skyrimspecialedition/mods' }) do
+        modded('Skyrim')
+        row.links = json_array({ { url = url } })
+        on(API .. 'games/skyrimspecialedition.json', '{"name":"Skyrim Special Edition","domain_name":"skyrimspecialedition","mods":9}')
+        same(press(ACTION).message, 'Nexus Mods: 9 mods', url)
+    end
+end)
+
+test('finds the page under a shorter name only when a number says which game it is', function()
+    modded('The Witcher 3: Wild Hunt')
+    on(API .. 'games/witcher3.json', '{"name":"The Witcher 3","domain_name":"witcher3","mods":8}')
+    on(API .. 'games/', '{}', 404)
+    same(press(ACTION).message, 'Nexus Mods: 8 mods')
+    same(asked[1].url, API .. 'games/thewitcher3wildhunt.json')
+    modded('Fallout: New Vegas')
+    on(API .. 'games/fallout.json', '{"name":"Fallout","domain_name":"fallout","mods":7}')
+    on(API .. 'games/', '{}', 404)
+    fails(press(ACTION), 'Nexus Mods no tiene página de este juego')
+    same(#asked, 1)
+end)
+
 test('only a PC game has the button', function()
     modded()
     same(view('game.context_actions').payload.actions[1].label, 'Buscar sus mods en Nexus Mods')

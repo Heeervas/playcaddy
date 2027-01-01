@@ -94,13 +94,14 @@ test('the same game has the same title, but for the name of an edition', functio
         return reply.status ~= 'skipped'
     end
     for _, theirs in ipairs({ 'FARO™: Mar', 'Faro - Mar', 'Faro Mar: Game of the Year Edition', 'Faro Mar GOTY', 'Faro Mar - Digital Deluxe Edition',
-        'Faro Mar (Standard Edition)', 'Faro Mar Gold Edition', 'Faro Mar Premium Edition', 'Faro Mar Ultimate Edition', 'Faro Mar Complete Edition' }) do
+        "Faro Mar Collector's Edition", "Faro Mar Digital Collector’s Edition", 'Faro Mar - Day One Edition', 'Faro Mar Limited Edition',
+        'Faro Mar Digital Premium Edition', 'Faro Mar Digital Ultimate Edition', 'Faro Mar (Standard Edition)', 'Faro Mar Gold Edition', 'Faro Mar Premium Edition', 'Faro Mar Ultimate Edition', 'Faro Mar Complete Edition' }) do
         same(check('Faro Mar', theirs), true, theirs)
         same(check(theirs, 'Faro Mar'), true, theirs)
     end
     for _, theirs in ipairs({ 'Faro', 'Faro Mar 2', 'Faro Mar II', 'Faro Mar Remastered', 'Faro Mar Remake', 'Faro Mar HD', 'Faro Mar Definitive Edition',
         'Faro Mar Enhanced Edition', "Faro Mar Director's Cut", 'Faro Mar Anniversary Edition', 'Faro Mar Redux', 'Faro Mar Deluxe', 'Faro Mar Gold',
-        'Faro Mar 2 Gold Edition', 'Gold Edition', '', caddy.null }) do
+        'Faro Mar 2 Gold Edition', 'Faro Mar Special Edition', 'Faro Mar Legendary Edition', 'Gold Edition', '', caddy.null }) do
         same(check('Faro Mar', theirs), false, tostring(theirs))
     end
     same(check('Gold Edition', 'Deluxe Edition'), false)
@@ -159,6 +160,79 @@ test('expanded searches keep the original spelling first and preserve the suffix
     end
     same(caddy.metadata.search_names({ name = 'MHW' }), { 'MHW' })
     same(caddy.metadata.search_names({ name = 'Returnal' }), { 'Returnal' })
+end)
+
+test('only a link that he saved may have another title', function()
+    library({ id = 7, name = 'Skyrim' })
+    local searched
+    work = function(request)
+        caddy.metadata.check_title(request.game, 'The Elder Scrolls V: Skyrim Special Edition', searched)
+        return { ok = true }
+    end
+    skips(press('x'), 'no_match', 'Faro ha contestado con otro juego que se llama «The Elder Scrolls V: Skyrim Special Edition»')
+    searched = true
+    same(press('x').reason, 'no_match')
+    searched = false
+    same(press('x'), { ok = true })
+end)
+
+test('the marks of a dump are not part of the title, and nothing else in brackets is lost', function()
+    for name, title in pairs({
+        ['Super Mario World (USA)'] = 'Super Mario World', ['Faro (Europe) (En,Fr,De)'] = 'Faro', ['Faro (USA, Europe) (Rev 1) [!]'] = 'Faro',
+        ['Faro (Japan) (v1.1) [b1]'] = 'Faro', ['Faro (World) (Rev A)'] = 'Faro', ['Faro (Europe) (En-GB,Pt-BR)'] = 'Faro', ['Faro (U) [!]'] = 'Faro',
+    }) do
+        same(caddy.metadata.search_names({ name = name }), { title }, name)
+        same(caddy.metadata.choose({ name = name }, { { name = title } }, true).name, title, name)
+    end
+    for _, name in ipairs({ 'Faro (2017)', 'Faro (Classic)', 'Faro (USA) Tour', 'Faro (Disc 1)', 'Faro (Part 2, USA)', '(USA)', 'Faro [Remix]', 'Faro ()' }) do
+        same(caddy.metadata.search_names({ name = name }), { name }, name)
+    end
+    same(caddy.metadata.search_names({ name = 'GTA 2 (USA)' }), { 'GTA 2', 'Grand Theft Auto 2' })
+    same(caddy.metadata.choose({ name = 'Faro 2 (USA)' }, { { name = 'Faro' }, { name = 'Faro Mar (USA)' } }, true), nil)
+end)
+
+test('an artwork search says why it found nothing and what came close, and a refresh stays as it was', function()
+    library({ id = 7, name = 'The Elder Scrolls V', release_date = '2011', links = json_array({ { url = 'https://faro.test/game/9' } }) })
+    local rows, seen = {}, nil
+    function media_search(raw)
+        return caddy.media_search(raw, function(p)
+            seen = p.game
+            caddy.metadata.choose(p.game, rows)
+        end)
+    end
+    local function found(name, id, date)
+        return { name = name, dates = { date }, link = id and 'https://faro.test/game/' .. id }
+    end
+    rows = { found('The Elder Scrolls V: Skyrim Special Edition', 1, '2016-10-28'), found('No page'), found('<b>Morrowind</b>', 2), found('Again', 1),
+        found('A', 3), found('B', 4), found('C', 5), found('D', 6) }
+    same(search_art({ 'cover' }), { ok = true, candidates = json_array(), reason = 'no_match',
+        message = 'Faro no tiene ningún juego que se llame exactamente así', suggestions = {
+            { name = 'The Elder Scrolls V: Skyrim Special Edition', url = 'https://faro.test/game/1', year = 2016 },
+            { name = '(b)Morrowind(/b)', url = 'https://faro.test/game/2' }, { name = 'A', url = 'https://faro.test/game/3' },
+            { name = 'B', url = 'https://faro.test/game/4' }, { name = 'C', url = 'https://faro.test/game/5' } } })
+    work = function(request)
+        return { ok = true, id = caddy.metadata.choose(request.game, rows).link }
+    end
+    skips(press('x'), 'no_match', 'Faro no tiene ningún juego que se llame exactamente así')
+    -- Of two with his title only those two are offered.
+    row.name, row.release_date = 'Prey', nil
+    rows = { found('Prey', 1, '2006-07-11'), found('Prey', 2, '2017-05-05'), found('Prey for the Gods', 3) }
+    local reply = search_art({ 'cover' })
+    same(reply.reason, 'ambiguous')
+    same(#reply.suggestions, 2)
+    same(reply.suggestions[2].year, 2017)
+    rows = {}
+    same(search_art({ 'cover' }).suggestions, nil, 'nothing came close, and nothing is left of the last search')
+    -- What he types takes the place of the title, and of the link and the year that belong to it.
+    local function typed(query)
+        return json_decode(media_search(json_encode({ game_id = 7, game = row, roles = json_array({ 'cover' }), query = query })))
+    end
+    rows = { found('Skyrim', 1) }
+    same(typed('Skyrim'), { ok = true, candidates = json_array() })
+    same(seen, { id = 7, name = 'Skyrim' })
+    for _, bad in ipairs({ '', ' ', 'a\nb', string.rep('a', 257), 5 }) do
+        same(typed(bad).ok, false)
+    end
 end)
 
 test('between an edition and the game itself it takes the one with his title', function()

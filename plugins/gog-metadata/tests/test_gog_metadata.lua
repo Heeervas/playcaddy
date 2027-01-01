@@ -109,12 +109,14 @@ local function linked_game(name)
     on('https://catalog.gog.com/v1/catalog?', CATALOG)
 end
 
-test('a link needs the same title, an own copy does not', function()
+test('neither a link nor an own copy needs the same title', function()
     linked_game('Moonlit Harbor 2')
-    skips(press(ACTION), 'no_match', 'el enlace a GOG de este juego lleva a otro que se llama «Moonlit Harbor 2 — Remastered»')
-    same(row.description, nil)
-    linked_game('Moonlit Harbor 2 Remastered')
     same(press(ACTION).ok, true)
+    assert(row.description)
+    row.links, row.name = nil, 'Moonlit Harbor'
+    local found = search_art({ 'cover' })
+    same(found.reason, 'no_match')
+    assert(found.suggestions[1].url:find('^https://www%.gogdb%.org/product/%d+$'))
 end)
 
 test('a record of another game changes nothing', function()

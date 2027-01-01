@@ -1,6 +1,6 @@
 # GG.deals prices
 
-`gg-deals.refresh` keeps what a Steam game costs now and the least it has cost, in official shops and in key shops, in euros.
+`gg-deals.refresh` keeps what a game of his Steam library, or one with a link to its Steam page, costs now and the least it has cost, in official shops and in key shops, in euros.
 
 The app adds his key (of GG.deals) to each request; the plugin only has a word that stands for it.
 

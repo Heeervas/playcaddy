@@ -6,7 +6,7 @@ studio and publisher. Its pictures come from addresses that carry the account, s
 The app adds his key (his account, and the developer account that ScreenScraper asks of every program) to each request; the plugin only has a word that stands for it.
 
 ## Which game it is
-The library has no file of the game to identify it by, so it searches the title: only the same title counts, of the same platform and at most five years apart when both sides say them.
+The library has no file of the game to identify it by, so it searches the title, without the marks of a dump such as `(USA)`, `(Rev 1)` or `[!]`: only the same title counts, of the same platform and at most five years apart when both sides say them.
 Case, accents, spaces, signs and the name of an edition (such as "Gold Edition" or "GOTY") do not matter; a number, a remaster or a
 remake is another game. If more than one is left, it says so and changes nothing. The record that it reads is the one that it found.
 
