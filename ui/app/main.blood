@@ -7,10 +7,12 @@ priv layer GuiArgs(args: view Vec<str>): std.sys.Env needs { std.sys.Env } {
     ..
 }
 
-priv fn take_mem_trace(mut args: Vec<str>) -> bool {
-    let .Some(index) = args.find_index({ arg => arg == "--mem-trace" }) else { return false }
+priv fn take_switch(mut args: Vec<str>, flag: str) -> bool {
+    let .Some(index) = args.find_index({ arg => arg == flag }) else { return false }
     (try args.remove(index)).is_ok()
 }
+
+priv fn take_mem_trace(mut args: Vec<str>) -> bool { take_switch(mut args, "--mem-trace") }
 
 @derive(Copy)
 priv struct RestartSignal { restart: bool = false }
@@ -39,17 +41,36 @@ priv fn is_updater_helper(exe: str) -> bool {
     exe.ascii_lower_str().ends_with("playcaddy.updater.exe")
 }
 
-priv fn is_interactive_launch(args: Vec<str>) -> bool {
-    if args.len() == 1 && args[0].starts_with("playcaddy://") { return false }
-    for arg in args {
-        if arg is "--version" | "-V" | "--help" | "-h" | "--plugin-host" | "--bench" | "--capture" | "--import-playnite-creds" | "--apply-update" | "--uri" {
-            return false
-        }
+/// Only plain interactive launches may trigger a startup update swap; CLI probes, deep links,
+/// benchmarks, captures, and plugin hosts must never be hijacked.
+priv fn interactive_startup(args: Vec<str>) -> Option<playcaddy.app.Startup> {
+    let .Open(startup) = playcaddy.app.parse_cli(args) else { return .None }
+    if startup.bench != 0 || startup.capture.is_some() || startup.action.is_some() || startup.import_playnite_creds.is_some() {
+        return .None
     }
-    true
+    .Some(startup)
 }
 
-priv fn forwarded_launch_args(args: Vec<str>) -> Vec<str> {
+/// Rebuilds safe relaunch flags from the parsed CLI and resolves relative `--data-dir` against the
+/// original working directory so the helper (whose CWD is the install folder) reopens the same profile.
+priv fn forwarded_startup_args(startup: playcaddy.app.Startup) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if startup.chosen {
+        out.push(if startup.mode == .Fullscreen { "--fullscreen" } else { "--desktop" })
+    }
+    if startup.locale == .EnUs {
+        out.push("--locale")
+        out.push("en_US")
+    }
+    if startup.data_dir is .Some(dir) {
+        let abs = std.path.resolve(dir) ?? dir.clone()
+        out.push("--data-dir")
+        out.push(abs)
+    }
+    out
+}
+
+priv fn forwarded_raw_args(args: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
@@ -89,32 +110,64 @@ priv fn retry_win_replace(replaced: str, replacement: str, backup: str) -> bool 
 
 priv fn win_verify_version(exe: str, expected: str) -> bool needs { playcaddy.winhost.Bridge } {
     let .Some(out) = playcaddy.winhost.probe_version(exe, 10_000u32) else { return false }
-    let text = out.trim()
-    if expected.starts_with("main-") { return !text.is_empty() && text.ascii_lower_str().contains("playcaddy") }
-    text.contains(expected)
+    let words = std.text.split_whitespace(out)
+    let token = words.pop() ?? ""
+    if token.is_empty() { return false }
+    if expected.starts_with("main-") && !token.starts_with("main-") {
+        return out.ascii_lower_str().contains("playcaddy")
+    }
+    token == expected
+}
+
+priv fn relaunch_target(dir: str, forwarded: Vec<str>, skip_startup: bool) needs { playcaddy.winhost.Bridge } {
+    let target_exe = playcaddy.app.join_install(dir, "PlayCaddy.exe")
+    let launch_args: Vec<str> = []
+    if skip_startup { launch_args.push("--no-startup-update") }
+    for a in forwarded { launch_args.push(a.clone()) }
+    let _ = playcaddy.winhost.spawn_detached(target_exe, launch_args, dir, false)
 }
 
 priv fn run_apply_update(exe: str, args: Vec<str>) -> u8 needs { playcaddy.winhost.Bridge, std.sys.Fs, std.sys.Clock } {
     if !(std.os.target() is .Windows) || args.len() < 2 { return 1 }
     let pid = (try std.num.parse_u64(args[1])).ok() ?? return 1
     let relaunch = args.contains("--relaunch")
-    let forwarded = forwarded_launch_args(args)
+    let forwarded = forwarded_raw_args(args)
     let dir = playcaddy.app.install_dir_for(exe)
     if dir.is_empty() { return 1 }
+    let target_exe = playcaddy.app.join_install(dir, "PlayCaddy.exe")
+    let own_pid = playcaddy.winhost.current_pid()
+    let ready = true
     if pid > 0 && pid <= std.u32.MAX.to_u64() {
-        if playcaddy.winhost.wait_pid(pid.to_u32(), 30_000u32) != 0 { return 1 }
-        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
+        if playcaddy.winhost.wait_pid(pid.to_u32(), 30_000u32) != 0 { ready = false }
     }
+    if ready {
+        // Never overwrite while another PlayCaddy.exe instance from the same install is still alive.
+        let waited: u64 = 0
+        while playcaddy.winhost.other_instance_running(target_exe, own_pid) {
+            if waited >= 75 {
+                ready = false
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+            waited += 1
+        }
+    }
+    if !ready {
+        if relaunch { relaunch_target(dir, forwarded, true) }
+        return 1
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
     let applied: Option<str> = try playcaddy.app.apply_staged_update(
         dir,
         { target, pending, backup => retry_win_replace(target, pending, backup) },
         { target, expected => win_verify_version(target, expected) },
     )
-    if applied.is_none() { return 1 }
-    if relaunch {
-        let target_exe = playcaddy.app.join_install(dir, "PlayCaddy.exe")
-        let _ = playcaddy.winhost.spawn_detached(target_exe, forwarded, dir, false)
+    if applied.is_none() {
+        // Always bring the user's app back with one-shot skip so a failed swap can never strand or loop.
+        if relaunch { relaunch_target(dir, forwarded, true) }
+        return 1
     }
+    if relaunch { relaunch_target(dir, forwarded, false) }
     0
 }
 
@@ -124,17 +177,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     if args.len() >= 2 && args[0] == "--apply-update" {
         return provide { playcaddy.winhost.Bridge } { run_apply_update(exe, args) }
     }
-    let forwarded = forwarded_launch_args(args)
-    if std.os.target() is .Windows && is_interactive_launch(args) && !is_updater_helper(exe) {
+    let trace = take_switch(mut args, "--mem-trace")
+    let skip_startup_update = take_switch(mut args, "--no-startup-update")
+    let stripped_args = trace || skip_startup_update
+    let parsed_startup = interactive_startup(args)
+    let forwarded = if parsed_startup is .Some(st) { forwarded_startup_args(st) } else { [] }
+    if std.os.target() is .Windows && parsed_startup.is_some() && !skip_startup_update && !is_updater_helper(exe) {
         let dir = playcaddy.app.install_dir_for(exe)
-        if playcaddy.app.should_apply_on_startup(dir, playcaddy.app.app_version()).is_some() {
-            let launched = provide { playcaddy.winhost.Bridge } { launch_updater_helper(exe, forwarded) }
-            if launched { return 0 }
-        } else {
-            playcaddy.app.cleanup_updater_artifacts(dir)
+        let busy = provide { playcaddy.winhost.Bridge } {
+            playcaddy.winhost.other_instance_running(exe, playcaddy.winhost.current_pid())
+        }
+        if !busy {
+            if playcaddy.app.should_apply_on_startup(dir, playcaddy.app.app_version()).is_some() {
+                let launched = provide { playcaddy.winhost.Bridge } { launch_updater_helper(exe, forwarded) }
+                if launched { return 0 }
+            } else {
+                playcaddy.app.cleanup_updater_artifacts(dir)
+            }
         }
     }
-    let trace = take_mem_trace(mut args)
     let device_entropy = std.sys.Random.bytes(32u64) ?? []
     let work = std.sync.Channel.new<Work>(64)
     let updates = std.sync.Channel.new<Update>(32)
@@ -216,12 +277,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
                         provide { ui.WindowHost, Feedback, Tray, MemoryProbe, playcaddy.app.GameHost.Live, WindowsPrograms, playcaddy.app.GameHost.WithSteam, Native(trace, work, updates, art_work, art_done, bridge, videos, screen, device_entropy, restart_slot) } {
                             if std.os.target() is .Windows {
                                 provide { WindowsKeys(store_clients), WindowsDiscordIpc } {
-                                    if trace { provide { GuiArgs(args) } { playcaddy.app.run_with_keys() } }
+                                    if stripped_args { provide { GuiArgs(args) } { playcaddy.app.run_with_keys() } }
                                     else { playcaddy.app.run_with_keys() }
                                 }
                             } else {
                                 provide { NoKeys, playcaddy.app.NoDiscordIpc } {
-                                    if trace { provide { GuiArgs(args) } { playcaddy.app.run_with_keys() } }
+                                    if stripped_args { provide { GuiArgs(args) } { playcaddy.app.run_with_keys() } }
                                     else { playcaddy.app.run_with_keys() }
                                 }
                             }

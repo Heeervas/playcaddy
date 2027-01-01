@@ -150,6 +150,12 @@ int32_t pc_host_wait_pid(uint32_t pid, uint32_t timeout_ms)
     return -1;
 }
 
+int32_t pc_host_other_instance(const uint8_t *exe, uint32_t own_pid)
+{
+    (void)exe; (void)own_pid;
+    return 0;
+}
+
 int32_t pc_host_replace_file(const uint8_t *replaced, const uint8_t *replacement, const uint8_t *backup)
 {
     (void)replaced; (void)replacement; (void)backup;

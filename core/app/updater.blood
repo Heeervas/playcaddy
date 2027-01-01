@@ -526,16 +526,23 @@ pub fn should_apply_on_startup(dir: str, current: str) -> Option<str> needs { st
 }
 
 /// Best-effort cleanup of leftover helper and backup binaries after a successful startup.
+/// Takes `update_lock` so a concurrent launch can never delete an active `.staging` download,
+/// and preserves `PlayCaddy.exe.bak` if a previous rollback failed (`update-rollback.failed`).
 pub fn cleanup_updater_artifacts(dir: str) needs { std.sys.Fs } {
     if dir.is_empty() { return }
+    let lock = (try update_lock(dir)).ok() ?? return
+    defer std.sys.Fs.Lock.release(move lock)
     if std.sys.Fs.exists(join_install(dir, "update-pending.json")) ?? true { return }
     let _ = remove_best_effort(join_install(dir, "PlayCaddy.updater.exe"))
-    let _ = remove_best_effort(join_install(dir, "PlayCaddy.exe.bak"))
     let _ = remove_best_effort(join_install(dir, "PlayCaddy.exe.staging"))
+    if !(std.sys.Fs.exists(join_install(dir, "update-rollback.failed")) ?? true) {
+        let _ = remove_best_effort(join_install(dir, "PlayCaddy.exe.bak"))
+    }
 }
 
 /// Re-verifies the staged pair immediately before replacement, swaps via `replace(target, pending, backup)`,
 /// verifies the replaced executable via `verify_new(target, version)`, and rolls back on verification failure.
+/// Leaves `PlayCaddy.exe.bak` intact on success for the newly launched process to retire after real startup.
 pub fn apply_staged_update(dir: str, replace: (str, str, str) -> bool, verify_new: (str, str) -> bool) -> str
     needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
     let lock = update_lock(dir)?
@@ -543,21 +550,30 @@ pub fn apply_staged_update(dir: str, replace: (str, str, str) -> bool, verify_ne
     let target = join_install(dir, "PlayCaddy.exe")
     let backup = join_install(dir, "PlayCaddy.exe.bak")
     let marker = join_install(dir, "update-pending.json")
+    let rollback_flag = join_install(dir, "update-rollback.failed")
     remove_update_file(join_install(dir, "PlayCaddy.exe.staging"))?
     let staged = recover_pending(dir, { path, limit => try std.sys.Fs.read_regular_bounded_nofollow(path, limit) }, remove_update_file)?
     if !std.sys.Fs.exists(target)? { fail UpdateError.Failed("missing target executable") }
     remove_update_file(backup)?
     if !replace(target, staged.staged_path, backup) {
+        // Retire marker/pending so a permanent ACL or AV block can never trap startup in a loop.
+        let _ = remove_best_effort(marker)
+        let _ = remove_best_effort(staged.staged_path)
         fail UpdateError.Failed("executable replacement failed")
     }
     if !verify_new(target, staged.version) {
-        let _ = replace(target, backup, "")
+        let restored = replace(target, backup, "")
         let _ = remove_best_effort(marker)
         let _ = remove_best_effort(staged.staged_path)
+        if !restored {
+            let _ = (try std.sys.Fs.write_atomic(rollback_flag, std.bytes.of_str("rollback_failed\n"))).is_ok()
+            fail UpdateError.Failed("replaced executable verification failed; rollback failed")
+        }
+        let _ = remove_best_effort(rollback_flag)
         fail UpdateError.Failed("replaced executable verification failed")
     }
     let _ = remove_best_effort(marker)
     let _ = remove_best_effort(staged.staged_path)
-    let _ = remove_best_effort(backup)
+    let _ = remove_best_effort(rollback_flag)
     staged.version
 }

@@ -221,9 +221,10 @@ test "updater apply_staged_update verifies, retires marker on success, and rolls
         assert std.sys.Fs.read_text("/app/PlayCaddy.exe")? == "old"
         assert !std.sys.Fs.exists("/app/update-pending.json")?
 
-        // Verify clean swap + marker/backup retirement on success
+        // Verify clean swap leaves .bak until new startup calls cleanup_updater_artifacts
         std.sys.write_text("/app/PlayCaddy.exe.pending", "abc")?
         std.sys.write_text("/app/update-pending.json", metadata)?
+        std.sys.write_text("/app/PlayCaddy.updater.exe", "helper")?
         let applied = apply_staged_update("/app", { target, src, bak =>
             let cur = std.sys.Fs.read(target) ?? []
             let _ = try std.sys.Fs.write(bak, cur)
@@ -233,6 +234,40 @@ test "updater apply_staged_update verifies, retires marker on success, and rolls
         assert applied == "0.2.0"
         assert std.sys.Fs.read_text("/app/PlayCaddy.exe")? == "abc"
         assert !std.sys.Fs.exists("/app/update-pending.json")?
+        assert std.sys.Fs.exists("/app/PlayCaddy.exe.bak")?
+        cleanup_updater_artifacts("/app")
+        assert !std.sys.Fs.exists("/app/PlayCaddy.exe.bak")?
+        assert !std.sys.Fs.exists("/app/PlayCaddy.updater.exe")?
+
+        // Persistent replacement failure retires marker/pending so startup never loops
+        std.sys.write_text("/app/PlayCaddy.exe", "abc")?
+        std.sys.write_text("/app/PlayCaddy.exe.pending", "abc")?
+        std.sys.write_text("/app/update-pending.json", metadata)?
+        let replace_failed = try {
+            let _ = apply_staged_update("/app", { _t, _s, _b => false }, { _t, _v => true })?
+            false
+        } catch { UpdateError.Failed("executable replacement failed") => true, _ => ? }
+        assert replace_failed && !std.sys.Fs.exists("/app/update-pending.json")? && !std.sys.Fs.exists("/app/PlayCaddy.exe.pending")?
+
+        // Failed rollback writes update-rollback.failed so cleanup preserves PlayCaddy.exe.bak
+        std.sys.write_text("/app/PlayCaddy.exe", "good")?
+        std.sys.write_text("/app/PlayCaddy.exe.pending", "abc")?
+        std.sys.write_text("/app/update-pending.json", metadata)?
+        let rb_failed = try {
+            let _ = apply_staged_update("/app", { target, src, bak =>
+                if bak.is_empty() { return false }
+                let cur = std.sys.Fs.read(target) ?? []
+                let _ = try std.sys.Fs.write(bak, cur)
+                let next = std.sys.Fs.read(src) ?? []
+                (try std.sys.Fs.write(target, next)).is_ok()
+            }, { _t, _v => false })?
+            false
+        } catch { UpdateError.Failed(_) => true, _ => ? }
+        assert rb_failed && std.sys.Fs.exists("/app/update-rollback.failed")?
+        cleanup_updater_artifacts("/app")
+        assert std.sys.Fs.exists("/app/PlayCaddy.exe.bak")?
+        std.sys.Fs.remove("/app/update-rollback.failed")?
+        cleanup_updater_artifacts("/app")
         assert !std.sys.Fs.exists("/app/PlayCaddy.exe.bak")?
 
         // Same-version startup cleans up stale marker without looping

@@ -1355,6 +1355,39 @@ int32_t pc_host_wait_pid(uint32_t pid, uint32_t timeout_ms)
     return -1;
 }
 
+/* Returns 1 if another process (PID != own_pid) is running the exact executable `exe`, 0 otherwise, -1 on error. */
+int32_t pc_host_other_instance(const uint8_t *exe, uint32_t own_pid)
+{
+    if (exe == NULL || exe[0] == '\0') { return -1; }
+    wchar_t *w_exe = NULL;
+    if (pc_internal_utf8_to_wide((const char *)exe, &w_exe) != PC_OK) { return -1; }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        pc_free(w_exe);
+        return -1;
+    }
+    int32_t found = 0;
+    PROCESSENTRY32W entry = {0};
+    entry.dwSize = sizeof(entry);
+    wchar_t buf[32768];
+    if (Process32FirstW(snap, &entry)) {
+        do {
+            if (entry.th32ProcessID == 0 || entry.th32ProcessID == (DWORD)own_pid) { continue; }
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+            if (proc == NULL) { continue; }
+            DWORD cap = (DWORD)(sizeof(buf) / sizeof(buf[0]));
+            if (QueryFullProcessImageNameW(proc, 0, buf, &cap) && _wcsicmp(buf, w_exe) == 0) {
+                found = 1;
+            }
+            CloseHandle(proc);
+            if (found) { break; }
+        } while (Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    pc_free(w_exe);
+    return found;
+}
+
 /* Atomic same-volume executable swap via ReplaceFileW. `backup` may be empty (rollback). 0 = ok, else Win32 error. */
 int32_t pc_host_replace_file(const uint8_t *replaced, const uint8_t *replacement, const uint8_t *backup)
 {
@@ -1379,6 +1412,20 @@ int32_t pc_host_replace_file(const uint8_t *replaced, const uint8_t *replacement
     }
     BOOL ok = ReplaceFileW(w_replaced, w_replacement, w_backup, REPLACEFILE_WRITE_THROUGH, NULL, NULL);
     DWORD err = ok ? 0 : GetLastError();
+    if (!ok) {
+        if (w_backup != NULL) {
+            /* Partial failure (e.g. ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 = 1177) can leave target moved to backup. */
+            if (GetFileAttributesW(w_replaced) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesW(w_backup) != INVALID_FILE_ATTRIBUTES) {
+                (void)MoveFileExW(w_backup, w_replaced, MOVEFILE_WRITE_THROUGH);
+            }
+        } else {
+            /* Rollback path (no backup requested): fall back to MoveFileExW if target is absent or ReplaceFileW failed. */
+            if (MoveFileExW(w_replacement, w_replaced, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                err = 0;
+            }
+        }
+    }
     pc_free(w_backup);
     pc_free(w_replacement);
     pc_free(w_replaced);
@@ -1436,7 +1483,7 @@ int32_t pc_host_spawn_detached(const uint8_t *exe, const uint8_t *arguments, siz
     return (int32_t)err;
 }
 
-/* Run `<exe> --version` with redirected stdout and bounded timeout (ms). 0 = exited 0, else error. */
+/* Run `<exe> --version` with redirected stdout, suppressed error dialogs, and bounded timeout (ms). */
 int32_t pc_host_probe_version(const uint8_t *exe, uint32_t timeout_ms, uint8_t *output, size_t capacity, uint64_t *out)
 {
     if (out != NULL) { out[0] = 0; out[1] = 0; }
@@ -1473,12 +1520,16 @@ int32_t pc_host_probe_version(const uint8_t *exe, uint32_t timeout_ms, uint8_t *
     si.hStdOutput = wpipe;
     si.hStdError = wpipe;
     PROCESS_INFORMATION pi = {0};
+    DWORD prev_mode = 0;
+    BOOL mode_changed = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX, &prev_mode);
     BOOL ok = CreateProcessW(w_exe, command.text, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    DWORD create_err = ok ? 0 : GetLastError();
+    if (mode_changed) { SetThreadErrorMode(prev_mode, NULL); }
     CloseHandle(wpipe);
     pc_free(command.text);
     pc_free(w_exe);
     if (!ok) {
-        if (out != NULL) { out[1] = GetLastError(); }
+        if (out != NULL) { out[1] = create_err; }
         CloseHandle(rpipe);
         return PC_ERR_OS;
     }
