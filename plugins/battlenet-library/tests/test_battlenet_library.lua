@@ -1,6 +1,7 @@
 test_store({
     plugin = 'battlenet-library', store = 'battlenet', name = 'Battle.net', launcher = 'Battle.net', play = 'Jugar en Battle.net',
     id = 'Pro', other = 'D3', address = 'battlenet://Pro',
+    file = { path = 'installed.json', content = '[{"id":"prometheus","name":"Demo","path":"C:/Demo"}]' },
     web = [[{"gameAccounts":[null,{"titleId":5272175,"localizedGameName":"Online"},{"titleId":17459,"localizedGameName":"Online"}]}]],
 })
 
@@ -48,6 +49,33 @@ test('only a gameAccounts array can be an empty library', function()
     end
     store_with({}, says('{"gameAccounts":[]}'))
     same(sync().proposed, 0)
+end)
+
+-- The same text that the app is tested to write: core/app/plugin_files_tests.blood.
+test('what Battle.net installs gets the code that opens it', function()
+    store_with({ { path = 'installed.json', content = '[{"id":"fenris","name":"","path":"D:\\\\Games\\\\Diablo IV"},{"id":"wow","name":"World of Warcraft","path":"D:\\\\Games\\\\WoW"}]' } })
+    same(sync().ok, true)
+    local found, count = proposed()
+    same(count, 2)
+    same(found.Fen, { store_game_id = 'Fen', name = 'Diablo IV', is_installed = true, install_directory = 'D:\\Games\\Diablo IV' })
+    same(found.WoW.install_directory, 'D:\\Games\\WoW')
+    local function code(uid)
+        store_with({ { path = 'installed.json', content = json_encode(caddy.list({ { id = uid, name = '', path = 'D:/Games/One' } })) } })
+        same(sync().ok, true, uid)
+        local found = proposed()
+        return (next(found))
+    end
+    local codes = { wow_classic = 'WoW_classic', s2_engb = 'S2', S1_enUS = 'S1', hs_beta = 'WTCG', heroes = 'Hero', osi = 'OSI', pinta = 'PNTA' }
+    for uid, expected in pairs(codes) do same(code(uid), expected, uid) end
+    for _, uid in ipairs({ 'wow_beta', 'prometheus_test', 'heroes_ptr', 'unknown', '' }) do same(code(uid), nil, uid) end
+end)
+
+test('a game on this PC and in his account is one', function()
+    store_with({ { path = 'installed.json', content = '[{"id":"wow","name":"","path":"D:/Games/WoW"}]' } },
+        says('{"gameAccounts":[{"titleId":5730135,"localizedGameName":"World of Warcraft®"},{"titleId":17459}]}'))
+    same(sync().ok, true)
+    local found, count = proposed()
+    same({ count, found.WoW.is_installed, found.D3.is_installed }, { 2, true })
 end)
 
 finish_tests()

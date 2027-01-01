@@ -965,6 +965,12 @@ local function same_folder(a, b)
     return a:gsub('/', '\\'):lower() == b:gsub('/', '\\'):lower()
 end
 
+-- What Steam installs to run games and is not one: redistributables, SteamVR, the Linux runtimes and Proton.
+local EXCLUDED_APPIDS = {
+    ['228980'] = true, ['250820'] = true, ['1070560'] = true, ['1391110'] = true, ['1628350'] = true,
+    ['1493710'] = true, ['1887720'] = true, ['2348590'] = true, ['2805730'] = true,
+}
+
 -- Read every manifest of every Steam library: the installed games by appid, and
 -- whether the scan was complete. Only a complete scan may say that a game is not
 -- installed, so whatever is missing, unreadable or odd makes it incomplete.
@@ -1019,12 +1025,12 @@ local function scan_libraries(steam_root, warnings)
                 break
             end
             local appid = match(name, '^appmanifest_(%d+)%.acf$')
-            if appid then
+            if appid and not EXCLUDED_APPIDS[appid] then
                 listed[appid] = true
             end
         end
         for appid in pairs(folder.apps) do
-            if not listed[appid] then
+            if not listed[appid] and not EXCLUDED_APPIDS[appid] then
                 incomplete(steamapps, 'no manifest for app ' .. appid)
                 break
             end

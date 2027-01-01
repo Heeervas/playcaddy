@@ -1062,6 +1062,19 @@ run_test("only_a_complete_scan_reports_uninstalls", function()
     res, proposals = scan(files)
     check(res.local_scan_clean == true and proposals["220"].is_installed == true, "every manifest in the folder counts")
 
+    -- What Steam installs to run games is no game, whether or not its manifest is there.
+    local tools = { "228980", "250820", "1070560", "1391110", "1628350", "1493710", "1887720", "2348590", "2805730" }
+    local with_tools = complete()
+    with_tools["c:/steam/steamapps/libraryfolders.vdf"] = libraries({ "C:\\Steam", "620 228980 1493710" }, { "D:\\Games", "400" })
+    for i = 2, #tools do
+        with_tools[ROOT .. "appmanifest_" .. tools[i] .. ".acf"] = manifest(tonumber(tools[i]), 4)
+    end
+    res, proposals = scan(with_tools)
+    check(res.local_scan_clean == true and res.local_installed == 2, "the tools of Steam are neither games nor missing")
+    for _, id in ipairs(tools) do
+        check(proposals[id] == nil, "a tool of Steam was proposed: " .. id)
+    end
+
     -- A leftover manifest never hides the real install in another library.
     files[other .. "appmanifest_620.acf"] = manifest(620, 0)
     res, proposals = scan(files)

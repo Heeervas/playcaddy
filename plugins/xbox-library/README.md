@@ -1,56 +1,37 @@
 # Xbox Library
 
-**Full Access / Trusted — disabled until explicitly approved in Settings →
-Plugins & Permissions.** An external worker is needed for WinRT and local Gaming
-Services inventory. Run headless with redirected stdio in the launcher's Job
-Object (cleanup and resource limits, **not** a sandbox). The worker never
-launches games, creates windows, opens a login dialog or accesses Playnite.
-
-## Windows x64 package
-
-Use an isolated Python 3.12 build environment with PyInstaller 6 and the four
-Python/WinRT 3.2.1 projections below. From this directory:
-
-```bat
-py -3.12 -m pip install PyInstaller==6.16.0 winrt-Windows.Management.Deployment==3.2.1 winrt-Windows.ApplicationModel==3.2.1 winrt-Windows.Foundation==3.2.1 winrt-Windows.Foundation.Collections==3.2.1
-py -3.12 -m PyInstaller --onedir --console --name xbox-library --specpath build --collect-all winrt src/worker.py
-```
-
-Keep `dist/xbox-library/` intact, including the native WinRT extensions. The
-parent uses `CREATE_NO_WINDOW`, not `--windowed` (which disables stdio). Do not
-commit build output. Offline Linux tests need only Python 3.11+:
-
-```sh
-python3 -B -m unittest discover -s tests -v
-```
+Finds his Xbox and PC Game Pass games on this PC and adds what he played with his account. It reads nothing itself: the app
+tells it (`fs.read`).
 
 ## Sync
 
-`library.sync`, which the app asks for with its button **Actualizar la biblioteca** and once a day, and
-`xbox-library.sync` read the packages of his Windows user (`PackageManager`, with a bounded AppxManifest.xml and MicrosoftGame.config) and the 64-bit HKLM
-`SOFTWARE\Microsoft\GamingServices\PackageRepository\Root` installation subkeys. A package is a game by its
-category, extension, Xbox Live protocol, configuration or Gaming Services entry; one without any of these is missed.
+`library.sync`, which the app asks for with its button **Actualizar la biblioteca** and once a day, and `xbox.sync` read:
 
-- **A game is its package family name** (`Publisher.Name_8wekyb3d8bbwe`), the id under which Playnite filed the Xbox
-  games. Several applications of one family are one game. A registry row with only a title id, and the few imported
-  games filed as `CONSOLE_<title>`, have no family: they are left out, or they would be there twice.
-- The app receives `store_game_id`, `is_installed` and `install_directory`, 50 games at a time, and `name` only for a
-  new game: the one he already sees stays. A new game without a real name is not added.
-- With an account (`auth.request` gives a handle), TitleHub history adds played games with a valid package family.
-  When present, `type` must be `Game` and `devices` must include `PC`. The latest valid play time per family becomes
-  `last_activity`. History never says what is installed or purchased.
-- Everything only adds. What is missing or unreadable is never taken as "not installed".
+- `installed.json`, through `fs.read` with the scope `xbox`: `[{ "family", "title", "path" }]`. The app makes it from the
+  `AppxManifest.xml` and the `MicrosoftGame.config` of each game in the Xbox folders of each drive: the ones in `.GamingRoot` and
+  `XboxGames`;
+- the history of his account (TitleHub), when `auth.request` gives a handle for `xbox-library`: after he signs in from Settings.
 
-**Not tried yet:** live Xbox history and Windows inventory. The tests
-use synthetic packages. How to open an Xbox game (`shell:AppsFolder\<family>!<app>`) is read but not proposed: the
-app would need the permission to store actions that open a program.
+A game is its **package family name** (`Publisher.Name_8wekyb3d8bbwe`), the id under which Playnite filed the Xbox games. The app
+computes it from the name and the publisher of the package, as Windows does. Several titles of one family are one game.
+
+History adds only rows with a valid family. When present, `type` must be `Game` and `devices` must include `PC`. The latest time
+becomes `last_activity`, and a Game Pass title gets that mark. History never says what is installed or purchased.
+
+Games go to `games.propose` 50 at a time. Everything only adds: nothing missing, unreadable or refused is taken as "not installed".
+A game without a name is sent alone: it can only complete one that is already here.
+
+**Left for later:** minutes played and achievements, which an external program brought before, and the packages that only Windows
+can list (WinRT), such as a game in `WindowsApps` outside the Xbox folders. **Not proved yet:** real Xbox folders on Windows and a
+real history.
 
 ## On a game
 
-`game.badges` shows the store, only on games that have this store among their `sources`. `settings.xbox-library` shows the last sync and how many games there are.
+`game.badges` shows the store, only on games that have this store among their `sources`. The app itself opens a game of Xbox by its
+family, so there is no button here. `settings.xbox-library` shows the last sync and how many games there are.
 
-## Wire
+## Tests
 
-One UTF-8 NDJSON request per direction at a time (1 MiB frame limit), as in `docs/contracts/plugin-v1.md`. An optional
-`deadline_ms` is absolute Unix time. A `cancel` notification during a call to the app ends the request once the app
-has answered. Nothing stays between requests.
+From the root of the repository: `scripts/test.sh --plugins`. What all the stores share is `caddy.library` of the kit.
+
+See [LICENSE](LICENSE).

@@ -3,10 +3,16 @@
 namespace playcaddy.app
 
 /// Where a store keeps its files on this PC, as Windows tells: for "epic" its data, for "steam" its program, for
-/// "gog" and "ea" the folder of each game.
+/// "gog" and "ea" the folder of each game, for "xbox" the folders that hold them.
 pub service StorePlaces {
     fn folders(store: str) -> Vec<str> fails { AppError };
+    /// The games that a store names in the registry and in no file.
+    fn entries(_store: str) -> Vec<StoreEntry> fails { AppError } { [] }
 }
+
+/// A game on this PC: its id in the store, its name when something says it, and its folder.
+@derive(Eq)
+pub struct StoreEntry { pub id: str, pub name: str, pub path: str }
 
 pub layer NoPlaces: StorePlaces {
     fn folders(_store: str) -> Vec<str> fails { AppError } { [] }
@@ -43,7 +49,7 @@ priv fn plugin_files(root: str) -> str { std.path.join(root, "plugin-files") }
 priv fn own_folder(root: str, plugin: str) -> str { std.path.join(plugin_files(root), plugin) }
 
 /// The words that mean the files of a store and not a folder of the plugin's.
-priv fn a_store(scope: str) -> bool { EXTRA_STORES.any({ id => id == scope }) || scope is "steam" | "epic" | "gog" | "ea" | "battlenet" | "ubisoft" }
+priv fn a_store(scope: str) -> bool { EXTRA_STORES.any({ id => id == scope }) || scope is "steam" | "epic" | "gog" | "ea" | "xbox" | "battlenet" | "ubisoft" }
 
 /// Whether its permissions let it use a folder of its own.
 pub fn has_own_folder(m: playcaddy.model.PluginManifest) -> bool {
@@ -103,11 +109,11 @@ priv fn read_files(app: AppRuntime, manifest: playcaddy.model.PluginManifest, pa
         if manifest.id != "$scope-library" || !path.is_empty() || !op.is_empty() { return .Refuse(.InvalidParams) }
         return store_files(scope)
     }
-    if scope is "epic" | "gog" | "ea" { return if op.is_empty() { store_files(scope) } else { .Refuse(.InvalidParams) } }
+    if scope is "ea" | "xbox" | "battlenet" | "ubisoft" { return if op.is_empty() && path.is_empty() { told_by_app(scope) } else { .Refuse(.InvalidParams) } }
+    if scope is "epic" | "gog" { return if op.is_empty() { store_files(scope) } else { .Refuse(.InvalidParams) } }
     if !(op is "read_file" | "list_dir") { return .Refuse(.InvalidParams) }
     if scope == "steam" { return steam_files(op, path) }
     let .Some(place) = own_place(app.root, manifest.id, path) else { return .Refuse(.InvalidParams) }
-    if scope is "battlenet" | "ubisoft" { return .Refuse(.Unsupported) }
     if op == "list_dir" { list_folder(place, { _ => true }) } else { read_one(place, path) }
 }
 
@@ -145,9 +151,7 @@ priv fn store_files(store: str) -> HostAnswer needs { std.sys.Fs, StorePlaces } 
         }
         folders.append_move(move products)
     }
-    for base in folders {
-        // EA keeps it in a folder of its own inside each game.
-        let folder = if store == "ea" { std.path.join(base, "__Installer") } else { base.clone() }
+    for folder in folders {
         if !real_folder(folder) { continue }
         if EXTRA_STORES.any({ id => id == store }) && !safe_game_directory(folder) { continue }
         if store is "amazon" | "itch" {
@@ -276,6 +280,484 @@ priv fn own_place(root: str, plugin: str, path: str) -> Option<str> needs { std.
     .Some(place)
 }
 
+// ---- What the app tells of a store ----
+
+/// Some stores write what is installed in files that are large or not text, or only in the registry. The app reads
+/// those and tells a plugin the games, as one `installed.json`; nothing that is not there is an error.
+priv fn told_by_app(store: str) -> HostAnswer needs { std.sys.Fs, StorePlaces } {
+    let .Ok(folders) = (try store_folders(store)) else { return .Refuse(.Failed) }
+    let .Ok(entries) = (try StorePlaces.entries(store)) else { return .Refuse(.Failed) }
+    let (items, unreadable) = match store {
+        "ea" => ea_items(folders),
+        "xbox" => xbox_items(folders),
+        "battlenet" => battlenet_items(folders, entries),
+        _ => (entry_items(entries, true), 0u64),
+    }
+    let kept: Vec<str> = []
+    let size: u64 = 2
+    for item in items {
+        size += item.len() + 1
+        if size > ONE_READ || kept.len() >= OWN_FILES { break }
+        kept.push(item.clone())
+    }
+    let file = if kept.is_empty() { "" } else { "{\"path\":\"installed.json\",\"content\":${std.json.encode("[${std.text.join(kept, ",")}]")}}" }
+    answered("{\"files\":[$file],\"has_more\":${kept.len() < items.len()},\"unreadable\":$unreadable}")
+}
+
+/// Whether the folder of a game is there. He may have moved it to another disk behind a link, and nothing is read in it.
+priv fn game_is_there(path: str) -> bool needs { std.sys.Fs } {
+    on_a_drive(path) && (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind != .File && (std.sys.Fs.exists(path) ?? false)
+}
+
+/// A folder as the registry or a store writes it, without quotes, with the separators of Windows and no last one.
+priv fn tidy_folder(raw: str) -> str {
+    let path = raw.replace("\"", "").trim()
+    if path.len() > 1 && path.byte(1) == ':' { path = path.replace("/", "\\") }
+    while path.len() > 3 && (path.ends_with("\\") || path.ends_with("/")) { path = path[..path.len() - 1].clone() }
+    path
+}
+
+/// Each game once, in the order it came; what comes later may only add its name.
+priv fn once_each(entries: Vec<StoreEntry>) -> Vec<StoreEntry> {
+    let out: Vec<StoreEntry> = []
+    for e in entries {
+        let id = e.id.ascii_lower_str()
+        if out.find_index({ o => o.id.ascii_lower_str() == id }) is .Some(at) {
+            if out[at].name.is_empty() { out[at].name = e.name.clone() }
+        } else { out.push(e.clone()) }
+    }
+    out
+}
+
+/// With `named`, a game without a name has that of its folder.
+priv fn entry_items(entries: Vec<StoreEntry>, named: bool) -> Vec<str> needs { std.sys.Fs } {
+    let here = [StoreEntry { path: tidy_folder(e.path), ..e.clone() } for e in entries if game_is_there(tidy_folder(e.path))]
+    let out: Vec<str> = []
+    for e in once_each(here) {
+        let name = if e.name.trim().is_empty() && named { last_part(e.path) } else { e.name.trim().clone() }
+        out.push("{\"id\":${std.json.encode(e.id)},\"name\":${std.json.encode(name)},\"path\":${std.json.encode(e.path)}}")
+    }
+    out
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn value_of(rows: Vec<(str, str)>, key: str) -> str {
+    for (name, value) in rows { if name == key { return value.clone() } }
+    ""
+}
+
+/// Ubisoft Connect, from `name of the key, text` of the registry: `folders` and `names` of what Windows can uninstall,
+/// and `installs` of its own list, whose keys are only the number.
+pub fn ubisoft_entries(folders: Vec<(str, str)>, names: Vec<(str, str)>, installs: Vec<(str, str)>) -> Vec<StoreEntry> {
+    let prefix = "uplay install "
+    let out: Vec<StoreEntry> = []
+    for (key, path) in folders {
+        if !key.ascii_lower_str().starts_with(prefix) { continue }
+        let id = key[prefix.len()..].trim().clone()
+        if digits(id, 20) { out.push(StoreEntry { id, name: value_of(names, key), path: path.clone() }) }
+    }
+    for (id, path) in installs { if digits(id, 20) { out.push(StoreEntry { id: id.clone(), name: "", path: path.clone() }) } }
+    once_each(out)
+}
+
+/// Parts of Battle.net itself.
+priv fn battlenet_program(id: str) -> bool { id.ascii_lower_str() is "" | "agent" | "agent_beta" | "battle.net" | "battle.net_beta" | "bna" }
+
+/// Battle.net, from what Windows can uninstall: the command of a game ends in `--uid=<its id>`.
+pub fn battlenet_entries(commands: Vec<(str, str)>, folders: Vec<(str, str)>, names: Vec<(str, str)>) -> Vec<StoreEntry> {
+    let out: Vec<StoreEntry> = []
+    for (key, command) in commands {
+        let small = command.ascii_lower_str()
+        let .Ok(at) = (try small.find("--uid=")) else { continue }
+        if !small.contains("battle.net") { continue }
+        let tail = command[at + "--uid=".len()..].clone().replace("\"", " ")
+        let rest = tail.trim().split(" ")
+        let id = rest[0].clone()
+        if !battlenet_program(id) { out.push(StoreEntry { id, name: value_of(names, key), path: value_of(folders, key) }) }
+    }
+    out
+}
+
+/// `product.db` has every game; one that is only in the registry is added.
+priv fn battlenet_items(folders: Vec<str>, entries: Vec<StoreEntry>) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let all: Vec<StoreEntry> = []
+    let unreadable: u64 = 0
+    for folder in folders {
+        let path = std.path.join(folder, "product.db")
+        if (try std.sys.Fs.lstat(path)).is_err() { continue }
+        let found: Option<Vec<StoreEntry>> = if (try std.sys.Fs.read_regular_bounded_nofollow(path, PRODUCT_DB_ROOM)) is .Ok(bytes) { product_db_entries(bytes.view_of()) } else { .None }
+        if found is .Some(games) { all.append_cloned(games) } else { unreadable += 1 }
+    }
+    all.append_cloned(entries)
+    (entry_items(all, false), unreadable)
+}
+
+priv const PRODUCT_DB_ROOM: u64 = 4_194_304
+
+/// A field of a protobuf message: a number, or the bytes from `from` to `to`.
+@derive(Copy)
+priv struct ProtoField { tag: u64, number: u64 = 0, from: u64 = 0, to: u64 = 0 }
+
+/// A number of the format and the place after it.
+priv fn proto_number(bytes: [u8], from: u64, to: u64) -> Option<(u64, u64)> {
+    let value: u64 = 0
+    for i in 0..10u64 {
+        if from + i >= to { return .None }
+        let byte = bytes[from + i].to_u64()
+        if i == 9 && byte > 1 { return .None }
+        value = value | ((byte & 127) << (7 * i))
+        if byte < 128 { return .Some((value, from + i + 1)) }
+    }
+    .None
+}
+
+/// None when the message is cut or is not one.
+priv fn proto_fields(bytes: [u8], from: u64, to: u64) -> Option<Vec<ProtoField>> {
+    let out: Vec<ProtoField> = []
+    let at = from
+    while at < to {
+        let (key, next) = proto_number(bytes, at, to)?
+        let tag = key / 8
+        if tag == 0 { return .None }
+        match key % 8 {
+            0 => {
+                let (number, after) = proto_number(bytes, next, to)?
+                out.push(ProtoField { tag, number })
+                at = after
+            },
+            2 => {
+                let (size, start) = proto_number(bytes, next, to)?
+                if size > to - start { return .None }
+                out.push(ProtoField { tag, from: start, to: start + size })
+                at = start + size
+            },
+            1 | 5 => {
+                let size: u64 = if key % 8 == 1 { 8 } else { 4 }
+                if size > to - next { return .None }
+                at = next + size
+            },
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+/// The message in the field `tag`, without fields when it is not there.
+priv fn proto_inside(bytes: [u8], fields: Vec<ProtoField>, tag: u64) -> Option<Vec<ProtoField>> {
+    for f in fields { if f.tag == tag { return proto_fields(bytes, f.from, f.to) } }
+    .Some([])
+}
+
+priv fn proto_text(bytes: [u8], fields: Vec<ProtoField>, tag: u64) -> str {
+    for f in fields { if f.tag == tag { return std.text.from_utf8_lossy(bytes[f.from..f.to]) } }
+    ""
+}
+
+/// The games of Battle.net's `product.db`: in each field 1, its id (1), its code (2), its folder (3.1) and whether it
+/// is installed (4.1.1), as the clients that read it agree. None when it is not that file.
+priv fn product_db_entries(bytes: [u8]) -> Option<Vec<StoreEntry>> {
+    let out: Vec<StoreEntry> = []
+    for product in proto_fields(bytes, 0, bytes.len())? {
+        if product.tag != 1 { continue }
+        let fields = proto_fields(bytes, product.from, product.to)?
+        let id = proto_text(bytes, fields, 1)
+        if battlenet_program(id) || battlenet_program(proto_text(bytes, fields, 2)) { continue }
+        let state = proto_inside(bytes, proto_inside(bytes, fields, 4)?, 1)?
+        // Nothing is written for a "no", so only a state that says something else tells that it is still on its way.
+        if !state.is_empty() && !state.any({ f => f.tag == 1 && f.number == 1 }) { continue }
+        out.push(StoreEntry { id, name: "", path: proto_text(bytes, proto_inside(bytes, fields, 3)?, 1) })
+    }
+    .Some(out)
+}
+
+// ---- XML of a store ----
+
+/// The installer files of EA reach 65 KB, and some games have a manifest larger than that.
+priv const XML_ROOM: u64 = 524_288
+
+/// One tag, its attributes and the text up to the next tag, as they are written. The name is small and without prefix.
+priv struct XmlTag { name: str, attributes: str, text: str }
+
+/// None for a file that is not text. Both ways in which Windows writes it are known by their first bytes.
+priv fn xml_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(path, XML_ROOM)).ok()?
+    if bytes.len() >= 2 && bytes.byte(0) == 255 && bytes.byte(1) == 254 {
+        let units: Vec<u16> = []
+        for i in 1..bytes.len() / 2 { units.push(bytes.byte(2 * i).to_u16() + bytes.byte(2 * i + 1).to_u16() * 256) }
+        return (try std.utf16.utf16_to_utf8_strict(units.view_of())).ok()
+    }
+    (try bytes.to_str()).ok()
+}
+
+/// Where the tag that starts before `from` ends; a `>` inside quotes is part of a text.
+priv fn tag_end(text: str, from: u64) -> Option<u64> {
+    let quote: u8 = 0
+    for i in from..text.len() {
+        let c = text.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } }
+        else if c == '"' || c == '\'' { quote = c }
+        else if c == '>' { return .Some(i) }
+        else if c == '<' { return .None }
+    }
+    .None
+}
+
+priv fn xml_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+/// The tags of a document that have one of these names, in their order. None for a document that is cut, that brings
+/// rules of its own or that closes more than it opened.
+priv fn xml_tags(text: str, wanted: Vec<str>) -> Option<Vec<XmlTag>> {
+    let out: Vec<XmlTag> = []
+    let depth: u64 = 0
+    let opened = false
+    let at: u64 = 0
+    while (try text.find_from("<", at)).ok() is .Some(open) {
+        if text.matches_at(open, "<!--") {
+            at = (try text.find_from("-->", open + 4)).ok()? + 3
+            continue
+        }
+        if text.matches_at(open, "<![CDATA[") {
+            at = (try text.find_from("]]>", open + 9)).ok()? + 3
+            continue
+        }
+        if text.matches_at(open, "<!") { return .None }
+        let close = tag_end(text, open + 1)?
+        at = close + 1
+        if text.matches_at(open, "<?") { continue }
+        if text.matches_at(open, "</") {
+            if depth == 0 { return .None }
+            depth -= 1
+            continue
+        }
+        opened = true
+        let end = open + 1
+        while end < close && !xml_space(text.byte(end)) && text.byte(end) != '/' { end += 1 }
+        let name = text[open + 1..end].clone().ascii_lower_str()
+        if (try name.rfind(":")).ok() is .Some(prefix) { name = name[prefix + 1..].clone() }
+        let empty = text.byte(close - 1) == '/'
+        if !empty { depth += 1 }
+        if !wanted.contains(name) { continue }
+        let next = if empty { at } else { text.find_from("<", at) ?? text.len() }
+        out.push(XmlTag { name, attributes: text[end..close].clone(), text: xml_plain(text[at..next]) })
+    }
+    if opened && depth == 0 { .Some(out) } else { .None }
+}
+
+/// The value of an attribute, "" without it.
+priv fn xml_attribute(tag: XmlTag, name: str) -> str {
+    let text = tag.attributes.clone()
+    let at: u64 = 0
+    while at < text.len() {
+        while at < text.len() && (xml_space(text.byte(at)) || text.byte(at) == '/') { at += 1 }
+        let .Ok(equals) = (try text.find_from("=", at)) else { return "" }
+        let open = equals + 1
+        while open < text.len() && xml_space(text.byte(open)) { open += 1 }
+        if open >= text.len() || !(text.byte(open) == '"' || text.byte(open) == '\'') { return "" }
+        let quote = if text.byte(open) == '"' { "\"" } else { "'" }
+        let .Ok(close) = (try text.find_from(quote, open + 1)) else { return "" }
+        if text[at..equals].trim() == name { return xml_plain(text[open + 1..close]) }
+        at = close + 1
+    }
+    ""
+}
+
+/// What `&amp;` and its like stand for, read once: `&amp;lt;` is the text `&lt;`.
+priv fn xml_plain(raw: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try raw.find_from("&", at)).ok() is .Some(mark) {
+        out.push(raw[at..mark])
+        at = mark + 1
+        let end = raw.find_from(";", at) ?? raw.len()
+        let sign: Option<u32> = if end < raw.len() && end - at <= 8 { xml_sign(raw[at..end]) } else { .None }
+        if sign is .Some(c) {
+            out.push_scalar(c)
+            at = end + 1
+        } else { out.push("&") }
+    }
+    out.push(raw[at..])
+    out.trim()
+}
+
+priv fn xml_sign(name: str) -> Option<u32> {
+    match name { "lt" => return .Some('<'), "gt" => return .Some('>'), "amp" => return .Some('&'), "quot" => return .Some('"'), "apos" => return .Some('\''), _ => () }
+    if name.len() < 2 || !name.starts_with("#") { return .None }
+    let hex = name.byte(1) == 'x' || name.byte(1) == 'X'
+    let from: u64 = if hex { 2 } else { 1 }
+    if from >= name.len() { return .None }
+    let value: u32 = 0
+    for i in from..name.len() {
+        let c = name.byte(i)
+        let digit: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() }
+            else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+            else if hex && c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+            else { return .None }
+        value = value * (if hex { 16 } else { 10 }) + digit
+    }
+    if value < 32 || value > 1_114_111 || (value >= 55_296 && value <= 57_343) { .None } else { .Some(value) }
+}
+
+// ---- EA ----
+
+/// One line for each game of EA, instead of its installer file: a dozen of those do not fit in one answer.
+priv fn ea_items(folders: Vec<str>) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let unreadable: u64 = 0
+    let seen: Set<str> = []
+    for base in folders {
+        let folder = std.path.join(base, "__Installer")
+        if !seen.insert(plain_path(base)) || !real_folder(folder) { continue }
+        let .Ok(entries) = (try std.sys.Fs.list(folder)) else {
+            unreadable += 1
+            continue
+        }
+        for entry in entries {
+            if entry.kind != .File || !store_file("ea", folder, entry.name) { continue }
+            let item: Option<str> = if xml_file(std.path.join(folder, entry.name)) is .Some(text) { ea_item(text, tidy_folder(base)) } else { .None }
+            if item is .Some(line) { out.push(line) } else { unreadable += 1 }
+        }
+    }
+    (out, unreadable)
+}
+
+/// What the installer file says of the game in `folder`. Which of its offers is the game, the plugin decides.
+priv fn ea_item(text: str, folder: str) -> Option<str> {
+    let offer = ""
+    let name = ""
+    let title = ""
+    let place = ""
+    let contents: Vec<str> = []
+    for tag in xml_tags(text, ["offerid", "contentid", "displayname", "gametitle", "installlocation", "installdir"])? {
+        if tag.text.is_empty() { continue }
+        match tag.name {
+            "offerid" => if offer.is_empty() { offer = tag.text.clone() },
+            "contentid" => if contents.len() < 256 { contents.push(tag.text.clone()) },
+            "displayname" => if name.is_empty() { name = tag.text.clone() },
+            // It has the title in every language.
+            "gametitle" => if title.is_empty() || xml_attribute(tag, "locale").ascii_lower_str() == "en_us" { title = tag.text.clone() },
+            _ => if place.is_empty() && on_a_drive(tag.text) { place = tag.text.clone() },
+        }
+    }
+    let fields: Vec<str> = []
+    if !offer.is_empty() { fields.push("\"offerId\":${std.json.encode(offer)}") }
+    fields.push("\"contentIDs\":${std.json.encode(contents)}")
+    fields.push("\"displayName\":${std.json.encode(if name.is_empty() { title } else { name })}")
+    if !place.is_empty() { fields.push("\"installLocation\":${std.json.encode(tidy_folder(place))}") }
+    fields.push("\"path\":${std.json.encode(folder)}")
+    .Some("{${std.text.join(fields, ",")}}")
+}
+
+// ---- Xbox ----
+
+/// The folders that `.GamingRoot`, at the top of a drive, names for the games of Xbox: "RGBX", how many there are in
+/// four bytes, and each name in UTF-16 with a zero after it.
+pub fn gaming_roots(bytes: [u8]) -> Vec<str> {
+    if bytes.len() < 8 || std.text.from_utf8_lossy(bytes[..4]) != "RGBX" { return [] }
+    let count = bytes[4].to_u64() + bytes[5].to_u64() * 256 + bytes[6].to_u64() * 65_536 + bytes[7].to_u64() * 16_777_216
+    let out: Vec<str> = []
+    let units: Vec<u16> = []
+    let at: u64 = 8
+    while at + 1 < bytes.len() && out.len() < std.num.min(count, 16) {
+        let unit = bytes[at].to_u16() + bytes[at + 1].to_u16() * 256
+        at += 2
+        if unit != 0 {
+            units.push(unit)
+            continue
+        }
+        let name = (std.utf16.utf16_to_utf8_strict(units.view_of()) ?? "").replace("/", "\\")
+        units = []
+        while name.starts_with("\\") { name = name[1..].clone() }
+        while name.ends_with("\\") { name = name[..name.len() - 1].clone() }
+        // It is joined to the drive, so it may not leave it.
+        if name.split("\\").all({ part => plain_name(part) }) { out.push(name) }
+    }
+    out
+}
+
+/// The games of Xbox in these folders, each in its own with its package in `Content`.
+priv fn xbox_items(roots: Vec<str>) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let unreadable: u64 = 0
+    let seen: Set<str> = []
+    for root in roots {
+        if !real_folder(root) { continue }
+        let .Ok(games) = (try std.sys.Fs.list(root)) else {
+            unreadable += 1
+            continue
+        }
+        for game in games {
+            let content = std.path.join(std.path.join(root, game.name), "Content")
+            if game.kind != .Dir || !real_folder(content) { continue }
+            let .Ok(files) = (try std.sys.Fs.list(content)) else {
+                unreadable += 1
+                continue
+            }
+            let manifest = files.find_index({ f => f.kind == .File && f.name.ascii_lower_str() == "appxmanifest.xml" })
+            let config = files.find_index({ f => f.kind == .File && f.name.ascii_lower_str() == "microsoftgame.config" })
+            if manifest.is_none() && config.is_none() { continue }
+            let told = xml_at(content, files, manifest)
+            let found: Option<(str, str)> = if manifest.is_some() && told.is_empty() { .None } else { package_game(told, xml_at(content, files, config)) }
+            let .Some((family, title)) = found else {
+                unreadable += 1
+                continue
+            }
+            if family.is_empty() || !seen.insert(family.ascii_lower_str()) { continue }
+            out.push("{\"family\":${std.json.encode(family)},\"title\":${std.json.encode(if title.is_empty() { game.name } else { title })},\"path\":${std.json.encode(content)}}")
+        }
+    }
+    (out, unreadable)
+}
+
+priv fn xml_at(folder: str, files: Vec<std.sys.DirEntry>, at: Option<u64>) -> str needs { std.sys.Fs } {
+    let .Some(i) = at else { return "" }
+    xml_file(std.path.join(folder, files[i].name)) ?? ""
+}
+
+/// The package family and the title in the two files of a package, either "" when it is not there. An addition to
+/// another game has no family here. None when they do not say what package it is.
+priv fn package_game(manifest: str, config: str) -> Option<(str, str)> {
+    let wanted = ["identity", "displayname", "shellvisuals", "application", "mainpackagedependency"]
+    let tags: Vec<XmlTag> = []
+    if !manifest.is_empty() {
+        tags = xml_tags(manifest, wanted.to_vec())?
+        if !tags.any({ t => t.name == "application" }) || tags.any({ t => t.name == "mainpackagedependency" }) { return .Some(("", "")) }
+    }
+    if xml_tags(config, wanted.to_vec()) is .Some(more) { tags.append_move(move more) }
+    let family = ""
+    let title = ""
+    for tag in tags {
+        if tag.name == "identity" && family.is_empty() {
+            let (name, publisher) = (xml_attribute(tag, "Name"), xml_attribute(tag, "Publisher"))
+            if !name.is_empty() && !publisher.is_empty() { family = "${name}_${publisher_id(publisher)}" }
+        }
+        let shown = match tag.name { "displayname" => tag.text.clone(), "shellvisuals" => xml_attribute(tag, "DefaultDisplayName"), _ => "" }
+        // A name that is kept in the resources of the package says nothing here.
+        if title.is_empty() && !shown.ascii_lower_str().starts_with("ms-resource:") { title = shown }
+    }
+    if package_family(family) { .Some((family, title)) } else { .None }
+}
+
+/// What Windows puts after the name of a package for whoever published it: the first 64 bits of the SHA-256 of its
+/// name in UTF-16 and a zero, five bits to a letter.
+pub fn publisher_id(publisher: str) -> str {
+    let letters = "0123456789abcdefghjkmnpqrstvwxyz"
+    let text = std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(publisher) { text.push_u16_le(unit) }
+    let hash = std.crypto.sha256(text.view_of())
+    let bits: u64 = 0
+    for i in 0..8u64 { bits = bits * 256 + hash[i].to_u64() }
+    let out = ""
+    for i in 0..13u64 {
+        let at = if i < 12 { (bits >> (59 - 5 * i)) & 31 } else { (bits & 15) * 2 }
+        out.push(letters[at..at + 1])
+    }
+    out
+}
+
 // ---- Writing ----
 
 /// Puts a file in the plugin's own folder. Whoever reads it finds the old one or the new one, never half.
@@ -363,16 +845,66 @@ priv fn put_own_file(root: str, plugin: str, name: str, bytes: Vec<u8>) -> str n
 /// These scopes expose a projection, never a path supplied by Lua, raw DB
 /// bytes, a connection, account fields or a query chosen by the plugin.
 priv fn local_catalog(scope: str, folder: str) -> Option<(str, bool)> needs { std.sys.Fs } fails { AppError } {
-    let (file, sql) = match scope {
-        "amazon" => ("GameInstallInfo.sqlite", "SELECT ProductId, ProductTitle, InstallDirectory FROM DbSet LIMIT 2001"),
-        "itch" => ("butler.db", "SELECT g.id, g.title, l.path || '/' || c.install_folder_name FROM caves c JOIN games g ON g.id=c.game_id JOIN install_locations l ON l.id=c.install_location_id LIMIT 2001"),
+    let file = match scope {
+        "amazon" => "GameInstallInfo.sqlite",
+        "itch" => "butler.db",
         _ => fail AppError.InvalidAction,
     }
     let path = std.path.join(folder, file)
     let .Ok(info) = (try std.sys.Fs.lstat(path)) else { return .None }
     if info.kind != .File || info.len > PAGED_BYTES { fail AppError.Database }
+    if log_state(path).is_none() && log_index_state(path).is_none() {
+        // A database of no bytes is one without tables.
+        return .Some(if info.len == 0 { ("[]", false) } else { catalog_rows(scope, path)? })
+    }
+    // With the index of a log beside it, as the store leaves it while it is open, a reader on Windows is refused. The
+    // log alone is enough, so both are read into memory and nothing of the store's is locked or changed.
+    let (main, log) = settled_copy(path) ?? fail AppError.Database
+    if main.is_empty() && log.is_empty() { return .Some(("[]", false)) }
+    let rows = provide { std.sys.MemFs } {
+        let copied: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write("/catalog.sqlite", main)?
+            if !log.is_empty() { std.sys.Fs.write("/catalog.sqlite-wal", log)? }
+        }
+        if copied.is_err() { fail AppError.Database }
+        catalog_rows(scope, "/catalog.sqlite")?
+    }
+    .Some(rows)
+}
+
+/// The size and the time of a file, none without it.
+priv fn file_state(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } {
+    let info = (try std.sys.Fs.lstat(path)).ok()?
+    .Some((info.len, info.modified.ns))
+}
+
+priv fn log_state(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } { file_state("$path-wal") }
+
+priv fn log_index_state(path: str) -> Option<(u64, i64)> needs { std.sys.Fs } { file_state("$path-shm") }
+
+/// The database and its log as they were at one moment; none when the store does not stop writing.
+priv fn settled_copy(path: str) -> Option<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } {
+    for _ in 0..3 {
+        let before = (file_state(path), log_state(path))
+        let main = (try std.sys.Fs.read_regular_bounded_nofollow(path, PAGED_BYTES)).ok()?
+        let log: Vec<u8> = []
+        if before.1.is_some() { log = std.bytes.Bytes.into_vec((try std.sys.Fs.read_regular_bounded_nofollow("$path-wal", PAGED_BYTES)).ok()?) }
+        if (file_state(path), log_state(path)) == before { return .Some((std.bytes.Bytes.into_vec(move main), log)) }
+    }
+    .None
+}
+
+/// The installed games of a store's database as JSON, and whether some did not fit.
+priv fn catalog_rows(scope: str, path: str) -> (str, bool) needs { std.sys.Fs } fails { AppError } {
     let db = bsqlite.Database.open(path) catch { _ => fail AppError.Database }
     defer bsqlite.Database.close(move db)
+    // Amazon Games makes its table with the first game.
+    if scope == "amazon" {
+        let tables = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='DbSet'") catch { _ => fail AppError.Database }
+        if tables.is_empty() { return ("[]", false) }
+    }
+    let sql = if scope == "amazon" { "SELECT Id, ProductTitle, InstallDirectory FROM DbSet WHERE Installed = 1 LIMIT 2001" }
+        else { "SELECT g.id, g.title, l.path || '/' || c.install_folder_name FROM caves c JOIN games g ON g.id=c.game_id JOIN install_locations l ON l.id=c.install_location_id LIMIT 2001" }
     let rows = db.query(sql) catch { _ => fail AppError.Database }
     let items: Vec<str> = []
     let size = 2u64
@@ -386,5 +918,5 @@ priv fn local_catalog(scope: str, folder: str) -> Option<(str, bool)> needs { st
         if size > ONE_READ || items.len() >= OWN_FILES { break }
         items.push(item)
     }
-    .Some(("[${std.text.join(items, ",")}]", items.len() < rows.rows.len()))
+    ("[${std.text.join(items, ",")}]", items.len() < rows.rows.len())
 }

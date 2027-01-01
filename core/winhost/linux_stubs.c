@@ -76,6 +76,11 @@ int32_t pc_host_registry(uint32_t for_all, uint32_t inside, const uint8_t *key, 
     (void)for_all; (void)inside; (void)key; (void)value; (void)output; (void)capacity; (void)out;
     return PC_ERR_UNSUPPORTED;
 }
+int32_t pc_host_registry_entries(uint32_t for_all, const uint8_t *key, const uint8_t *value,
+                                 uint8_t *output, size_t capacity, uint64_t *out) {
+    (void)for_all; (void)key; (void)value; (void)output; (void)capacity; (void)out;
+    return PC_ERR_UNSUPPORTED;
+}
 int32_t pc_host_video_start(uint32_t allow_hardware, uint64_t *out) {
     (void)allow_hardware; (void)out; return PC_ERR_UNSUPPORTED;
 }

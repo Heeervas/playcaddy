@@ -1,7 +1,7 @@
 namespace playcaddy.app
 
 priv const DEFAULTS_VERSION: str = "plugins.defaults_version"
-priv const CURRENT_DEFAULTS: str = "8"
+priv const CURRENT_DEFAULTS: str = "9"
 priv const ENABLED: str = "plugins.enabled_plugins"
 priv const DISABLED: str = "plugins.disabled_plugins"
 priv const CONSENTS: str = "plugins.trusted_worker_consents"
@@ -10,11 +10,13 @@ pub const WORKER_CONSENT_RECORDS: str = "plugins.worker_consent_records"
 priv const MAX_WORKER_DIGEST_BYTES: u64 = 128 * 1024 * 1024
 // The initial grants cover these programs, not a different executable using the same id.
 pub const BUNDLED_WORKERS: str = "plugins.bundled_workers"
-priv const WORKERS: [(str, str); 3] = [
-    ("xbox-library", "dist/xbox-library/xbox-library.exe"),
+priv const WORKERS: [(str, str); 2] = [
     ("ludusavi", "dist/ludusavi-worker.exe"),
     ("sunshine", "dist/sunshine-worker.exe"),
 ]
+
+/// These two find the installed games since version 9. Before, without an account, they did nothing and came off.
+priv const LOCAL_V9: [str; 2] = ["ubisoft-library", "battlenet-library"]
 
 priv const EXTRA_STORES: [str; 5] = ["amazon", "riot", "rockstar", "itch", "oculus"]
 
@@ -36,6 +38,7 @@ priv const ARCHIVED_V8: [str; 2] = ["extra-metadata", "simple-game-import"]
 priv fn initial_plugins() -> (Vec<str>, Vec<str>) {
     let enabled: Vec<str> = [
         "steam-library", "epic-library", "gog-library", "ea-library",
+        "xbox-library", "ubisoft-library", "battlenet-library",
         "gamepass-catalog",
         "gog-metadata", "pcgamingwiki-metadata",
         "steam-metadata", "steam-trailers",
@@ -77,8 +80,9 @@ priv fn inherit_now_playing(mut tx: playcaddy.db.Database, root: str) needs { st
     }
 }
 
-/// Only prune enabled IDs retired since this profile was seeded. A separately
-/// installed copy still belongs to the user, as do all explicit opt-outs.
+/// Prune enabled IDs retired since this profile was seeded, and turn on what has begun to work without an account.
+/// A separately installed copy still belongs to the user, as do all explicit opt-outs: what he turned off, and a
+/// list where he left nothing.
 priv fn migrate_defaults(mut tx: playcaddy.db.Database, folder: str, root: str, version: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     if playcaddy.db.get_setting(mut tx, ENABLED)? is .Some(raw) && (try std.json.decode<Vec<str>>(raw)) is .Ok(enabled) {
         let kept: Vec<str> = []
@@ -90,27 +94,31 @@ priv fn migrate_defaults(mut tx: playcaddy.db.Database, folder: str, root: str, 
             kept.push(id.clone())
         }
         if enabled.contains("now-playing") && !kept.contains("now-playing") { inherit_now_playing(mut tx, root)? }
-        if kept.len() != enabled.len() {
-            playcaddy.db.set_setting(mut tx, ENABLED, std.json.encode(kept))?
+        let off = playcaddy.db.get_setting(mut tx, DISABLED)? ?? "[]"
+        if !kept.is_empty() && (try std.json.decode<Vec<str>>(off)) is .Ok(disabled) {
+            for id in LOCAL_V9 { if !disabled.contains(id) && !kept.contains(id) { kept.push(id.clone()) } }
         }
+        if kept != enabled { playcaddy.db.set_setting(mut tx, ENABLED, std.json.encode(kept))? }
     }
-    if version == "1" { retire_play_state_grant(mut tx)? }
+    if version == "1" { retire_worker_grant(mut tx, "play-state")? }
+    // Xbox is a program of Lua now: what he allowed was another one.
+    retire_worker_grant(mut tx, "xbox-library")?
     playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, CURRENT_DEFAULTS)?
 }
 
-priv fn retire_play_state_grant(mut tx: playcaddy.db.Database) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
+priv fn retire_worker_grant(mut tx: playcaddy.db.Database, plugin: str) needs { std.sys.Fs } fails { playcaddy.db.DbError } {
     if playcaddy.db.get_setting(mut tx, BUNDLED_WORKERS)? is .Some(raw) {
         if (try std.json.decode<Vec<str>>(raw)) is .Ok(bundled) {
-            let kept = bundled.filter { id => id != "play-state" }
+            let kept = bundled.filter { id => id != plugin }
             if kept.len() != bundled.len() {
                 playcaddy.db.set_setting(mut tx, BUNDLED_WORKERS, std.json.encode(kept))?
             }
         }
     }
-    if has_consent_record(mut tx, "play-state")? == .Some(false) {
+    if has_consent_record(mut tx, plugin)? == .Some(false) {
         if playcaddy.db.get_setting(mut tx, CONSENTS)? is .Some(raw) {
             if (try std.json.decode<Vec<str>>(raw)) is .Ok(consents) {
-                let kept = consents.filter { id => id != "play-state" }
+                let kept = consents.filter { id => id != plugin }
                 if kept.len() != consents.len() {
                     playcaddy.db.set_setting(mut tx, CONSENTS, std.json.encode(kept))?
                 }
@@ -127,7 +135,7 @@ priv fn seed_plugins(mut db: playcaddy.db.Database, folder: str, root: str) need
     playcaddy.db.Database.with_transaction(mut db, { mut tx: playcaddy.db.Database =>
         let version = playcaddy.db.get_setting(mut tx, DEFAULTS_VERSION)?
         if version is .Some(previous) {
-            if previous is "1" | "2" | "3" | "4" | "5" | "6" | "7" { migrate_defaults(mut tx, folder, root, previous)? }
+            if previous is "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" { migrate_defaults(mut tx, folder, root, previous)? }
             return
         }
         playcaddy.db.set_setting(mut tx, DEFAULTS_VERSION, CURRENT_DEFAULTS)?

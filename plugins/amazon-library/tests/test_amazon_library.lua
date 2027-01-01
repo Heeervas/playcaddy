@@ -89,6 +89,14 @@ test('parses wrapped GameInstallInfo manifests and ignores uninstalled entries',
     same(found['amzn1.adg.product.888'], nil)
 end)
 
+-- What the app tells of an Amazon Games that is installed and has no games, or not even its table yet.
+test('no games in the database of Amazon Games is no error', function()
+    store_with({ { path = 'installed.json', content = '[]' } })
+    same(sync().ok, true)
+    same(#sent, 0)
+    fails(press('amazon.sync'), 'No hay juegos de Amazon Games instalados en este PC')
+end)
+
 test('rejects malformed JSON, traversal commands and unsafe directories', function()
     store_with({ { path = 'D:/Games/Amazon/Bad/Fuel.json', content = '{not json' } })
     fails(sync(), 'No se entendieron los archivos de Amazon Games en este PC')

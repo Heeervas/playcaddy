@@ -90,61 +90,116 @@ priv layer WindowsDiscordIpc: playcaddy.app.DiscordIpc needs { playcaddy.winhost
 }
 
 /// Only names of folders, from where each store writes them when it installs.
-/// `program_data` is read when the app starts, because only the first thread may read the environment.
-priv layer WindowsPlaces(program_data: str): playcaddy.app.StorePlaces needs { playcaddy.winshim.PlatformHost } {
+/// The folders of the PC are read when the app starts, because only the first thread may read the environment.
+priv layer WindowsPlaces(program_data: str, app_data: str, local_data: str): playcaddy.app.StorePlaces needs { playcaddy.winshim.PlatformHost, playcaddy.winhost.Bridge, std.sys.Fs } {
     fn folders(store: str) -> Vec<str> fails { playcaddy.app.AppError } {
         if !std.os.windows() { return [] }
-        if store == "riot" && !program_data.is_empty() { return ["$program_data\\Riot Games"] }
-        if store is "itch" | "amazon" {
-            let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders"
-            let value = if store == "itch" { "AppData" } else { "Local AppData" }
-            let roots = playcaddy.winshim.registry_folders(false, false, key, value) catch { _ => fail playcaddy.app.AppError.Links }
-            let suffix = if store == "itch" { "itch\\db" } else { "Amazon Games\\Data\\Games\\Sql" }
-            let places = ["$root\\$suffix" for root in roots]
-            if store == "amazon" {
-                for root in roots { places.push("$root\\nile") }
-            }
-            return places
-        }
-        if store == "oculus" {
-            let key = "Software\\Oculus VR, LLC\\Oculus\\Libraries"
+        match store {
+            "riot" => below(program_data, ["Riot Games"]),
+            "epic" => below(program_data, ["Epic\\EpicGamesLauncher\\Data\\Manifests", "Epic\\UnrealEngineLauncher"]),
+            "battlenet" => below(program_data, ["Battle.net\\Agent"]),
+            "itch" => below(app_data, ["itch\\db"]),
+            "amazon" => below(local_data, ["Amazon Games\\Data\\Games\\Sql", "nile"]),
             // Path is often a volume GUID. Collect drive-letter fallbacks for mixed libraries too.
-            let places: Vec<str> = []
-            let seen: Set<str> = []
-            for value in ["OriginalPath", "Path"] {
-                let roots = playcaddy.winshim.registry_folders(false, true, key, value) catch { _ => fail playcaddy.app.AppError.Links }
-                for root in roots {
-                    let folder = "$root\\Manifests"
-                    if seen.insert(folder.ascii_lower_str()) { places.push(folder) }
-                }
-            }
-            return places
+            "oculus" => {
+                let roots = registry_places(false, "Software\\Oculus VR, LLC\\Oculus\\Libraries", ["OriginalPath", "Path"])?
+                distinct(["$root\\Manifests" for root in roots])
+            },
+            "xbox" => xbox_folders(),
+            "ea" => ea_folders()?,
+            "steam" => {
+                let found = playcaddy.winshim.registry_folders(false, false, "Software\\Valve\\Steam", "SteamPath") catch { _ => fail playcaddy.app.AppError.Links }
+                [path.replace("/", "\\") for path in found]
+            },
+            "gog" => registry_places(true, "SOFTWARE\\GOG.com\\Games", ["path"])?,
+            "rockstar" => {
+                let places = registry_places(true, "SOFTWARE\\Rockstar Games", ["InstallFolder"])?
+                places.append_move(below(program_data, ["Rockstar Games\\Launcher"]))
+                places
+            },
+            _ => [],
         }
-        if store == "epic" {
-            if program_data.is_empty() { return [] }
-            return ["$program_data\\Epic\\EpicGamesLauncher\\Data\\Manifests", "$program_data\\Epic\\UnrealEngineLauncher"]
-        }
-        // Steam is one program; the others have a key for each game.
-        let (games, key, value) = match store {
-            "steam" => (false, "Software\\Valve\\Steam", "SteamPath"),
-            "rockstar" => (true, "SOFTWARE\\Rockstar Games", "InstallFolder"),
-            "gog" => (true, "SOFTWARE\\GOG.com\\Games", "path"),
-            "ea" => (true, "SOFTWARE\\EA Games", "Install Dir"),
-            _ => return [],
-        }
-        let found = playcaddy.winshim.registry_folders(games, games, key, value) catch { _ => fail playcaddy.app.AppError.Links }
-        let places = [path.replace("/", "\\") for path in found]
-        if store == "rockstar" && !program_data.is_empty() {
-            places.push("$program_data\\Rockstar Games\\Launcher")
-        }
-        places
     }
+    fn entries(store: str) -> Vec<playcaddy.app.StoreEntry> fails { playcaddy.app.AppError } {
+        if !std.os.windows() || !(store is "ubisoft" | "battlenet") { return [] }
+        let folders = named_texts(UNINSTALL, "InstallLocation")?
+        let names = named_texts(UNINSTALL, "DisplayName")?
+        if store == "ubisoft" { return playcaddy.app.ubisoft_entries(folders, names, named_texts("SOFTWARE\\Ubisoft\\Launcher\\Installs", "InstallDir")?) }
+        playcaddy.app.battlenet_entries(named_texts(UNINSTALL, "UninstallString")?, folders, names)
+    }
+}
+
+/// What Windows can uninstall.
+priv const UNINSTALL: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+
+/// None when Windows did not say where `root` is.
+priv fn below(root: str, folders: Vec<str>) -> Vec<str> {
+    if root.is_empty() { return [] }
+    ["$root\\$folder" for folder in folders]
+}
+
+/// Each folder once, whatever its case.
+priv fn distinct(folders: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = []
+    [f.clone() for f in folders if seen.insert(f.ascii_lower_str())]
+}
+
+/// The folders that each key inside `key` names, under any of these values.
+priv fn registry_places(for_all: bool, key: str, values: Vec<str>) -> Vec<str> needs { playcaddy.winshim.PlatformHost } fails { playcaddy.app.AppError } {
+    let places: Vec<str> = []
+    for value in values {
+        for path in playcaddy.winshim.registry_folders(for_all, true, key, value) catch { _ => fail playcaddy.app.AppError.Links } { places.push(path.replace("/", "\\")) }
+    }
+    distinct(places)
+}
+
+/// For each key inside `key`, its name and what `value` says.
+priv fn named_texts(key: str, value: str) -> Vec<(str, str)> needs { playcaddy.winshim.PlatformHost } fails { playcaddy.app.AppError } {
+    let found = playcaddy.winshim.registry_entries(true, key, value) catch { _ => fail playcaddy.app.AppError.Links }
+    [(e.key.clone(), e.value.clone()) for e in found]
+}
+
+/// EA writes its games under the studio that made them, and some only among what Windows can uninstall. There, a game
+/// of EA is known by its installer file.
+priv fn ea_folders() -> Vec<str> needs { playcaddy.winshim.PlatformHost, std.sys.Fs } fails { playcaddy.app.AppError } {
+    let places: Vec<str> = []
+    for studio in ["EA Games", "Respawn", "BioWare"] { places.append_move(registry_places(true, "SOFTWARE\\$studio", ["Install Dir"])?) }
+    for raw in registry_places(true, UNINSTALL, ["InstallLocation"])? {
+        let path = raw.replace("\"", "").trim()
+        // Only on a drive: looking at a share that is off would take long.
+        if path.len() < 4 || path.byte(1) != ':' { continue }
+        if (try std.sys.Fs.lstat("$path\\__Installer\\installerdata.xml")) is .Ok(info) && info.kind == .File { places.push(path) }
+    }
+    without_end(places)
+}
+
+/// Without the last separator, so that one folder written in two ways is one.
+priv fn without_end(folders: Vec<str>) -> Vec<str> {
+    distinct([if f.len() > 3 && f.ends_with("\\") { f[..f.len() - 1].clone() } else { f.clone() } for f in folders])
+}
+
+/// On each drive of this PC, the folders that Xbox wrote at its top, and the one it makes when nobody chooses.
+priv fn xbox_folders() -> Vec<str> needs { playcaddy.winhost.Bridge, std.sys.Fs } {
+    let places: Vec<str> = []
+    for index in 2u32..26 {
+        // It leaves out the drives of the network, which could take long to answer.
+        let guid = Vec.filled<u8>(128, 0u8)
+        let label = Vec.filled<u8>(1024, 0u8)
+        let sizes: Vec<u64> = [0, 0]
+        if playcaddy.winhost.Bridge.storage_volume(index, mut guid, mut label, mut sizes) != 1 { continue }
+        let drive = "${std.text.from_scalar('A' + index)}:"
+        if (try std.sys.Fs.read_regular_bounded_nofollow("$drive\\.GamingRoot", 65_536)) is .Ok(bytes) {
+            for name in playcaddy.app.gaming_roots(bytes.view_of()) { places.push("$drive\\$name") }
+        }
+        if (try std.sys.Fs.lstat("$drive\\XboxGames")) is .Ok(info) && info.kind == .Dir { places.push("$drive\\XboxGames") }
+    }
+    distinct(places)
 }
 
 priv layer WindowsPackages: playcaddy.app.Packages needs { playcaddy.winshim.PlatformHost, std.sys.Fs } {
     fn steam_exe() -> Option<str> {
         if !std.os.windows() { return .None }
-        // registry_folders selects KEY_WOW64_32KEY for HKLM, including WOW6432Node already.
+        // registry_folders reads HKLM as programs of 64 and of 32 bits see it, so WOW6432Node is there already.
         for (machine, value) in [(false, "SteamExe"), (true, "InstallPath")] {
             let paths = playcaddy.winshim.registry_folders(machine, false, "Software\\Valve\\Steam", value) ?? []
             for path in paths {

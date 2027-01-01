@@ -2,6 +2,7 @@ local library, is_object, text = caddy.library, caddy.is_object, caddy.library.t
 
 local battlenet = {
     plugin = 'battlenet-library', store = 'battlenet', name = 'Battle.net', launcher = 'Battle.net', play = 'Jugar en Battle.net',
+    files = { 'installed.json' }, -- the app makes it from `product.db` and the registry of Windows
 }
 
 local ENDPOINT = 'https://account.battle.net/api/games-and-subs'
@@ -46,7 +47,32 @@ local PRODUCTS = {
 -- Both Modern Warfare games have the same ApiId. Prefer the first mapping unless III is explicit.
 local MW3 = { 'PNTA', 'Call of Duty: Modern Warfare III' }
 local CODES = { wow_classic = 'WoW_classic', pnta = MW3[1] }
-for _, product in pairs(PRODUCTS) do CODES[product[1]:lower()] = product[1] end
+local TITLES = { WoW_classic = 'World of Warcraft Classic', PNTA = MW3[2] }
+for _, product in pairs(PRODUCTS) do
+    CODES[product[1]:lower()] = product[1]
+    TITLES[product[1]] = product[2]
+end
+
+-- The id under which Battle.net installs each product -> ProductId, from the same BattleNetGames.cs.
+local INSTALLED = {
+    wow = 'WoW', wow_classic = 'WoW_classic', diablo3 = 'D3', s2 = 'S2', s1 = 'S1', hs_beta = 'WTCG', heroes = 'Hero',
+    prometheus = 'Pro', viper = 'VIPR', odin = 'ODIN', w3 = 'W3', lazarus = 'LAZR', zeus = 'ZEUS', wlby = 'WLBY', osi = 'OSI',
+    rtro = 'RTRO', fore = 'FORE', anbs = 'ANBS', auks = 'AUKS', fen = 'Fen', fenris = 'Fen', d1 = 'D1', w1r = 'W1R', w2r = 'W2R',
+    w1 = 'W1', w2 = 'W2', gryphon = 'GRY', aris = 'ARIS', scorpio = 'SCOR', arkansas = 'ARK', libra = 'LBRA', pinta = 'PNTA',
+    aqua = 'AQUA',
+}
+-- Some ids end in the language. Any other ending is another product, such as a test version.
+local LANGUAGES = {}
+for language in ('enus engb dede eses esmx frfr itit jajp kokr plpl ptbr ptpt ruru thth zhcn zhtw'):gmatch('%a+') do
+    LANGUAGES[language] = true
+end
+
+local function installed_code(uid)
+    if type(uid) ~= 'string' then return nil end
+    uid = uid:lower()
+    local name, language = uid:match('^(.+)_(%a+)$')
+    return INSTALLED[uid] or LANGUAGES[language] and INSTALLED[name] or nil
+end
 
 function battlenet.id(value)
     if type(value) == 'string' and #value <= 32 and value:match('^[A-Za-z][A-Za-z0-9_]*$') then
@@ -57,6 +83,17 @@ end
 function battlenet.address(id)
     local code = CODES[id:lower()]
     return code and 'battlenet://' .. code
+end
+
+-- What Battle.net installs and has no known code is left out, as it is from the account.
+function battlenet.read(file, found)
+    local rows = caddy.decode(file.content)
+    if not caddy.is_list(rows) then return false end
+    for _, row in ipairs(rows) do
+        local code = is_object(row) and installed_code(row.id)
+        if code and not found[code] then found[code] = library.installed(text(row.name) or TITLES[code], row.path) end
+    end
+    return true
 end
 
 function battlenet.games(handle)

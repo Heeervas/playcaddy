@@ -4,7 +4,7 @@ First-party PlayCaddy pilot plugin implementing local Steam library discovery an
 
 ## Capabilities & Privacy
 - **Sandboxed Lua 5.1:** Runs out-of-process via `playcaddy.exe --plugin-host` with zero OS/socket/FFI access.
-- **Read-only Steam FS (`fs.read:steam`):** Parses `steamapps/libraryfolders.vdf` and `steamapps/appmanifest_<appid>.acf` without ever modifying Steam files. The app finds Steam's folder; without Steam on this PC the scan is left out.
+- **Read-only Steam FS (`fs.read:steam`):** Parses `steamapps/libraryfolders.vdf` and `steamapps/appmanifest_<appid>.acf` without ever modifying Steam files. The tools that Steam installs to run games (redistributables, SteamVR, Linux runtimes and Proton) are left out. The app finds Steam's folder; without Steam on this PC the scan is left out.
 - **Allowlisted HTTPS (`net:https`):** Restricted strictly to `api.steampowered.com`, `store.steampowered.com`, and official Steam media CDN hosts (`shared.fastly.steamstatic.com`, `cdn.akamai.steamstatic.com`, `shared.akamai.steamstatic.com`).
 - **Playtime Safety:** Reports Steam Web API playtime as `playtime_baseline_s` (`playtime_merge_policy = "baseline_only_preserve_native"`) so native PlayCaddy session logs are never overwritten.
 - **Zero Modal Dialogs:** All sync progress and warnings report passively through `jobs.progress`.

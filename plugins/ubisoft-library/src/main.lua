@@ -2,6 +2,7 @@ local library, is_object, text = caddy.library, caddy.is_object, caddy.library.t
 
 local ubisoft = {
     plugin = 'ubisoft-library', store = 'ubisoft', name = 'Ubisoft Connect', launcher = 'Ubisoft Connect', play = 'Jugar en Ubisoft Connect',
+    files = { 'installed.json' }, -- the app makes it from the registry of Windows
 }
 
 local ENDPOINT = 'https://public-ubiservices.ubi.com/v1/profiles/me/games'
@@ -16,6 +17,16 @@ function ubisoft.id(value)
 end
 
 function ubisoft.address(id) return 'uplay://launch/' .. id .. '/0' end
+
+function ubisoft.read(file, found)
+    local rows = caddy.decode(file.content)
+    if not caddy.is_list(rows) then return false end
+    for _, row in ipairs(rows) do
+        local id = is_object(row) and ubisoft.id(row.id)
+        if id then found[id] = library.installed(row.name, row.path) end
+    end
+    return true
+end
 
 -- The records of a document: a list, one of the known members or the document itself.
 local function records(document, groups)

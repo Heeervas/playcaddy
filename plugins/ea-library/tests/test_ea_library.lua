@@ -35,7 +35,40 @@ test('the file that EA leaves in each game says its offer and where it is', func
     local game = real('<contentID>71470</contentID><contentID>Origin.OFR.50.0000001</contentID>')['Origin.OFR.50.0000001']
     same({ game.name, game.install_directory }, { 'Demo', 'D:\\EA Games\\Demo' })
     assert(not next(real('<contentID>71470</contentID>')), 'that number is not one of the library')
-    assert(not next(real('<contentID>DR:1</contentID><contentID>DR:2</contentID>')), 'it is not clear which is his')
+    for first, other in pairs({ ['DR:1'] = 'DR:2', ['OFB-EAST:109552299'] = 'Origin.OFR.50.0000002', ['Origin.OFR.50.0000003'] = 'DR:3' }) do
+        local found = real('<contentID>71470</contentID><contentID>' .. first .. '</contentID><contentID>' .. other .. '</contentID>')
+        assert(found[first] and not found[other], 'the first offer is the game, the others its editions')
+    end
+end)
+
+test('an installer file of up to 256 KB is read', function()
+    local function of_size(size)
+        local start, rest = '<game><offerId>O:1</offerId><gameTitle>Large</gameTitle><!--', '--></game>'
+        return on_pc('installerdata.xml', start .. (' '):rep(size - #start - #rest) .. rest)['O:1']
+    end
+    same(of_size(262144).name, 'Large')
+    assert(not of_size(262145))
+end)
+
+-- The same text that the app is tested to write: core/app/plugin_files_tests.blood.
+test('the games that the app tells, all in one file', function()
+    store_with({ { path = 'installed.json', content = '[{"contentIDs":["71470","Origin.OFR.50.0000001","Origin.OFR.50.0000002"],"displayName":"Nova & Co","path":"D:\\\\Games\\\\Nova"},'
+        .. '{"offerId":"OFB-EAST:42","contentIDs":[],"displayName":"Faro","installLocation":"E:\\\\Games\\\\Faro","path":"D:\\\\Games\\\\Faro"},'
+        .. '{"contentIDs":["71471"],"displayName":"No offer","path":"D:\\\\Games\\\\Other"}]' } })
+    same(sync().ok, true, 'one without an offer is no error')
+    local found, count = proposed()
+    same(count, 2)
+    same({ found['Origin.OFR.50.0000001'].name, found['Origin.OFR.50.0000001'].install_directory }, { 'Nova & Co', 'D:\\Games\\Nova' })
+    same({ found['OFB-EAST:42'].name, found['OFB-EAST:42'].install_directory }, { 'Faro', 'E:\\Games\\Faro' })
+    store_with({ { path = 'installed.json', content = '{"offerId":"O:3","gameTitle":"Alone","installDir":"D:/Games/Alone"}' } })
+    same(sync().ok, true)
+    same({ proposed()['O:3'].name, proposed()['O:3'].install_directory }, { 'Alone', 'D:/Games/Alone' })
+    for _, content in ipairs({ '5', '[5]', '[{"displayName":"No ids"}]', '<game/>' }) do
+        store_with({ { path = 'installed.json', content = content } })
+        fails(sync(), 'No se entendieron los archivos de EA App en este PC')
+    end
+    store_with({ { path = 'installed.json', content = '[]' } })
+    same(sync().ok, true)
 end)
 
 test('a purchase that is not active is not a game of his', function()

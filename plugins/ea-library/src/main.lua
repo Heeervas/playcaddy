@@ -3,7 +3,8 @@ local text, folder = library.text, library.folder
 
 local ea = {
     plugin = 'ea-library', store = 'ea', name = 'EA', launcher = 'EA App', play = 'Jugar en EA App',
-    files = { 'installerdata.xml', 'install.json' }, -- the first is in the folder `__Installer` of each game
+    -- The app reads the installer file of each game and tells them together in the first one.
+    files = { 'installed.json', 'installerdata.xml', 'install.json' },
 }
 
 local ENDPOINT = 'https://api1.origin.com/ecommerce2/user/me/entitlements'
@@ -34,7 +35,7 @@ end
 -- Restricted installer XML: consume each tag once. No DTD, external entities,
 -- or searches for a closing tag across an unbounded suffix.
 local function installer(xml)
-    if #xml > 65536 then return nil end
+    if #xml > 262144 then return nil end
     local pos = 1
     local stack, data, root, declared = {}, {}, false, false
     while true do
@@ -68,7 +69,7 @@ local function installer(xml)
                     data.contents[#data.contents + 1] = val
                 elseif val then
                     if key == 'offerId' and data[key] then return nil end
-                    data[key] = val
+                    data[key] = data[key] or val -- the title comes again in each language
                 elseif key == 'offerId' and not data[key] then
                     return nil
                 end
@@ -87,34 +88,48 @@ local function installer(xml)
     if root and #stack == 0 and not xml:find('%S', pos) then return data end
 end
 
--- What EA writes in `contentIDs`: the offers of a game, or numbers of another kind. With several offers, nothing says
--- which one is his.
-local function only_offer(contents)
-    local offer
+-- What EA writes in `contentIDs`: the offers of a game, or numbers of another kind. With several offers, the first is
+-- the game; the others are its editions.
+local function first_offer(contents)
     for _, id in ipairs(contents) do
-        if id:find('^Origin%.OFR%.%d') or id:find('^OFB%-EAST:%d') or id:find('^DR:%d') then
-            if offer and offer ~= id then return nil end
-            offer = id
+        if type(id) == 'string' and (id:find('^Origin%.OFR%.%d') or id:find('^OFB%-EAST:%d') or id:find('^DR:%d')) and ea.id(id) then
+            return id
         end
     end
-    return ea.id(offer)
+end
+
+-- One game as the app or the store writes it. `place` is where its file was. Whether it says what game it is.
+local function add(found, info, contents, place)
+    local id = ea.id(info.offerId) or ea.id(info.offerID) or contents and first_offer(contents)
+    if not id then return contents and true or false end
+    local game = library.installed(text(info.displayName) or info.gameTitle,
+        folder(info.installLocation) or folder(info.installDir) or place, info.installSize)
+    found[id] = found[id] or game
+    return true
+end
+
+-- The games that the app found: a list, or only one.
+local function told_by_app(document, found)
+    local rows, understood = is_object(document) and { document } or document, true
+    if not is_list(rows) and rows == document then return false end
+    for _, row in ipairs(rows) do
+        understood = is_object(row) and add(found, row, is_list(row.contentIDs) and row.contentIDs, folder(row.path)) and understood
+    end
+    return understood
 end
 
 function ea.read(file, found)
     local name, info = library.file_name(file.path), nil
-    if name == 'installerdata.xml' then
+    if name == 'installed.json' then
+        return told_by_app(caddy.decode(file.content), found)
+    elseif name == 'installerdata.xml' then
         info = installer(file.content)
     elseif name == 'install.json' then
         info = caddy.decode(file.content)
     end
     if not is_object(info) then return false end
-    local contents = name == 'installerdata.xml' and info.contents
-    local id = ea.id(info.offerId) or ea.id(info.offerID) or contents and only_offer(contents)
-    if not id then return contents and true or false end
-    local place = folder(info.installLocation) or folder(info.installDir)
-        or file.path:match('^(.*)[/\\]__[Ii]nstaller[/\\]') or file.path:match('^(.*)[/\\]')
-    found[id] = library.installed(text(info.displayName) or info.gameTitle, place, info.installSize)
-    return true
+    return add(found, info, name == 'installerdata.xml' and info.contents,
+        file.path:match('^(.*)[/\\]__[Ii]nstaller[/\\]') or file.path:match('^(.*)[/\\]'))
 end
 
 function ea.games(handle)

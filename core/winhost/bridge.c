@@ -773,19 +773,24 @@ int32_t pc_host_package(const uint8_t *family, uint8_t *output, size_t capacity,
 #define REGISTRY_TEXT_CAPACITY 32768
 #define REGISTRY_NAME_CAPACITY 256
 
-/* Adds one text value as a line, nothing when the key does not have it. */
-static pc_status write_registry_text(HKEY key, const wchar_t *inside, const wchar_t *value,
-                                     wchar_t *text, uint8_t *output, size_t capacity, size_t *used,
-                                     uint32_t *os_error)
+/* Whether this line is already in the output: both views of a key that Windows shares say the same. */
+static bool has_registry_line(const uint8_t *output, size_t used, const uint8_t *line, size_t length)
 {
-    DWORD size = REGISTRY_TEXT_CAPACITY * sizeof(*text);
-    if (RegGetValueW(key, inside, value, RRF_RT_REG_SZ, NULL, text, &size) != ERROR_SUCCESS) {
-        return PC_OK;
+    for (size_t at = 0; at < used;) {
+        const uint8_t *end = memchr(output + at, '\n', used - at);
+        size_t size = (size_t)(end - (output + at));
+        if (size == length && memcmp(output + at, line, length) == 0) {
+            return true;
+        }
+        at += size + 1;
     }
-    /* Each value is one line, so one that has two would be read as two folders. */
-    if (wcspbrk(text, L"\r\n") != NULL) {
-        return PC_OK;
-    }
+    return false;
+}
+
+/* Copies `text` and the byte `last` after it. */
+static pc_status append_registry_text(const wchar_t *text, uint8_t last, uint8_t *output,
+                                      size_t capacity, size_t *used, uint32_t *os_error)
+{
     char *utf8 = NULL;
     pc_status status = wide_to_utf8(text, &utf8, os_error);
     if (status != PC_OK) {
@@ -797,19 +802,79 @@ static pc_status write_registry_text(HKEY key, const wchar_t *inside, const wcha
     } else {
         memcpy(output + *used, utf8, length);
         *used += length;
-        output[(*used)++] = '\n';
+        output[(*used)++] = last;
     }
     pc_free(utf8);
     return status;
 }
 
 /*
- * The text `value` of a key, or with `inside` that of each key directly inside it, one a line.
- * `for_all` is the part of the whole PC as 32 bit programs see it, otherwise his own. Nothing
- * without the key. Only reads. out: bytes written, error.
+ * Adds one text value as a line, nothing when the key does not have it or the line is there already.
+ * With `named` the line starts with the name of the key `inside` and a tab.
  */
-int32_t pc_host_registry(uint32_t for_all, uint32_t inside, const uint8_t *key, const uint8_t *value,
-                         uint8_t *output, size_t capacity, uint64_t *out)
+static pc_status write_registry_text(HKEY key, const wchar_t *inside, bool named,
+                                     const wchar_t *value, wchar_t *text, uint8_t *output,
+                                     size_t capacity, size_t *used, uint32_t *os_error)
+{
+    DWORD size = REGISTRY_TEXT_CAPACITY * sizeof(*text);
+    if (RegGetValueW(key, inside, value, RRF_RT_REG_SZ, NULL, text, &size) != ERROR_SUCCESS) {
+        return PC_OK;
+    }
+    /* Each value is one line, so one that has two would be read as two folders. */
+    if (wcspbrk(text, L"\r\n") != NULL || (named && wcspbrk(inside, L"\t\r\n") != NULL)) {
+        return PC_OK;
+    }
+    size_t start = *used;
+    pc_status status = PC_OK;
+    if (named) {
+        status = append_registry_text(inside, '\t', output, capacity, used, os_error);
+    }
+    if (status == PC_OK) {
+        status = append_registry_text(text, '\n', output, capacity, used, os_error);
+    }
+    if (status != PC_OK || has_registry_line(output, start, output + start, *used - start - 1)) {
+        *used = start;
+    }
+    return status;
+}
+
+/* Adds what one view of the registry says, nothing when it does not have the key. */
+static pc_status read_registry_view(HKEY root, REGSAM view, bool inside, bool named,
+                                    const wchar_t *key, const wchar_t *value, uint8_t *output,
+                                    size_t capacity, size_t *used, uint32_t *os_error)
+{
+    HKEY opened = NULL;
+    LSTATUS result = RegOpenKeyExW(root, key, 0, KEY_READ | view, &opened);
+    if (result == ERROR_FILE_NOT_FOUND) {
+        return PC_OK;
+    }
+    if (result != ERROR_SUCCESS) {
+        return fail_with(os_error, (DWORD)result);
+    }
+    wchar_t *text = malloc(REGISTRY_TEXT_CAPACITY * sizeof(*text));
+    pc_status status = text == NULL ? PC_ERR_OUT_OF_MEMORY : PC_OK;
+    if (status == PC_OK && !inside) {
+        status = write_registry_text(opened, NULL, false, value, text, output, capacity, used,
+                                     os_error);
+    }
+    for (DWORD i = 0; status == PC_OK && inside && i < MAX_REGISTRY_KEYS; i++) {
+        wchar_t name[REGISTRY_NAME_CAPACITY];
+        DWORD length = ARRAYSIZE(name);
+        if (RegEnumKeyExW(opened, i, name, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        status = write_registry_text(opened, name, named, value, text, output, capacity, used,
+                                     os_error);
+    }
+    free(text);
+    RegCloseKey(opened);
+    return status;
+}
+
+/* `for_all` is the part of the whole PC, as programs of 64 bits and of 32 bits see it, once each. */
+static pc_status read_registry(bool for_all, bool inside, bool named, const uint8_t *key,
+                               const uint8_t *value, uint8_t *output, size_t capacity,
+                               uint64_t *out)
 {
     out[0] = 0;
     out[1] = 0;
@@ -822,39 +887,35 @@ int32_t pc_host_registry(uint32_t for_all, uint32_t inside, const uint8_t *key, 
         return PC_ERR_INVALID_ARG;
     }
     uint32_t os_error = 0;
-    HKEY root = for_all ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
-    REGSAM access = KEY_READ | (for_all ? KEY_WOW64_32KEY : 0);
-    HKEY opened = NULL;
-    LSTATUS result = RegOpenKeyExW(root, wide_key, 0, access, &opened);
-    if (result == ERROR_FILE_NOT_FOUND) {
-        return PC_OK;
-    }
-    if (result != ERROR_SUCCESS) {
-        pc_status failed = fail_with(&os_error, (DWORD)result);
-        out[1] = os_error;
-        return failed;
-    }
-    wchar_t *text = malloc(REGISTRY_TEXT_CAPACITY * sizeof(*text));
     size_t used = 0;
-    pc_status status = text == NULL ? PC_ERR_OUT_OF_MEMORY : PC_OK;
-    if (status == PC_OK && !inside) {
-        status = write_registry_text(opened, NULL, wide_value, text, output, capacity, &used,
-                                     &os_error);
+    HKEY root = for_all ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    pc_status status = read_registry_view(root, for_all ? KEY_WOW64_64KEY : 0, inside, named,
+                                          wide_key, wide_value, output, capacity, &used, &os_error);
+    if (status == PC_OK && for_all) {
+        status = read_registry_view(root, KEY_WOW64_32KEY, inside, named, wide_key, wide_value,
+                                    output, capacity, &used, &os_error);
     }
-    for (DWORD i = 0; status == PC_OK && inside && i < MAX_REGISTRY_KEYS; i++) {
-        wchar_t name[REGISTRY_NAME_CAPACITY];
-        DWORD length = ARRAYSIZE(name);
-        if (RegEnumKeyExW(opened, i, name, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
-            break;
-        }
-        status = write_registry_text(opened, name, wide_value, text, output, capacity, &used,
-                                     &os_error);
-    }
-    free(text);
-    RegCloseKey(opened);
     out[0] = used;
     out[1] = os_error;
     return status;
+}
+
+/*
+ * The text `value` of a key, or with `inside` that of each key directly inside it, one a line.
+ * `for_all` is the whole PC, otherwise his own part. Nothing without the key. Only reads.
+ * out: bytes written, error.
+ */
+int32_t pc_host_registry(uint32_t for_all, uint32_t inside, const uint8_t *key, const uint8_t *value,
+                         uint8_t *output, size_t capacity, uint64_t *out)
+{
+    return read_registry(for_all != 0, inside != 0, false, key, value, output, capacity, out);
+}
+
+/* The text `value` of each key directly inside `key`, as lines of `name<TAB>text`. As above. */
+int32_t pc_host_registry_entries(uint32_t for_all, const uint8_t *key, const uint8_t *value,
+                                 uint8_t *output, size_t capacity, uint64_t *out)
+{
+    return read_registry(for_all != 0, true, true, key, value, output, capacity, out);
 }
 
 /* ---- Video ----------------------------------------------------------------------------- */
