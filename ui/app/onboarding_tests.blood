@@ -1,81 +1,298 @@
 namespace playcaddy.gui
 
-test "onboarding: fresh empty profile opens at step 0 with recommended setup, populated library stays quiet" {
-    let live = hub_fixture()?
-    // Populated library -> onboarding stays inactive automatically
-    onboarding_sync(mut live)
-    assert !live.state.chrome.hub.home.onboarding.active
+priv fn onboarding_row(id: i64, name: str, source: str) -> playcaddy.model.GameSummary {
+    playcaddy.model.GameSummary {
+        id,
+        legacy_guid: "test-guid-$id",
+        name: name.clone(),
+        sorting_name: name.clone(),
+        primary_source: source.clone(),
+        is_installed: true,
+        is_favorite: false,
+        is_hidden: false,
+        effective_playtime_s: 0,
+        last_activity: "",
+        cover_path: "",
+        hltb_main_s: .None,
+        hltb_extra_s: .None,
+        hltb_completionist_s: .None,
+    }
+}
 
-    // Fresh empty profile -> onboarding activates at step 0 with Alberto's recommended setup
+test "onboarding: fresh empty profile routes to Hub and stays active after background local sync populates rows" {
+    let live = shell_fixture()?
+    live.rows.clear()
+    live.state.chrome.page = .Library
+    live.hub.onboarding_done = false
+    live.hub.onboarding_boot_decided = false
+    live.hub.onboarding_settings_loaded = false
+
+    // Settings arrive first (drawer not ready yet -> does not decide boot prematurely).
+    settings_load(mut live, [])
+    assert !live.hub.onboarding_boot_decided
+    assert live.state.chrome.page == .Library
+
+    // Drawer finishes startup (`ready = true`, `settings_plugins`) -> one-shot boot decision routes to Hub -> Inicio!
+    live.drawer.ready = true
+    settings_plugins(mut live)
+    assert live.hub.onboarding_boot_decided
+    assert live.state.chrome.page == .Hub && live.state.chrome.hub.tab == 0
+    assert live.state.chrome.hub.home.onboarding.active
+    assert live.state.chrome.hub.home.onboarding.detected_total == 0
+    assert live.state.chrome.hub.home.onboarding.detected_stores.is_empty()
+
+    // Background local sync (`daily_sync` / `update_rows`) populates games -> onboarding MUST stay active and update live store counts!
+    update_rows(mut live, [
+        onboarding_row(10, "Hades", "Steam"),
+        onboarding_row(11, "Balatro", "Steam"),
+        onboarding_row(12, "Hollow Knight", "Steam"),
+        onboarding_row(13, "Halo Infinite", "Xbox"),
+        onboarding_row(14, "Star Wars Jedi", "EA"),
+        onboarding_row(15, "Witcher 3", "GOG"),
+    ])
+    let ob = live.state.chrome.hub.home.onboarding
+    assert ob.active && ob.step == 0
+    assert ob.detected_total == 6
+    assert ob.detected_stores.len() == 4
+    assert ob.detected_stores[0] == ("Steam", 3)
+
+    // Even a subsequent Hub Home snapshot arrival keeps onboarding open until explicit dismiss/finish.
+    hub_update(mut live, HubAnswer { ask: .Home, data: .Home(playcaddy.renderer.HubHome {}) })
+    assert live.state.chrome.hub.home.onboarding.active
+    assert live.state.chrome.hub.home.onboarding.detected_total == 6
+}
+
+test "onboarding: existing populated profile auto-marks onboarding_done and stays on Library" {
+    let live = shell_fixture()?
+    live.state.chrome.page = .Library
+    live.hub.onboarding_done = false
+    live.hub.onboarding_boot_decided = false
+    live.hub.onboarding_settings_loaded = false
+    live.pending.clear()
+
+    settings_load(mut live, [])
+    live.drawer.ready = true
+    settings_plugins(mut live)
+
+    assert live.hub.onboarding_boot_decided
+    assert live.hub.onboarding_done
+    assert live.state.chrome.page == .Library
+    assert !live.state.chrome.hub.home.onboarding.active
+    // Persisted onboarding.completed = "true" so existing users are never hijacked.
+    assert live.pending.any({ w =>
+        w is .Drawer(.Settings(entries)) && entries.any({ e => e.0 == ONBOARDING_DONE && e.1 == "true" })
+    })
+}
+
+test "onboarding: Step 0 local scan, Playnite creds import, migration shortcut, presets, ubisoft/battlenet and rubylight" {
+    let live = hub_fixture()?
     live.rows.clear()
     live.hub.onboarding_done = false
     live.hub.onboarding.selected.clear()
     onboarding_sync(mut live)
+    live.pending.clear()
+
+    // Recommended setup includes ubisoft-library & battlenet-library (both scan local installs!)
     let ob = live.state.chrome.hub.home.onboarding
     assert ob.active && ob.step == 0
     assert ob.selected.contains("steam-library")
     assert ob.selected.contains("epic-library")
+    assert ob.selected.contains("battlenet-library")
+    assert ob.selected.contains("ubisoft-library")
     assert ob.selected.contains("igdb-metadata")
     assert ob.selected.contains("steamgriddb")
     assert ob.selected.contains("success-story")
-    assert !ob.selected.contains("battlenet-library")
     assert !ob.selected.contains("nexus-mods")
-}
+    assert !ob.selected.contains("rubylight")
 
-test "onboarding: presets, toggles, save persistence, sync trigger, and reopen" {
-    let live = hub_fixture()?
-    live.rows.clear()
-    live.hub.onboarding_done = false
-    live.hub.onboarding.selected.clear()
-    onboarding_sync(mut live)
+    // Step 0: Detectar locales ahora triggers InstalledScan WITHOUT closing onboarding
+    hub_message(mut live, .Onboarding(.ScanLocal), 1)
+    assert live.state.chrome.hub.home.onboarding.active
+    assert live.pending.any({ w => w is .Drawer(.Refresh(.InstalledScan, .None)) })
+
+    // Step 0: Importar claves y Ludusavi de Playnite dispatches PlayniteCreds("") WITHOUT closing onboarding
     live.pending.clear()
+    hub_message(mut live, .Onboarding(.ImportPlayniteCreds), 2)
+    assert live.state.chrome.hub.home.onboarding.active
+    assert live.pending.any({ w => w is .Drawer(.PlayniteCreds("")) })
+
+    // Step 0: Abrir migración opens Desktop Settings drawer at category 3
+    hub_message(mut live, .Onboarding(.OpenSettings(3)), 3)
+    assert live.desktop.overlay == .Some(.Settings)
+    assert live.state.chrome.drawer.settings.category == 3
+    live.desktop.overlay = .None
 
     // Minimal preset leaves only Steam + key-free metadata
-    hub_message(mut live, .Onboarding(.PresetMinimal), 1)
+    hub_message(mut live, .Onboarding(.PresetMinimal), 4)
     assert live.state.chrome.hub.home.onboarding.selected.contains("steam-library")
     assert live.state.chrome.hub.home.onboarding.selected.contains("steam-metadata")
     assert !live.state.chrome.hub.home.onboarding.selected.contains("igdb-metadata")
 
-    // Recommended preset restores curated stack; toggling item 0 turns steam-library off and back on
-    hub_message(mut live, .Onboarding(.PresetRecommended), 2)
-    assert live.state.chrome.hub.home.onboarding.selected.contains("igdb-metadata")
-    hub_message(mut live, .Onboarding(.Toggle(0)), 3)
-    assert !live.state.chrome.hub.home.onboarding.selected.contains("steam-library")
-    hub_message(mut live, .Onboarding(.Toggle(0)), 4)
-    assert live.state.chrome.hub.home.onboarding.selected.contains("steam-library")
+    // Recommended preset keeps ubisoft-library and battlenet-library enabled
+    hub_message(mut live, .Onboarding(.PresetRecommended), 5)
+    assert live.state.chrome.hub.home.onboarding.selected.contains("battlenet-library")
+    assert live.state.chrome.hub.home.onboarding.selected.contains("ubisoft-library")
 
-    // Advance to step 1 and save -> persists enabled/disabled plugins + onboarding.completed and moves to step 2 (API keys)
-    hub_message(mut live, .Onboarding(.Step(1)), 5)
+    // Rubylight and Ludusavi items exist in catalog; toggling rubylight enables and persists it
+    let .Some(ruby_idx) = playcaddy.renderer.ONBOARDING_ITEMS.find_index({ item => item.id == "rubylight" }) else { fail NotFound {} }
+    assert playcaddy.renderer.ONBOARDING_ITEMS[ruby_idx].badge == "Streaming"
+    assert !playcaddy.renderer.ONBOARDING_ITEMS[ruby_idx].is_store
+    let .Some(ludu_idx) = playcaddy.renderer.ONBOARDING_ITEMS.find_index({ item => item.id == "ludusavi" }) else { fail NotFound {} }
+    assert playcaddy.renderer.ONBOARDING_ITEMS[ludu_idx].note.contains("aviso al cerrar")
+
+    hub_message(mut live, .Onboarding(.Toggle(ruby_idx)), 6)
+    assert live.state.chrome.hub.home.onboarding.selected.contains("rubylight")
+
+    // Advance to step 1 and save -> persists enabled/disabled plugins + moves to step 2
+    hub_message(mut live, .Onboarding(.Step(1)), 7)
     assert live.state.chrome.hub.home.onboarding.step == 1
-    hub_message(mut live, .Onboarding(.SaveAndContinue), 6)
+    hub_message(mut live, .Onboarding(.SaveAndContinue), 8)
     assert live.state.chrome.hub.home.onboarding.step == 2
     assert live.state.chrome.hub.home.onboarding.saved
     assert live.hub.onboarding_done
-    assert live.settings.saved().enabled_plugins.contains("steamgriddb")
+    assert live.settings.saved().enabled_plugins.contains("ubisoft-library")
+    assert live.settings.saved().enabled_plugins.contains("battlenet-library")
+    assert live.settings.saved().enabled_plugins.contains("rubylight")
     assert live.settings.saved().disabled_plugins.contains("nexus-mods")
 
-    // Step 2 SyncNow queues a real library sync and dismisses onboarding
+    // Step 2 SyncNow queues a full library sync and dismisses onboarding
     live.pending.clear()
-    hub_message(mut live, .Onboarding(.SyncNow), 7)
+    hub_message(mut live, .Onboarding(.SyncNow), 9)
     assert !live.state.chrome.hub.home.onboarding.active
     assert live.pending.any({ w => w is .Drawer(.Refresh(.LibrarySync, .None)) })
 
     // Reopen works anytime
-    hub_message(mut live, .Onboarding(.Reopen), 8)
+    hub_message(mut live, .Onboarding(.Reopen), 10)
     assert live.state.chrome.hub.home.onboarding.active && live.state.chrome.hub.home.onboarding.step == 0
 }
 
-test "onboarding: keyboard focus stops exist for all three steps" {
+test "onboarding: inline secret masking, SP-12 ready gate, .Field dispatch, and secret wiping on save/step/dismiss/leave-Hub/fullscreen" {
+    let live = hub_fixture()?
+    live.rows.clear()
+    live.hub.onboarding_done = false
+    live.drawer.ready = false
+    live.drawer.fields = [
+        playcaddy.app.PluginField { plugin: "steam-library", key: "api_key", label: "Steam", kind: .Secret, stored: false },
+        playcaddy.app.PluginField { plugin: "steam-library", key: "steam_id", label: "SteamID", kind: .Text, stored: false },
+        playcaddy.app.PluginField { plugin: "igdb-metadata", key: "client_id", label: "Client ID", kind: .Text, stored: false },
+        playcaddy.app.PluginField { plugin: "igdb-metadata", key: "client_secret", label: "Client Secret", kind: .Secret, stored: false },
+        playcaddy.app.PluginField { plugin: "steamgriddb", key: "api_key", label: "SGDB", kind: .Secret, stored: false },
+        playcaddy.app.PluginField { plugin: "gg-deals", key: "api_key", label: "GG", kind: .Secret, stored: false },
+    ]
+    onboarding_sync(mut live)
+    hub_message(mut live, .Onboarding(.Step(2)), 1)
+
+    // SP-12: before drawer.ready, fields_ready is false so UI shows "Cargando…" instead of "Sin clave"
+    assert !live.state.chrome.hub.home.onboarding.fields_ready
+    assert live.state.chrome.hub.home.onboarding.key_cards.len() == 4
+    assert !live.state.chrome.hub.home.onboarding.key_cards[0].all_stored
+
+    // Once drawer.ready becomes true, fields_ready flips true
+    live.drawer.ready = true
+    onboarding_sync(mut live)
+    assert live.state.chrome.hub.home.onboarding.fields_ready
+
+    // Type Steam Web API Key via masked StoreTokenText -> NEVER enters drawer.typed or plain scene text!
+    let raw_key = "STEAM_SECRET_12345"
+    dispatch_click(mut live, .Drawer(.StoreTokenText("onboarding:steam-library/api_key", playcaddy.renderer.StoreInput { edit: std.Redacted.new(raw_key.clone()) })), 2)
+    assert !live.drawer.typed.contains("steam-library/api_key")
+    assert live.hub.onboarding_secrets.contains("steam-library/api_key")
+    let steam_field = live.state.chrome.hub.home.onboarding.key_cards[0].fields[0]
+    assert steam_field.masked_field.value == "******************"
+    assert !steam_field.masked_field.value.contains("STEAM")
+    assert steam_field.dirty
+
+    // Save Steam Web API Key -> dispatches .Field with secret: true AND wipes onboarding_secrets!
+    live.pending.clear()
+    hub_message(mut live, .Onboarding(.SaveKey(0)), 3)
+    assert !live.hub.onboarding_secrets.contains("steam-library/api_key")
+    assert live.state.chrome.hub.home.onboarding.key_cards[0].fields[0].masked_field.value.is_empty()
+    assert live.pending.any({ w =>
+        w is .Drawer(.Field { plugin: "steam-library", key: "api_key", typed, secret: true })
+            && typed.expose() == raw_key
+    })
+
+    // Simulated DPAPI field reply marks Steam key stored -> green pill reflects stored == true
+    let stored_fields = live.drawer.fields.clone()
+    stored_fields[0].stored = true
+    drawer_update(mut live, .Field { plugin: "steam-library", key: "api_key", typed: std.Redacted.new(raw_key.clone()), result: .Some(.Stored), fields: stored_fields })
+    assert live.state.chrome.hub.home.onboarding.key_cards[0].fields[0].stored
+    assert live.state.chrome.hub.home.onboarding.key_cards[0].all_stored
+
+    // Non-secret SteamID64 validation rejects bad input and dispatches valid 17-digit ID with secret: false
+    dispatch_click(mut live, .Drawer(.FieldText("onboarding", "steam-library/steam_id", "12345")), 4)
+    live.pending.clear()
+    hub_message(mut live, .Onboarding(.SaveKey(1)), 5)
+    assert live.pending.is_empty()
+    assert !live.state.chrome.hub.home.onboarding.key_cards[0].fields[1].problem.is_empty()
+    dispatch_click(mut live, .Drawer(.FieldText("onboarding", "steam-library/steam_id", "76561198000000001")), 6)
+    hub_message(mut live, .Onboarding(.SaveKey(1)), 7)
+    assert live.pending.any({ w =>
+        w is .Drawer(.Field { plugin: "steam-library", key: "steam_id", typed, secret: false })
+            && typed.expose() == "76561198000000001"
+    })
+
+    // Secret wiping on step change
+    dispatch_click(mut live, .Drawer(.StoreTokenText("onboarding:steamgriddb/api_key", playcaddy.renderer.StoreInput { edit: std.Redacted.new("SGDB_SECRET_999") })), 8)
+    assert live.hub.onboarding_secrets.contains("steamgriddb/api_key")
+    hub_message(mut live, .Onboarding(.Step(1)), 9)
+    assert live.hub.onboarding_secrets.is_empty()
+
+    // Secret wiping on leaving .Hub (go to .Library + project)
+    hub_message(mut live, .Onboarding(.Step(2)), 10)
+    dispatch_click(mut live, .Drawer(.StoreTokenText("onboarding:gg-deals/api_key", playcaddy.renderer.StoreInput { edit: std.Redacted.new("GG_SECRET_999") })), 11)
+    assert live.hub.onboarding_secrets.contains("gg-deals/api_key")
+    go(mut live, .Library)
+    project(mut live)
+    assert live.hub.onboarding_secrets.is_empty()
+
+    // Secret wiping on entering fullscreen
+    go(mut live, .Hub)
+    live.state.chrome.hub.tab = 0
+    dispatch_click(mut live, .Drawer(.StoreTokenText("onboarding:igdb-metadata/client_secret", playcaddy.renderer.StoreInput { edit: std.Redacted.new("TWITCH_SECRET_999") })), 12)
+    assert live.hub.onboarding_secrets.contains("igdb-metadata/client_secret")
+    navigate(mut live, .Fullscreen, .None, false, 13)
+    assert live.hub.onboarding_secrets.is_empty()
+    navigate(mut live, .Desktop, .None, false, 14)
+    go(mut live, .Hub)
+    live.state.chrome.hub.tab = 0
+
+    // Secret wiping on dismiss
+    dispatch_click(mut live, .Drawer(.StoreTokenText("onboarding:steamgriddb/api_key", playcaddy.renderer.StoreInput { edit: std.Redacted.new("SGDB_SECRET_777") })), 13)
+    assert live.hub.onboarding_secrets.contains("steamgriddb/api_key")
+    hub_message(mut live, .Onboarding(.Dismiss), 14)
+    assert live.hub.onboarding_secrets.is_empty()
+    assert !live.state.chrome.hub.home.onboarding.active
+}
+
+@tag("gui_native")
+test "onboarding: keyboard focus stops across all 3 steps exist in scene geometry and keep fast_hover paint-only" {
     let live = hub_fixture()?
     live.rows.clear()
     live.state.chrome.hub.home.recent.clear()
     live.hub.onboarding_done = false
+    live.drawer.ready = true
     live.state.chrome.hub.tab = 0
     onboarding_sync(mut live)
+    update_rows(mut live, [onboarding_row(20, "Celeste", "Steam"), onboarding_row(21, "Forza", "Xbox")])
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: WIDE.w, height: 2400.0 })
+
     for step in 0..3u64 {
         hub_message(mut live, .Onboarding(.Step(step)), step + 1)
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(4096, WIDE.w, 2400.0)
+        settle_scene(live, mut scene)
         let rows = playcaddy.renderer.hub_stops(live.state)
         assert rows.len() >= 3
         assert rows[1].len() == 3
+        let stops: Vec<ui.Id> = []
+        for row in rows {
+            for stop in row {
+                let .Some(r) = scene.rect_of(stop.node()) else { fail NotFound {} }
+                assert r.w > 20.0 && r.h > 20.0
+                stops.push(stop.node())
+            }
+        }
+        assert stops.len() >= 5
+        sweep(mut live, mut scene, stops)?
     }
 }
