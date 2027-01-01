@@ -231,33 +231,30 @@ class RubylightWorkerTests(unittest.TestCase):
         game = {"id": 7, "name": "Hades"}
         worker = self.spawn()
 
-        # Before adding anything: editable, PlayCaddy not added, 0 games, deep-link reminder.
+        # Before adding anything: editable, PlayCaddy not added, 0 games, neutral deep-link note.
         card = worker.call("ui.resolve", slot="settings.rubylight")
         rows = {row["label"]: row["value"] for row in card["payload"]["rows"]}
         self.assertEqual(rows["Estado"], "Listo (editable)")
         self.assertEqual(rows["PlayCaddy (Fullscreen)"], "No añadido")
         self.assertTrue(rows["Juegos publicados"].startswith("0"))
-        self.assertIn("Abrir juegos desde fuera", rows["Enlaces externos"])
+        self.assertIn("playcaddy://launch", rows["Enlaces externos"])
         self.assertEqual(card["more"][0]["payload"]["actions"][0]["id"], "rubylight.add_playcaddy")
 
         ctx = worker.call("ui.resolve", slot="game.context_actions", game=game)
         self.assertEqual(
             [(a["id"], a["label"]) for a in ctx["payload"]["actions"]],
-            [
-                ("rubylight.add", "Añadir a Rubylight"),
-                ("rubylight.add_playcaddy", "Añadir PlayCaddy (Fullscreen) a Rubylight"),
-            ],
+            [("rubylight.add", "Añadir a Rubylight")],
         )
 
         # After adding PlayCaddy (Fullscreen) and the game:
         self.assertTrue(worker.call("action.invoke", action_id="rubylight.add_playcaddy")["ok"])
         self.assertTrue(worker.call("action.invoke", action_id="rubylight.add", game=game)["ok"])
 
-        card2 = worker.call("ui.resolve", slot="settings.rubylight", deep_links_enabled=True)
+        card2 = worker.call("ui.resolve", slot="settings.rubylight")
         rows2 = {row["label"]: row["value"] for row in card2["payload"]["rows"]}
         self.assertEqual(rows2["PlayCaddy (Fullscreen)"], "Añadido")
         self.assertEqual(rows2["Juegos publicados"], "1 en Rubylight")
-        self.assertNotIn("Enlaces externos", rows2)
+        self.assertIn("playcaddy://launch", rows2["Enlaces externos"])
         self.assertEqual(card2["more"][0]["payload"]["actions"][0]["id"], "rubylight.remove_playcaddy")
 
         ctx2 = worker.call("ui.resolve", slot="game.context_actions", game=game)
@@ -279,25 +276,30 @@ class RubylightWorkerTests(unittest.TestCase):
 
         worker = self.spawn()
         rows = {row["label"]: row["value"] for row in worker.call("ui.resolve", slot="settings.rubylight")["payload"]["rows"]}
-        self.assertEqual(
-            rows["Estado"],
-            "Solo lectura (servicio Windows — requiere permiso en apps.json o añadir en web UI)",
-        )
+        self.assertIn("Solo lectura", rows["Estado"])
+        self.assertIn("https://127.0.0.1:47990", rows["Consola web Rubylight"])
+        self.assertIn(f'"{self.exe_path}" --fullscreen', rows["Consola web Rubylight"])
 
         res = worker.call("action.invoke", action_id="rubylight.add_playcaddy")
         self.assertFalse(res["ok"])
-        self.assertIn(r"C:\ProgramData\Butterpollo\config", res["error"])
+        self.assertLessEqual(len(res["error"].encode("utf-8")), 180)
+        self.assertIn(str(self.apps_path.parent), res["error"])
         self.assertIn("https://127.0.0.1:47990", res["error"])
-        snippet_text = res["error"].split("\n", 1)[1]
-        snippet = json.loads(snippet_text)
-        self.assertEqual(snippet["playcaddy-entry"], "fullscreen")
-        self.assertEqual(snippet["cmd"], f'"{self.exe_path}" --fullscreen')
         self.assertEqual(self.apps_path.read_bytes(), self.original)
         self.assertEqual(sha256_of(self.apps_path), before_hash)
         self.assertFalse(self.bak_path.exists())
 
-        # Also test PermissionError thrown during os.replace directly.
+        # Relative cover_path from Core (library/<guid>/c.png) degrades cleanly to empty image-path.
         self.apps_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        rel_res = worker.call("action.invoke", action_id="rubylight.add", game={"id": 99, "name": "Hades", "cover_path": "library/abc/cover.png"})
+        self.assertTrue(rel_res["ok"])
+        rel_doc = json.loads(self.apps_path.read_bytes())
+        hades = next(a for a in rel_doc["apps"] if a.get("playcaddy-game-id") == "99")
+        self.assertEqual(hades["image-path"], "")
+        self.apps_path.write_bytes(self.original)
+        self.bak_path.unlink(missing_ok=True)
+
+        # Also test PermissionError thrown during os.replace directly.
         real_replace = os.replace
 
         def deny_target(src, dst):
@@ -311,9 +313,9 @@ class RubylightWorkerTests(unittest.TestCase):
         with patch.object(os, "replace", deny_target):
             res_game = direct.action_invoke({"action_id": "rubylight.add", "game": {"id": 5, "name": "Celeste"}})
         self.assertFalse(res_game["ok"])
-        self.assertIn(r"C:\ProgramData\Butterpollo\config", res_game["error"])
+        self.assertLessEqual(len(res_game["error"].encode("utf-8")), 180)
+        self.assertIn(str(self.apps_path.parent), res_game["error"])
         self.assertIn("https://127.0.0.1:47990", res_game["error"])
-        self.assertEqual(json.loads(res_game["error"].split("\n", 1)[1])["playcaddy-game-id"], "5")
         self.assertEqual(self.apps_path.read_bytes(), self.original)
         self.assertEqual(sha256_of(self.apps_path), before_hash)
 
@@ -337,7 +339,8 @@ class RubylightWorkerTests(unittest.TestCase):
 
         res = worker.call("action.invoke", action_id="rubylight.remove_playcaddy")
         self.assertFalse(res["ok"])
-        self.assertIn(r"C:\ProgramData\Butterpollo\config", res["error"])
+        self.assertLessEqual(len(res["error"].encode("utf-8")), 180)
+        self.assertIn(str(self.apps_path.parent), res["error"])
         self.assertIn("https://127.0.0.1:47990", res["error"])
         self.assertEqual(self.apps_path.read_bytes(), before_bytes)
         self.assertEqual(sha256_of(self.apps_path), before_hash)

@@ -30,14 +30,12 @@ LABELS = {
     ADD_PLAYCADDY: "Añadir PlayCaddy (Fullscreen)",
     REMOVE_PLAYCADDY: "Quitar PlayCaddy (Fullscreen)",
 }
-CONTEXT_ADD_PLAYCADDY_LABEL = "Añadir PlayCaddy (Fullscreen) a Rubylight"
 
-RUBYLIGHT_SERVICE_DIR = r"C:\ProgramData\Butterpollo\config"
 RUBYLIGHT_WEB_URL = "https://127.0.0.1:47990"
 
 STATUS_TEXT = {
     "ready": "Listo (editable)",
-    "readonly": "Solo lectura (servicio Windows — requiere permiso en apps.json o añadir en web UI)",
+    "readonly": "Solo lectura (carpeta protegida; añade la entrada en https://127.0.0.1:47990)",
     "missing": "No encontrado — indica apps.json",
     "invalid": "No encontrado — indica apps.json",
 }
@@ -176,9 +174,29 @@ def valid_cover_path(raw):
         return ""
 
 
+def _win_dir_writable(folder):
+    import ctypes
+
+    FILE_ADD_FILE = 0x0002
+    FILE_SHARE_ALL = 0x00000007
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    handle = ctypes.windll.kernel32.CreateFileW(
+        str(folder), FILE_ADD_FILE, FILE_SHARE_ALL, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None
+    )
+    if handle == INVALID_HANDLE_VALUE:
+        return False
+    ctypes.windll.kernel32.CloseHandle(handle)
+    return True
+
+
 def is_writable(path):
     try:
-        if os.name != "nt":
+        if os.name == "nt":
+            if not _win_dir_writable(path.parent):
+                return False
+        else:
             file_mode = path.stat().st_mode
             dir_mode = path.parent.stat().st_mode
             if not (file_mode & 0o222) or not (dir_mode & 0o222):
@@ -301,20 +319,10 @@ def apply_entry_change(path, predicate, entry, add):
         save_apps(path, original, doc)
 
 
-def readonly_message(entry=None):
-    prefix = (
-        f"La carpeta del servicio de Rubylight ({RUBYLIGHT_SERVICE_DIR}) solo permite escritura a administradores; "
-        f"no se ha tocado apps.json."
-    )
-    if entry is None:
-        return (
-            f"{prefix} Quita la entrada manualmente desde la consola web de Rubylight ({RUBYLIGHT_WEB_URL}) "
-            f"o concede permiso de escritura en apps.json."
-        )
-    snippet = json.dumps(entry, ensure_ascii=False, indent=2)
+def readonly_message(path):
     return (
-        f"{prefix} Añade esta entrada desde la consola web de Rubylight ({RUBYLIGHT_WEB_URL}) "
-        f"o concede permiso de escritura en apps.json:\n{snippet}"
+        f"La carpeta {path.parent} es de solo lectura; no se tocó apps.json. "
+        f"Añádelo en {RUBYLIGHT_WEB_URL} o da permiso de modificar a esa carpeta."
     )
 
 
@@ -373,7 +381,7 @@ class Rubylight:
         try:
             apply_entry_change(path, predicate, entry, add)
         except PermissionError:
-            raise Said(readonly_message(entry)) from None
+            raise Said(readonly_message(path)) from None
         except ConflictError:
             raise Said("apps.json cambió mientras se guardaba; no se ha tocado nada. Vuelve a intentarlo") from None
         except (RpcError, OSError, ValueError, RecursionError):
@@ -388,7 +396,7 @@ class Rubylight:
         path = self._resolve_target_path()
         entry = fullscreen_entry(resolve_playcaddy_exe(self.playcaddy_exe, self.env)) if add else None
         verb = "está" if add else "ya no está"
-        line = f"PlayCaddy (Fullscreen) {verb} en Rubylight; reinicia Rubylight para verlo"
+        line = f"PlayCaddy (Fullscreen) {verb} en Rubylight"
         return self._run_mutation(path, is_playcaddy_fullscreen, entry, line)
 
     def _apply_game(self, game, add):
@@ -398,7 +406,7 @@ class Rubylight:
         gid = str(game["id"])
         entry = game_entry(game) if add else None
         verb = "está" if add else "ya no está"
-        line = f"{game['name']} {verb} en Rubylight; reinicia Rubylight para verlo"
+        line = f"{game['name']} {verb} en Rubylight"
         return self._run_mutation(
             path,
             lambda app: is_our_game(app) and app[GAME_OWNER] == gid,
@@ -422,19 +430,21 @@ class Rubylight:
                 "error": "no se ha podido leer apps.json; revisa en los ajustes si es el de Rubylight. No se ha tocado nada",
             }
 
-    def _settings_view(self, slot, params, state):
+    def _settings_view(self, slot, state):
         games = state.game_apps or []
         games_text = f"{len(games)} en Rubylight" if games else "0 (añádelos desde el menú de cada juego)"
         rows = [
             {"label": "Estado", "value": STATUS_TEXT[state.status]},
             {"label": "PlayCaddy (Fullscreen)", "value": "Añadido" if state.has_fullscreen else "No añadido"},
             {"label": "Juegos publicados", "value": games_text if state.doc is not None else "0"},
+            {"label": "Enlaces externos", "value": "Los juegos individuales usan playcaddy://launch (actívalo en Ajustes)"},
         ]
-        if params.get("deep_links_enabled") is not True:
-            rows.append({
-                "label": "Enlaces externos",
-                "value": "Activa en Ajustes «Abrir juegos desde fuera» para lanzar juegos individuales con playcaddy://launch",
-            })
+        if state.status == "readonly" and not state.has_fullscreen:
+            try:
+                cmd = f'"{resolve_playcaddy_exe(self.playcaddy_exe, self.env)}" --fullscreen'
+            except Said:
+                cmd = '"PlayCaddy.exe" --fullscreen'
+            rows.append({"label": "Consola web Rubylight", "value": f"{RUBYLIGHT_WEB_URL} · Comando: {cmd}"})
         result = {"slot": slot, "component": "metadata-rows", "payload": {"rows": rows}}
         if state.doc is not None:
             action = REMOVE_PLAYCADDY if state.has_fullscreen else ADD_PLAYCADDY
@@ -447,16 +457,13 @@ class Rubylight:
         gid = str(game["id"])
         games = state.game_apps or []
         action = REMOVE_GAME if any(app[GAME_OWNER] == gid for app in games) else ADD_GAME
-        actions = [{"id": action, "label": LABELS[action]}]
-        if not state.has_fullscreen:
-            actions.append({"id": ADD_PLAYCADDY, "label": CONTEXT_ADD_PLAYCADDY_LABEL})
-        return {"slot": slot, "component": "actions", "payload": {"actions": actions}}
+        return {"slot": slot, "component": "actions", "payload": {"actions": [{"id": action, "label": LABELS[action]}]}}
 
     def ui_resolve(self, params):
         slot = params.get("slot")
         state = self.inspect()
         if slot == "settings.rubylight":
-            return self._settings_view(slot, params, state)
+            return self._settings_view(slot, state)
         if slot == "game.context_actions":
             return self._game_context_view(slot, params.get("game"), state)
         return None
