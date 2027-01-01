@@ -64,6 +64,7 @@ priv struct Live {
     explorer: ExplorerPanel = ExplorerPanel {},
     last_view: LastView = LastView {},
     palette: PaletteDesk = PaletteDesk {},
+    cheat: CheatDesk = CheatDesk {},
     store_desk: CatalogDesk = CatalogDesk {},
     /// The time the service said it was, in seconds, and what this window's own clock said then.
     wall: Option<(i64, u64)> = .None,
@@ -401,6 +402,7 @@ priv fn project(mut live: Live) {
     drawer_sync(mut live)
     palette_sync(mut live)
     aura_sync(mut live)
+    if live.cheat.pinned { live.state.chrome.cheat.groups = cheat_groups(live) }
     live.state.frame.mark_dirty()
 }
 
@@ -740,6 +742,283 @@ priv fn shortcut_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods) -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------
+// One table of shortcuts, for the keyboard, the sheet and the palette
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Shortcut {
+    Launch, Page, Edit, Favorite, Remove, SelectAll, Undo, Leave, Refresh, Views, Details, Grid, List, Inspector, Explorer, Filters, Group,
+    Fullscreen, Palette, Search, Home, Activity, Scan, Add, Settings, Theme, Sheet,
+}
+
+@derive(Copy, Eq)
+priv enum ShortcutGroup { Selection, Game, View, Find, App }
+
+/// The keys as his keyboard names them. Without `sheet` only the palette shows them: the sheet has to be read at a glance.
+priv struct ShortcutRow { id: Shortcut, keys: str, word: str, group: ShortcutGroup, sheet: bool = true }
+
+priv const SHORTCUTS: [ShortcutRow; 27] = [
+    ShortcutRow { id: .Launch, keys: "Intro", word: "shortcuts.play", group: .Game },
+    ShortcutRow { id: .Page, keys: "Alt+Intro", word: "shortcuts.page", group: .Game },
+    ShortcutRow { id: .Edit, keys: "F2", word: "shortcuts.edit", group: .Game },
+    ShortcutRow { id: .Favorite, keys: "F", word: "shortcuts.favorite", group: .Game },
+    ShortcutRow { id: .Views, keys: "Ctrl+1/2/3", word: "shortcuts.views", group: .View },
+    ShortcutRow { id: .Details, keys: "Ctrl+1", word: "shortcuts.details", group: .View, sheet: false },
+    ShortcutRow { id: .Grid, keys: "Ctrl+2", word: "shortcuts.grid", group: .View, sheet: false },
+    ShortcutRow { id: .List, keys: "Ctrl+3", word: "desktop.list", group: .View, sheet: false },
+    ShortcutRow { id: .SelectAll, keys: "Ctrl+A", word: "shortcuts.select_all", group: .View },
+    ShortcutRow { id: .Explorer, keys: "Ctrl+E", word: "explorer.title", group: .View },
+    ShortcutRow { id: .Filters, keys: "Ctrl+Shift+F", word: "shortcuts.filters", group: .View },
+    ShortcutRow { id: .Group, keys: "Ctrl+G", word: "shortcuts.group", group: .View },
+    ShortcutRow { id: .Inspector, keys: "Ctrl+D", word: "shortcuts.inspector", group: .View, sheet: false },
+    ShortcutRow { id: .Fullscreen, keys: "F11", word: "shortcuts.fullscreen", group: .View, sheet: false },
+    ShortcutRow { id: .Palette, keys: "Ctrl+K", word: "shortcuts.palette", group: .Find },
+    ShortcutRow { id: .Search, keys: "/", word: "shortcuts.search", group: .Find },
+    ShortcutRow { id: .Home, keys: "Ctrl+H", word: "shortcuts.home", group: .Find },
+    ShortcutRow { id: .Activity, keys: "Ctrl+J", word: "shortcuts.activity", group: .Find, sheet: false },
+    ShortcutRow { id: .Scan, keys: "F5", word: "shortcuts.scan", group: .App },
+    ShortcutRow { id: .Add, keys: "Ctrl+N", word: "shortcuts.add", group: .App },
+    ShortcutRow { id: .Settings, keys: "Ctrl+,", word: "settings.title", group: .App },
+    ShortcutRow { id: .Theme, keys: "Ctrl+T", word: "shortcuts.theme", group: .App, sheet: false },
+    ShortcutRow { id: .Sheet, keys: "F1", word: "shortcuts.title", group: .App, sheet: false },
+    ShortcutRow { id: .Refresh, keys: "Ctrl+Shift+R", word: "shortcuts.refresh", group: .App, sheet: false },
+    ShortcutRow { id: .Undo, keys: "Ctrl+Z", word: "shortcuts.undo", group: .Selection },
+    ShortcutRow { id: .Leave, keys: "Esc", word: "desktop.select_leave", group: .Selection },
+    ShortcutRow { id: .Remove, keys: "Supr", word: "shortcuts.remove", group: .Game },
+]
+
+priv fn shown_keys(live: Live, keys: str) -> str { if live.worded == .EnUs { keys.replace("Intro", "Enter").replace("Supr", "Delete") } else { keys.clone() } }
+
+priv fn shortcut_keys(live: Live, id: Shortcut) -> str {
+    if SHORTCUTS.find_index({ s => s.id == id }) is .Some(at) { shown_keys(live, SHORTCUTS[at].keys) } else { "" }
+}
+
+/// Whether he is choosing several games and can see it.
+priv fn choosing(live: Live) -> bool { live.desktop.bulk.active && bulk_here(live) }
+
+/// The game that a key on the library is about. None while the keyboard is on the bar, the rail or a panel.
+priv fn game_here(live: Live) -> Option<i64> {
+    if live.state.chrome.page != .Library || !(live.desktop.nav.zone is .Grid | .Details) { return .None }
+    live.desktop.focused_game()
+}
+
+/// Whether the shortcut has something to do here. The key, the sheet and the palette ask the same.
+priv fn shortcut_open(live: Live, id: Shortcut) -> bool {
+    match id {
+        .Launch | .Favorite => !choosing(live) && game_here(live).is_some(),
+        .Page => live.state.chrome.view != .Details && game_here(live).is_some(),
+        .Edit => (if live.state.chrome.page == .Hub { hub_focused(live) } else { live.desktop.focused_game() }).is_some(),
+        .Remove => if choosing(live) { live.desktop.bulk.count() > 0 && !bulk_busy(live) }
+            else { game_here(live) is .Some(game) && live.state.playing_game_id != .Some(game) },
+        .SelectAll => bulk_here(live) && !live.desktop.nav.item_ids.is_empty(),
+        .Undo => choosing(live) && !live.bulk.undo.is_empty() && !bulk_busy(live),
+        .Leave => choosing(live),
+        .Inspector => live.state.chrome.page == .Library && live.state.chrome.view != .Details,
+        .Group => live.state.chrome.page == .Hub || live.desktop.has_list(),
+        _ => true,
+    }
+}
+
+/// The shortcuts that `common_key` carries out. The others belong to what has the keyboard.
+priv fn common_shortcut(key: ui.KeyIn, mods: ui.Mods) -> Option<Shortcut> {
+    let ctrl = (mods.cmd || mods.ctrl) && !mods.opt
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    let bare = plain && !mods.shift
+    match key {
+        .Enter if mods.opt && !mods.cmd && !mods.ctrl && !mods.shift => .Some(.Page),
+        .Delete if bare => .Some(.Remove),
+        .F(1) if bare => .Some(.Sheet),
+        .F(2) if bare => .Some(.Edit),
+        .F(5) if bare => .Some(.Scan),
+        // On many keyboards these two need Shift.
+        .Char('/') if plain => .Some(.Search),
+        .Char('?') if plain => .Some(.Sheet),
+        .Char('r') | .Char('R') if ctrl => .Some(if mods.shift { .Refresh } else { .Scan }),
+        .Char('f') | .Char('F') if ctrl && mods.shift => .Some(.Filters),
+        .Char('a') | .Char('A') if ctrl && !mods.shift => .Some(.SelectAll),
+        .Char('n') | .Char('N') if ctrl && !mods.shift => .Some(.Add),
+        .Char('h') | .Char('H') if ctrl && !mods.shift => .Some(.Home),
+        .Char('g') | .Char('G') if ctrl && !mods.shift => .Some(.Group),
+        .Char('z') | .Char('Z') if ctrl && !mods.shift => .Some(.Undo),
+        _ => .None,
+    }
+}
+
+/// True when the key was one of them and nobody else may have it. Never while he writes or is asked something.
+priv fn common_key(mut live: Live, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool {
+    let .Some(asked) = common_shortcut(key, mods) else { return false }
+    // These keys reach the shell even from a box he is writing in.
+    if !shortcut_ready(live) { return key is .F(_) }
+    // A letter in the filters or the tree looks for a line there.
+    let panel = (live.facets.focused && live.state.chrome.filters_open) || (live.explorer.focused && live.state.chrome.explorer.open)
+    if panel && live.state.chrome.page == .Library && asked is .Search | .Sheet | .Remove | .Page && !(key is .F(_)) { return false }
+    if shortcut_open(live, asked) { run_shortcut(mut live, asked, now) }
+    true
+}
+
+priv fn run_shortcut(mut live: Live, asked: Shortcut, now: u64) {
+    match asked {
+        .Page => choose_view(mut live, .Details),
+        .Edit => open_panel(mut live, 1),
+        .Remove => if choosing(live) { bulk_open(mut live, .Remove) } else if live.desktop.focused_game() is .Some(id) { ask_remove(mut live, id) },
+        .SelectAll => bulk_whole(mut live),
+        .Undo => bulk_message(mut live, .Undo),
+        .Refresh => start_refresh(mut live, false, false),
+        .Filters => {
+            dispatch_click(mut live, .Filters, now)
+            live.facets.focused = live.state.chrome.filters_open
+            live.facets.keys = true
+        },
+        .Group => {
+            go(mut live, .Library)
+            group_message(mut live, .Menu)
+        },
+        .Scan => open_scan(mut live),
+        .Search => {
+            go(mut live, .Library)
+            live.desktop.focus_search()
+        },
+        .Home => open_hub(mut live, 0),
+        .Add => open_library_tool(mut live, .Manual),
+        .Sheet => if live.cheat.pinned { cheat_hide(mut live) } else { cheat_show(mut live, true) },
+        _ => {},
+    }
+}
+
+/// The update menu, on the line that looks for new games. Nothing is looked for until he says so.
+priv fn open_scan(mut live: Live) {
+    refresh_message(mut live, .Menu)
+    live.state.chrome.drawer.refresh.cursor = playcaddy.renderer.UPDATE_ORDER.find_index({ i => i == 1 }) ?? 0
+}
+
+priv fn open_hub(mut live: Live, tab: u64) {
+    if live.state.chrome.page == .Hub { return hub_message(mut live, .Tab(tab), 0) }
+    live.state.chrome.hub.tab = tab
+    go(mut live, .Hub)
+}
+
+/// The same question as in the menu of the game, with the answer that keeps it lit.
+priv fn ask_remove(mut live: Live, id: i64) {
+    if live.state.playing_game_id == .Some(id) || !live.desktop.select_game(id) { return }
+    live.drawer.pointed = false
+    live.desktop.open_context_actions()
+    project(mut live)
+    if live.desktop.overlay == .Some(.ContextActions(id)) { menu_into(mut live, 0, .Into(.Remove), true) }
+}
+
+// ---------------------------------------------------------------------------
+// The sheet of shortcuts while Ctrl is held
+// ---------------------------------------------------------------------------
+
+/// `Blocked`: Ctrl was held for something else, so nothing shows until he lets go of every key that modifies.
+@derive(Copy, Eq)
+priv enum CheatPhase { Idle, Armed(u64), Shown, Blocked }
+
+@derive(Copy)
+priv struct CheatDesk {
+    phase: CheatPhase = .Idle,
+    /// What was held with the last event. It survives leaving the window: coming back with Ctrl down is not pressing it.
+    held: u32 = 0,
+    /// Where the mouse was when the wait began.
+    rest: Option<(f32, f32)> = .None,
+    /// F1 opened it: it stays until Escape.
+    pinned: bool = false,
+}
+
+priv const CHEAT_WAIT: u64 = 500_000_000
+/// Shift, Ctrl, Alt and Windows as `HostEvent.mods` has them, and Ctrl alone. The bits above say other things.
+priv const HELD_KEYS: u32 = 15
+priv const HELD_CTRL: u32 = 1
+
+/// Sees every event before anybody else, and takes none.
+priv fn cheat_observe(mut live: Live, event: ui.engine.HostEvent, now: u64) {
+    let kind = event.kind
+    if kind == ui.engine.EV_BLUR { return cheat_turn(mut live, .Idle) }
+    let acts = (kind == ui.engine.EV_KEY && event.a > 0) || (kind == ui.engine.EV_TEXT && event.b > 0) || kind == ui.engine.EV_DOWN || kind == ui.engine.EV_SCROLL
+    // The others say what is held too, in case the event that only says that was lost.
+    if !acts && kind != ui.engine.EV_MODS && kind != ui.engine.EV_KEY_UP && kind != ui.engine.EV_MOVE && kind != ui.engine.EV_UP { return }
+    let was = live.cheat.held
+    let held = event.mods & HELD_KEYS
+    live.cheat.held = held
+    if held == 0 { return cheat_turn(mut live, .Idle) }
+    if acts || held != HELD_CTRL { return cheat_turn(mut live, .Blocked) }
+    if was == 0 {
+        live.cheat.rest = live.pointer
+        return cheat_turn(mut live, if live.settings.saved().ctrl_cheatsheet && shortcut_ready(live) { .Armed(now) } else { .Blocked })
+    }
+    if live.cheat.phase is .Armed(_) && kind == ui.engine.EV_MOVE {
+        let (x, y) = (event.a.to_f32() / 16.0, event.b.to_f32() / 16.0)
+        let from = live.cheat.rest ?? (x, y)
+        live.cheat.rest = .Some(from)
+        // He is aiming at something: that is the start of Ctrl and a click.
+        if std.f32.abs(x - from.0) > 2.0 || std.f32.abs(y - from.1) > 2.0 {
+            live.cheat.rest = .Some((x, y))
+            live.cheat.phase = .Armed(now)
+        }
+    }
+}
+
+priv fn cheat_turn(mut live: Live, next: CheatPhase) {
+    if live.cheat.phase == .Shown && next != .Shown { cheat_hide(mut live) }
+    live.cheat.phase = next
+}
+
+/// Once a turn: shows it when he has waited long enough, and puts it away when something else opens.
+priv fn cheat_tick(mut live: Live, now: u64) {
+    if live.cheat.pinned {
+        if live.focused && !shortcut_ready(live) { cheat_hide(mut live) }
+        return
+    }
+    match live.cheat.phase {
+        .Armed(since) => {
+            if !shortcut_ready(live) { return cheat_turn(mut live, .Blocked) }
+            if now.saturating_sub(since) < CHEAT_WAIT { return }
+            live.cheat.phase = .Shown
+            cheat_show(mut live, false)
+        },
+        .Shown => if !shortcut_ready(live) { cheat_turn(mut live, .Blocked) },
+        .Idle | .Blocked => {},
+    }
+}
+
+priv fn cheat_show(mut live: Live, pinned: bool) {
+    live.cheat.pinned = pinned
+    live.state.chrome.cheat = playcaddy.renderer.CheatView { open: true, pinned, groups: cheat_groups(live) }
+    live.state.frame.mark_dirty()
+}
+
+priv fn cheat_hide(mut live: Live) {
+    live.cheat.pinned = false
+    if !live.state.chrome.cheat.open { return }
+    live.state.chrome.cheat = playcaddy.renderer.CheatView {}
+    live.state.frame.mark_dirty()
+}
+
+/// Only what would do something now. While he chooses several games, what can be done to them goes first and in place of one.
+priv fn cheat_groups(live: Live) -> Vec<playcaddy.renderer.CheatGroup> {
+    let w = live.state.chrome.words
+    let several = choosing(live)
+    let out: Vec<playcaddy.renderer.CheatGroup> = []
+    for group in [ShortcutGroup.Selection, .Game, .View, .Find, .App] {
+        if several && group == .Game { continue }
+        let rows: Vec<playcaddy.renderer.CheatRow> = []
+        for s in SHORTCUTS {
+            let chosen = several && s.id is .SelectAll | .Remove | .Refresh
+            let at = if chosen { ShortcutGroup.Selection } else { s.group }
+            if at != group || !(s.sheet || chosen) || !shortcut_open(live, s.id) { continue }
+            rows.push(playcaddy.renderer.CheatRow { keys: shown_keys(live, s.keys), label: w.say(s.word) })
+        }
+        if rows.is_empty() { continue }
+        let title = match group {
+            .Selection => w.fill("shortcuts.selection_many", "count", grouped_count(live.desktop.bulk.count())),
+            .Game => w.say("shortcuts.game"), .View => w.say("shortcuts.view"), .Find => w.say("shortcuts.find"), .App => w.say("shortcuts.app"),
+        }
+        out.push(playcaddy.renderer.CheatGroup { title, rows: move rows })
+    }
+    out
+}
+
 /// Where he was: what had the keyboard, the game, and how far the list had been moved.
 priv struct PaletteBack { zone: playcaddy.navigation.FocusZone, toolbar: u64, sidebar: u64, game: Option<i64>, scroll: f32, native: ui.Id }
 
@@ -758,6 +1037,7 @@ priv struct PaletteDesk {
 priv fn palette_on(live: Live) -> bool { live.desktop.overlay == .Some(.Palette) && !fullscreen(live) }
 
 priv fn palette_open(mut live: Live) {
+    cheat_hide(mut live)
     let nav = live.desktop.nav
     live.palette.back = .Some(PaletteBack { zone: nav.zone, toolbar: nav.toolbar_index, sidebar: nav.sidebar_index, game: nav.selected_id, scroll: nav.scroll_offset_px, native: live.palette.native })
     live.palette.returns = .None
@@ -785,11 +1065,8 @@ priv fn palette_items(live: Live) -> Vec<playcaddy.desktop.PaletteItem> {
         out.push(playcaddy.desktop.palette_item(.Action, key, title, aliases))
     }
     let target = if live.state.chrome.page == .Hub { hub_focused(live) } else { live.desktop.focused_game() }
-    if target is .Some(id) {
-        let title = if english { "Change cover" } else { "Cambiar portada" }
-        out.push(playcaddy.desktop.palette_item(.Action, "cover:$id", title, "cambiar portada carátula imagen arte change cover artwork"))
-        out.push(playcaddy.desktop.palette_item(.Action, "edit:$id", if english { "Edit game · F3" } else { "Editar juego · F3" }, "editar editor edit game juego metadatos metadata"))
-    }
+    out.append_move(selection_items(live, target))
+    out.append_move(view_items(live))
     for p in live.facets.presets {
         if !p.is_hidden { out.push(playcaddy.desktop.palette_item(.Preset, "${p.id}", w.fill("palette.use_preset", "name", p.name))) }
     }
@@ -799,9 +1076,11 @@ priv fn palette_items(live: Live) -> Vec<playcaddy.desktop.PaletteItem> {
     // Built-in views use catalog keys; saved presets always use numeric IDs. Old names
     // find all relevant destinations, never a command that immediately changes data.
     for (key, aliases) in [("desktop.progress", "estado status completion"), ("desktop.installation", "estado status installed"),
-        ("desktop.visibility", "estado status hidden"), ("desktop.list", "lista list"), ("desktop.queue", "lista de juegos list playlist"),
+        ("desktop.visibility", "estado status hidden"), ("desktop.queue", "lista de juegos list playlist"),
         ("activity.title", "actividad activity jobs"),
         ("palette.scan", "actualizar update refresh sincronizar bibliotecas sync libraries"), ("metadata.menu_metadata", "actualizar update refresh metadatos metadata")] {
+        // With several chosen the same line is already there, about them.
+        if key == "metadata.menu_metadata" && chosen_several(live) { continue }
         out.push(playcaddy.desktop.palette_item(.Preset, key, w.say(key), aliases))
     }
     if live.desktop.facets.index.values.any({ v => v.facet == .List }) {
@@ -832,8 +1111,127 @@ priv fn palette_items(live: Live) -> Vec<playcaddy.desktop.PaletteItem> {
     out
 }
 
+/// What its menu knows of a game, when that has been read already. Nothing is offered that only the disk could confirm.
+priv fn known_facts(live: Live, id: i64) -> Option<MenuCan> {
+    if live.details_cache.peek_view_at((id, live.library_revision), 0) is .Some(entry) && entry.view().menu is .Some(facts) { return .Some(facts.can) }
+    .None
+}
+
+/// What can be done with the chosen games, or else with the one he is on. The first line changes nothing by itself.
+priv fn selection_items(live: Live, target: Option<i64>) -> Vec<playcaddy.desktop.PaletteItem> {
+    let w = live.state.chrome.words
+    let b = live.state.chrome.bulk
+    let rows: Vec<(str, str, str)> = []
+    let several = choosing(live)
+    if several && live.desktop.bulk.count() > 0 {
+        if !bulk_busy(live) {
+            rows.push(("many.tags", w.say("shortcuts.tag_many"), "etiquetar etiqueta etiquetas tag tags"))
+            rows.push(("many.status", w.say("shortcuts.status_many"), "progreso estado progress status completion"))
+            rows.push(("many.categories", w.say("shortcuts.category_many"), "categoría colección category collection"))
+            rows.push(("many.favorite", w.say(if b.favorite { "desktop.bulk_unfavorite" } else { "desktop.bulk_favorite" }), "favorito favoritos favorite favorites star"))
+            rows.push(("many.refresh", w.say("shortcuts.refresh_many"), "actualizar metadatos update refresh metadata"))
+            rows.push(("many.hide", w.say(if b.hidden { "desktop.bulk_unhide" } else { "desktop.bulk_hide" }), "ocultar mostrar hide show"))
+            if b.installed > 0 { rows.push(("many.uninstall", w.say("shortcuts.uninstall_many"), "desinstalar uninstall")) }
+            rows.push(("many.remove", w.say("shortcuts.remove"), "quitar eliminar borrar remove delete"))
+        }
+    } else if target is .Some(id) && live.rows.get_view(id) is .Some(row) {
+        let playing = live.state.playing_game_id
+        let facts = known_facts(live, id)
+        rows.push(("page:$id", w.say("shortcuts.page"), "ver ficha detalles página page details show"))
+        if playing.is_none() {
+            if live.state.startable(row) { rows.push(("play:$id", w.fill("shortcuts.play_game", "name", row.name), "jugar iniciar abrir play start launch run")) }
+            else if live.state.chrome.installable.contains(id) { rows.push(("play:$id", w.fill("shortcuts.install_game", "name", row.name), "instalar install")) }
+        }
+        rows.push(("star:$id", w.say(if row.is_favorite { "desktop.bulk_unfavorite" } else { "desktop.bulk_favorite" }), "favorito favorite star"))
+        if facts is .Some(can) && !can.list_unavailable {
+            rows.push(("queue:$id", w.say(if can.listed { "desktop.queue_remove" } else { "desktop.queue_add" }), "por jugar cola pendiente queue play next"))
+        }
+        rows.push(("edit:$id", w.say("shortcuts.edit"), "editar editor edit game juego metadatos metadata f2 f3"))
+        rows.push(("cover:$id", w.say("shortcuts.cover"), "cambiar portada carátula imagen arte change cover artwork"))
+        rows.push(("refresh:$id", w.say("shortcuts.refresh_game"), "actualizar metadatos update refresh metadata"))
+        rows.push(("hide:$id", w.say(if row.is_hidden { "desktop.bulk_unhide" } else { "desktop.bulk_hide" }), "ocultar mostrar hide show"))
+        if facts is .Some(can) && can.folder { rows.push(("folder:$id", w.say("shortcuts.folder"), "abrir carpeta archivos open folder files")) }
+        if facts is .Some(can) && can.shortcut { rows.push(("shortcut:$id", w.say("shortcuts.shortcut"), "acceso directo escritorio desktop shortcut")) }
+        if playing != .Some(id) { rows.push(("remove:$id", w.say("shortcuts.remove"), "quitar eliminar borrar remove delete")) }
+    }
+    if shortcut_open(live, .Undo) { rows.push(("many.undo", w.say("shortcuts.undo"), "deshacer undo")) }
+    if several { rows.push(("many.leave", w.say("desktop.select_leave"), "salir selección leave selection exit")) }
+    if shortcut_open(live, .SelectAll) {
+        rows.push(("many.all", w.fill("shortcuts.select_all_count", "count", grouped_count(live.desktop.nav.item_ids.len())), "seleccionar todo todos select all"))
+        if !several { rows.push(("many.start", w.say("desktop.select_several"), "seleccionar varios select several multiple")) }
+    }
+    [playcaddy.desktop.palette_item(.Selection, key, title, also) for (key, title, also) in rows]
+}
+
+priv const SORT_WORDS: [(str, str); 7] = [("shortcuts.sort_name", "name"), ("shortcuts.sort_playtime", "playtime hours"), ("shortcuts.sort_last", "recent last played"),
+    ("shortcuts.sort_critic", "critic score"), ("shortcuts.sort_community", "community score"), ("shortcuts.sort_mine", "my score rating"), ("shortcuts.sort_hltb", "length hltb")]
+
+/// How the library looks, what it shows, and where else he can go. They come up once he types.
+priv fn view_items(live: Live) -> Vec<playcaddy.desktop.PaletteItem> {
+    let w = live.state.chrome.words
+    let rows: Vec<(str, str, str)> = [
+        ("view.details", w.say("shortcuts.details"), "detalles details vista view"),
+        ("view.grid", w.say("shortcuts.grid"), "cuadrícula portadas grid covers vista view"),
+        ("view.list", w.say("desktop.list"), "lista list vista view"),
+        ("view.explorer", w.say("explorer.title"), "explorador árbol explorer tree"),
+        ("view.filters", w.say("shortcuts.filters"), "filtros filtrar filters filter"),
+        ("view.fullscreen", w.say("shortcuts.fullscreen"), "pantalla completa fullscreen mando controller"),
+        ("go.home", w.say("shortcuts.home"), "inicio home hub"),
+        ("go.stats", w.say("shortcuts.stats"), "estadísticas statistics stats"),
+        ("go.year", w.say("shortcuts.year"), "resumen año year review recap"),
+        ("go.picks", w.say("shortcuts.picks"), "qué jugar recomendar what play pick recommend"),
+        ("go.settings", w.say("settings.title"), "ajustes opciones preferencias settings options preferences"),
+        ("go.theme", w.say("shortcuts.theme"), "tema colores apariencia theme editor colors"),
+        ("go.sheet", w.say("shortcuts.title"), "atajos teclado chuleta teclas keyboard shortcuts keys cheat sheet help ayuda"),
+        ("go.onboarding", w.say("shortcuts.onboarding"), "configuración inicial bienvenida setup welcome onboarding"),
+        ("go.hold", w.say(if live.settings.saved().ctrl_cheatsheet { "shortcuts.hold_off" } else { "shortcuts.hold_on" }), "atajos chuleta ctrl shortcuts cheat sheet"),
+    ]
+    if shortcut_open(live, .Inspector) { rows.push(("view.inspector", w.say("shortcuts.inspector"), "inspector panel lateral side panel")) }
+    if !live.desktop.nav.item_ids.is_empty() { rows.push(("go.random", w.say("shortcuts.random"), "azar aleatorio sorpresa random surprise")) }
+    for i in 0..TABLE_SORTS.len() { rows.push(("sort.$i", w.fill("shortcuts.sort", "name", w.say(SORT_WORDS[i].0)), "ordenar orden sort order ${SORT_WORDS[i].1}")) }
+    for i in 0..playcaddy.desktop.GROUPINGS.len() {
+        let title = if i == 0 { w.say("shortcuts.group_off") } else { w.fill("shortcuts.group_as", "name", std.text.lower(w.say(playcaddy.renderer.GROUP_NAMES[i]))) }
+        rows.push(("group.$i", title, "agrupar grupos group ${playcaddy.desktop.group_name(playcaddy.desktop.GROUPINGS[i])}"))
+    }
+    if live.desktop.is_grouped() {
+        rows.push(("fold.open", w.say("shortcuts.expand"), "expandir abrir grupos expand groups"))
+        rows.push(("fold.closed", w.say("shortcuts.collapse"), "contraer cerrar grupos collapse groups"))
+    }
+    for (key, word, also) in [("filter.0", "shortcuts.only_all", "todos all"), ("filter.1", "shortcuts.only_installed", "instalados installed"),
+        ("filter.2", "shortcuts.only_favorites", "favoritos favorites"), ("filter.3", "shortcuts.only_recent", "recientes recent"), ("filter.hidden", "shortcuts.only_hidden", "ocultos hidden")] {
+        rows.push((key.clone(), w.say(word), also.clone()))
+    }
+    let filtered = !live.desktop.facets.picks.is_empty() || live.facets.active.is_some() || !live.desktop.toolbar.query.is_empty()
+        || live.desktop.active_store_badge.is_some() || live.desktop.sidebar.active != .AllGames
+    if filtered { rows.push(("filter.none", w.say("shortcuts.no_filters"), "quitar limpiar filtros clear filters reset")) }
+    [playcaddy.desktop.palette_item(.View, key, title, also) for (key, title, also) in rows]
+}
+
+/// The shortcut that does the same as a line.
+priv fn command_shortcut(kind: playcaddy.desktop.PaletteKind, key: str) -> Option<Shortcut> {
+    if !(kind is .Selection | .View | .Action | .Preset) { return .None }
+    match key {
+        "metadata.menu_manual" => .Some(.Add), "palette.scan" => .Some(.Scan), "activity.title" => .Some(.Activity),
+        "metadata.menu_metadata" | "many.refresh" => .Some(.Refresh),
+        "many.all" => .Some(.SelectAll), "many.undo" => .Some(.Undo), "many.leave" => .Some(.Leave), "many.remove" => .Some(.Remove),
+        "view.details" => .Some(.Details), "view.grid" => .Some(.Grid), "view.list" => .Some(.List), "view.inspector" => .Some(.Inspector),
+        "view.explorer" => .Some(.Explorer), "view.filters" => .Some(.Filters), "view.fullscreen" => .Some(.Fullscreen),
+        "go.home" => .Some(.Home), "go.settings" => .Some(.Settings), "go.theme" => .Some(.Theme), "go.sheet" => .Some(.Sheet),
+        _ if key.starts_with("play:") => .Some(.Launch),
+        _ if key.starts_with("page:") => .Some(.Page),
+        _ if key.starts_with("edit:") => .Some(.Edit),
+        _ if key.starts_with("star:") => .Some(.Favorite),
+        _ if key.starts_with("remove:") => .Some(.Remove),
+        _ => .None,
+    }
+}
+
+priv fn chosen_several(live: Live) -> bool { choosing(live) && live.desktop.bulk.count() > 0 }
+
 priv fn palette_words(kind: playcaddy.desktop.PaletteKind) -> (str, str) {
     match kind {
+        .Selection => ("shortcuts.selection", playcaddy.renderer.ICON_MORE),
+        .View => ("shortcuts.view_go", playcaddy.renderer.ICON_FILTER),
         .Tool => ("palette.tools", playcaddy.renderer.ICON_SETTINGS),
         .Action => ("palette.actions", playcaddy.renderer.ICON_MORE),
         .Game => ("palette.games", playcaddy.renderer.ICON_LIBRARY),
@@ -852,7 +1250,7 @@ priv fn palette_find(mut live: Live, query: str) {
     let lines: Vec<playcaddy.renderer.PaletteLine> = []
     let at: Vec<Option<u64>> = []
     let last: Option<playcaddy.desktop.PaletteKind> = .None
-    for i in playcaddy.desktop.palette_rank(live.palette.items, query) {
+    for i in playcaddy.desktop.palette_rank(live.palette.items, query, chosen_several(live)) {
         let item = live.palette.items[i]
         let (head, icon) = palette_words(item.kind)
         if last != .Some(item.kind) {
@@ -865,7 +1263,8 @@ priv fn palette_find(mut live: Live, query: str) {
             lines.push(playcaddy.renderer.PaletteLine { key: head.clone(), label, head: true })
             at.push(.None)
         }
-        lines.push(playcaddy.renderer.PaletteLine { key: "$head-${item.key}", label: item.label.clone(), icon, reveal: item.kind is .Game | .Tool })
+        lines.push(playcaddy.renderer.PaletteLine { key: "$head-${item.key}", label: item.label.clone(), icon, reveal: item.kind is .Game | .Tool,
+            keys: if command_shortcut(item.kind, item.key) is .Some(id) { shortcut_keys(live, id) } else { "" } })
         at.push(.Some(i))
     }
     live.palette.at = move at
@@ -948,14 +1347,9 @@ priv fn palette_pick(mut live: Live, line: u64) {
             go(mut live, .Library)
             let _ = reveal(mut live, number.to_i64())
         },
-        .Preset if key == "desktop.list" => choose_view(mut live, .List),
-        .Preset if key == "desktop.queue" => {
-            if live.state.chrome.page == .Hub { hub_message(mut live, .Tab(4), 0) }
-            else {
-                live.state.chrome.hub.tab = 4
-                go(mut live, .Hub)
-            }
-        },
+        .Selection => selection_act(mut live, key),
+        .View => view_act(mut live, key),
+        .Preset if key == "desktop.queue" => open_hub(mut live, 4),
         .Preset if key == "activity.title" => show_activity(mut live),
         .Preset if key is "details.sessions" | "details.copies" | "saves.title" => {
             choose_view(mut live, .Details)
@@ -970,16 +1364,11 @@ priv fn palette_pick(mut live: Live, line: u64) {
                 open_panel(mut live, 0)
                 compare_message(mut live, .Open)
             },
-            _ if key.starts_with("cover:") => choose_art(mut live, std.num.parse_i64(key[6..]) ?? 0, 0, false),
-            _ if key.starts_with("edit:") => open_panel(mut live, 1, .Some(std.num.parse_i64(key[5..]) ?? 0)),
             _ => {},
         },
         .Preset if key == "settings.check_updates" => palette_settings(mut live, live.state.chrome.words.say(key)),
         .Preset if key == "metadata.menu_metadata" => start_refresh(mut live, false, false),
-        .Preset if key == "palette.scan" => {
-            refresh_message(mut live, .Menu)
-            live.state.chrome.drawer.refresh.cursor = playcaddy.renderer.UPDATE_ORDER.find_index({ i => i == 1 }) ?? 0
-        },
+        .Preset if key == "palette.scan" => open_scan(mut live),
         .Preset if key.starts_with("desktop.") => {
             let facet: playcaddy.desktop.Facet = match key {
                 "desktop.progress" => .Completion, "desktop.installation" => .Installed,
@@ -1019,6 +1408,112 @@ priv fn palette_pick(mut live: Live, line: u64) {
         },
     }
     project(mut live)
+}
+
+/// A line about the chosen games or the one he is on. What cannot be taken back is asked first, as everywhere.
+priv fn selection_act(mut live: Live, key: str) {
+    match key {
+        "many.tags" => return bulk_message(mut live, .Pane(.Tags)),
+        "many.status" => return bulk_message(mut live, .Pane(.Status)),
+        "many.categories" => return bulk_message(mut live, .Pane(.Categories)),
+        "many.favorite" => return bulk_message(mut live, .Favorite),
+        "many.refresh" => return bulk_message(mut live, .Refresh),
+        "many.hide" => return bulk_message(mut live, .Hide),
+        "many.undo" => return bulk_message(mut live, .Undo),
+        "many.uninstall" => return bulk_message(mut live, .Pane(.Uninstall)),
+        "many.remove" => return bulk_message(mut live, .Pane(.Remove)),
+        "many.leave" => return bulk_leave(mut live),
+        "many.all" => return bulk_whole(mut live),
+        "many.start" => return bulk_start(mut live, .None),
+        _ => {},
+    }
+    let .Some(pair) = (try std.text.split_once(key, ":")).ok() else { return }
+    let id = std.num.parse_i64(pair.after) ?? 0
+    let .Some(row) = live.rows.get_view(id) else { return }
+    let hidden = row.is_hidden
+    match pair.before {
+        "page" => {
+            if !reveal(mut live, id) { return }
+            choose_view(mut live, .Details)
+        },
+        "play" => if live.state.chrome.page == .Hub { hub_message(mut live, .Play(id), 0) } else { posters_message(mut live, .Play(id), 0) },
+        "star" => posters_message(mut live, .Star(id), 0),
+        "queue" => if known_facts(live, id) is .Some(can) { drawer_ask(mut live, .Listed(id, !can.listed)) },
+        "edit" => open_panel(mut live, 1, .Some(id)),
+        "cover" => choose_art(mut live, id, 0, false),
+        "refresh" => {
+            start_refresh(mut live, false, false)
+            live.drawer.refresh.target = .Some(id)
+            live.state.chrome.drawer.refresh.scope = 2
+        },
+        "hide" => drawer_ask(mut live, .Hide(id, !hidden)),
+        "folder" => drawer_ask(mut live, .Folder(id)),
+        "shortcut" => drawer_ask(mut live, .Shortcut(id)),
+        "remove" => {
+            go(mut live, .Library)
+            if reveal(mut live, id) { ask_remove(mut live, id) }
+        },
+        _ => {},
+    }
+}
+
+priv fn view_act(mut live: Live, key: str) {
+    let .Some(pair) = (try std.text.split_once(key, ".")).ok() else { return }
+    let number = std.num.parse_u64(pair.after) ?? 0
+    match key {
+        "view.details" => choose_view(mut live, .Details),
+        "view.grid" => choose_view(mut live, .Grid),
+        "view.list" => choose_view(mut live, .List),
+        "view.inspector" => posters_message(mut live, .Inspector, 0),
+        "view.explorer" => explorer_message(mut live, .Toggle),
+        "view.filters" => run_shortcut(mut live, .Filters, 0),
+        "view.fullscreen" => live.desktop.open_fullscreen(),
+        "fold.open" | "fold.closed" => {
+            go(mut live, .Library)
+            live.desktop.fold_all(key == "fold.closed")
+        },
+        "filter.none" => facets_message(mut live, .Everything, 0),
+        "filter.hidden" => choose_filter(mut live, live.state.chrome.presets.len().saturating_sub(1)),
+        "go.home" => open_hub(mut live, 0),
+        "go.stats" => open_hub(mut live, 1),
+        "go.year" => open_hub(mut live, 2),
+        "go.picks" => open_hub(mut live, 3),
+        "go.random" => random_game(mut live),
+        "go.settings" => live.desktop.toggle_settings(),
+        "go.theme" => live.desktop.toggle_theme_editor(),
+        "go.sheet" => cheat_show(mut live, true),
+        "go.onboarding" => {
+            open_hub(mut live, 0)
+            onboarding_message(mut live, .Reopen)
+        },
+        "go.hold" => {
+            let saved = live.settings.saved().to_owned()
+            settings_quietly(mut live, playcaddy.settings.AppSettings { ctrl_cheatsheet: !saved.ctrl_cheatsheet, ..saved })
+        },
+        _ if pair.before == "sort" => {
+            if number >= TABLE_SORTS.len() { return }
+            go(mut live, .Library)
+            // Asked for again it would turn the order round.
+            if live.desktop.facet_sort() != TABLE_SORTS[number].1 { posters_message(mut live, .Sort(TABLE_SORTS[number].0), 0) }
+        },
+        _ if pair.before == "group" => {
+            if number >= playcaddy.desktop.GROUPINGS.len() { return }
+            go(mut live, .Library)
+            live.desktop.set_grouping(playcaddy.desktop.GROUPINGS[number])
+        },
+        _ if pair.before == "filter" => choose_filter(mut live, number),
+        _ => {},
+    }
+}
+
+/// Goes to any other game of the view. The moment of the key is chance enough, and starting it stays his.
+priv fn random_game(mut live: Live) {
+    let ids = live.desktop.nav.item_ids.clone()
+    if ids.is_empty() { return }
+    go(mut live, .Library)
+    let at = live.art.last_interaction_ns / 1000 % ids.len()
+    if live.desktop.nav.selected_id == .Some(ids[at]) { at = (at + 1) % ids.len() }
+    let _ = reveal(mut live, ids[at])
 }
 
 priv fn palette_settings(mut live: Live, title: str) {

@@ -318,3 +318,107 @@ test "palette commands open the requested tools in either language without submi
         }
     }
 }
+
+/// The line of a command, as a pick names it.
+priv fn command_line(live: Live, key: str) -> Option<u64> { live.state.chrome.palette.lines.find_index({ l => !l.head && l.key.ends_with("-$key") }) }
+
+/// Opens it, looks for the command with its own words and takes it.
+priv fn take_line(mut live: Live, key: str) -> bool {
+    ctrl(mut live, 107, 20)
+    let .Some(at) = live.palette.items.find_index({ i => i.key == key && i.kind is .Selection | .View }) else { return false }
+    let label = live.palette.items[at].label.clone()
+    palette_find(mut live, label[..label.floor_char_boundary(std.num.min(label.len(), playcaddy.desktop.PALETTE_QUERY))].clone())
+    let .Some(line) = command_line(live, key) else { return false }
+    dispatch_click(mut live, .Palette(.Pick(line)), 21)
+    true
+}
+
+test "palette: a game leads the empty list unless he is choosing several, and views wait for a word" {
+    let live = palette_live()?
+    let _ = live.desktop.select_game(3)
+    ctrl(mut live, 107, 2)
+    assert chosen(live).starts_with("palette.games-")
+    let lines = live.state.chrome.palette.lines
+    assert lines.any({ l => l.key == "shortcuts.selection-page:3" }) && !lines.any({ l => l.key.starts_with("shortcuts.view_go") })
+    key_press(mut live, .Escape, ui.Mods {}, 3)
+    key_press(mut live, .Char('a'), ui.Mods { cmd: true }, 4)
+    ctrl(mut live, 107, 5)
+    // What is lit only opens a list of names.
+    assert chosen(live) == "shortcuts.selection-many.tags"
+    live.pending.clear()
+    key_press(mut live, .Enter, ui.Mods {}, 6)
+    assert live.bulk.pane == .Tags && !bulk_busy(live)
+}
+
+test "palette: a game with a command's word in its name goes before the command" {
+    let live = palette_live()?
+    let rows = live.state.games.clone()
+    for row in mut rows { row.name = match row.id { 1 => "Fair Play", 2 => "Grid Legends", 3 => "Hide and Seek", _ => "Filter Random" } }
+    replace_library(mut live, rows)
+    let _ = live.desktop.select_game(4)
+    ctrl(mut live, 107, 1)
+    for (query, id) in [("play", 1i64), ("grid", 2), ("hide", 3), ("random", 4), ("filter", 4)] {
+        palette_find(mut live, query)
+        assert chosen(live) == "palette.games-$id"
+    }
+    palette_find(mut live, "jugar a filter")
+    assert chosen(live) == "palette.games-4" || chosen(live) == "shortcuts.selection-play:4"
+}
+
+test "palette: lines show the same keys as the table of shortcuts, in his language" {
+    let live = palette_live()?
+    let _ = live.desktop.select_game(3)
+    ctrl(mut live, 107, 1)
+    for (query, key, id) in [("ver ficha", "page:3", Shortcut.Page), ("editar juego", "edit:3", .Edit), ("seleccionar toda", "many.all", .SelectAll), ("filtros", "view.filters", .Filters),
+        ("inicio", "go.home", .Home), ("atajos", "go.sheet", .Sheet), ("añadir juego", "metadata.menu_manual", .Add), ("buscar juegos nuevos", "palette.scan", .Scan)] {
+        palette_find(mut live, query)
+        let at = command_line(live, key) ?? 999
+        let keys = live.state.chrome.palette.lines[at].keys.clone()
+        assert !keys.is_empty() && keys == shortcut_keys(live, id)
+    }
+    palette_find(mut live, "")
+    assert live.state.chrome.palette.lines[1].keys.is_empty()
+}
+
+test "palette: no line deletes, uninstalls or looks for games before he has answered" {
+    for several in [false, true] {
+        let first = palette_live()?
+        let _ = first.desktop.select_game(3)
+        if several { key_press(mut first, .Char('a'), ui.Mods { cmd: true }, 1) }
+        let keys = [i.key.clone() for i in palette_items(first) if i.kind is .Selection | .View]
+        assert keys.len() > 30
+        for key in keys {
+            let live = first.clone()
+            live.pending.clear()
+            assert take_line(mut live, key)
+            collect_intents(mut live, 30_000_000)
+            assert !live.pending.any({ w => w is .Drawer(.Remove(_)) | .Drawer(.RemoveWithExclude(_, _)) | .Drawer(.Uninstall(_)) | .Drawer(.Refresh(_, _)) })
+            if !key.starts_with("play:") { assert !live.pending.any({ w => w is .Link(.LaunchGame(_)) | .Install(_) | .LaunchAction { .. } }) }
+            match key {
+                "remove:3" => { assert live.desktop.overlay == .Some(.ContextActions(3)) && menu_step(live).level == .Remove },
+                "many.remove" => { assert live.bulk.pane == .Remove && live.bulk.cursor == .Some(1) },
+                "many.uninstall" => { assert live.bulk.pane == .Uninstall && live.bulk.cursor == .Some(0) },
+                "go.sheet" => { assert live.state.chrome.cheat.pinned },
+                "go.onboarding" => { assert live.state.chrome.page == .Hub && live.state.chrome.hub.tab == 0 && live.hub.onboarding.active },
+                "go.random" => { assert live.desktop.nav.selected_id.is_some() && live.desktop.nav.selected_id != .Some(3) },
+                "play:3" => { assert live.pending.any({ w => w is .Link(.LaunchGame("3")) | .Install(3) }) },
+                "many.all" => { assert live.desktop.bulk_ids() == live.desktop.nav.item_ids },
+                _ if key.starts_with("group.") => { assert live.desktop.grouping.by == playcaddy.desktop.GROUPINGS[std.num.parse_u64(key[6..]) ?? 99] },
+                _ if key.starts_with("sort.") => { assert live.desktop.facet_sort() == TABLE_SORTS[std.num.parse_u64(key[5..]) ?? 99].1 },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn facts_offers(live: Live) -> Vec<str> { [i.key.clone() for i in palette_items(live) if i.key is "folder:3" | "shortcut:3" | "queue:3"] }
+
+test "palette: a folder or a shortcut is offered only once the disk has said there can be one" {
+    let live = palette_live()?
+    let _ = live.desktop.select_game(3)
+    project(mut live)
+    assert facts_offers(live).is_empty()
+    remember_page(mut live, playcaddy.renderer.Details { game_id: 3 }, playcaddy.renderer.CopiesView { game: 3 })
+    remember_facts(mut live, sample_form(3), MenuCan { folder: true })
+    assert facts_offers(live) == ["queue:3", "folder:3"]
+}

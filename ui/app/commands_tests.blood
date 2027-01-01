@@ -75,12 +75,152 @@ test "a theme file changed by hand is read, and the app's own writing never undo
     assert live.desktop.theme.layout.grid_gap == 20.0
 }
 
-test "Ctrl+Shift+F focuses desktop search without requesting fullscreen" {
+test "Ctrl+Shift+F opens and closes the filters without requesting fullscreen" {
     let live = shell_fixture()?
-    window_key(mut live, .Char('F'), ui.Mods { cmd: true, shift: true }, false, 1)
-    collect_intents(mut live, 1_000_000)
+    live.pending.clear()
+    for open in [true, false] {
+        window_key(mut live, .Char('F'), ui.Mods { cmd: true, shift: true }, false, 1)
+        collect_intents(mut live, 1_000_000)
+        assert live.state.chrome.filters_open == open && !live.desktop.toolbar.search_focused
+        assert !fullscreen(live) && !live.pending.any({ w => w is .Mode(_) | .Link(_) })
+    }
     assert live.pending.is_empty()
+    // Without Shift it is still the search, and there the filters stay as they are.
+    window_key(mut live, .Char('f'), ui.Mods { cmd: true }, false, 2)
     assert live.desktop.toolbar.search_focused
+    window_key(mut live, .Char('F'), ui.Mods { cmd: true, shift: true }, false, 3)
+    assert live.desktop.toolbar.search_focused && !live.state.chrome.filters_open
+}
+
+/// The chord a row of the table stands for.
+priv fn row_chord(keys: str) -> (ui.KeyIn, ui.Mods) {
+    match keys {
+        "Intro" => (.Enter, ui.Mods {}), "Alt+Intro" => (.Enter, ui.Mods { opt: true }), "Supr" => (.Delete, ui.Mods {}),
+        "Esc" => (.Escape, ui.Mods {}), "F11" => (.F(11), ui.Mods {}), "F" => (.Char('f'), ui.Mods {}),
+        "Ctrl+1/2/3" => (.Char('2'), ui.Mods { cmd: true }),
+        _ => scene_chord(keys) ?? (.Tab, ui.Mods {}),
+    }
+}
+
+test "shortcuts: every row of the table does what it says with the keys it shows" {
+    let chords: Set<str> = []
+    for row in SHORTCUTS {
+        assert chords.insert(row.keys.clone())
+        let live = shell_fixture()?
+        dispatch_click(mut live, .View(if row.id is .Details | .Views { .List } else if row.id == .List { .Grid } else { .List }), 1)
+        if row.id == .Grid { dispatch_click(mut live, .View(.List), 1) }
+        if row.id is .Undo | .Leave { dispatch_click(mut live, .Bulk(.Press(3, false)), 1) }
+        if row.id == .Undo { live.bulk.undo = [BulkStep.Star(3, false)] }
+        live.pending.clear()
+        assert shortcut_open(live, row.id)
+        let (key, mods) = row_chord(row.keys)
+        window_key(mut live, key, mods, false, 2)
+        let c = live.state.chrome
+        let over = live.desktop.overlay
+        let done = match row.id {
+            .Launch => { collect_intents(mut live, 2_000_000); live.pending.any({ w => w is .Link(.LaunchGame("3")) }) },
+            .Favorite => { collect_intents(mut live, 2_000_000); live.pending.any({ w => w is .Link(.ToggleFavorite("3")) }) },
+            .Fullscreen => { collect_intents(mut live, 2_000_000); live.pending.any({ w => w is .Link(.OpenFullscreen(_)) | .Mode(.Fullscreen) }) },
+            .Page | .Details => c.view == .Details,
+            .Views | .Grid => c.view == .Grid,
+            .List => c.view == .List,
+            .Edit => over == .Some(.GameEditor),
+            .Remove => over == .Some(.ContextActions(3)) && menu_step(live).level == .Remove,
+            .SelectAll => c.bulk.count == 4,
+            .Undo => live.bulk.undo.is_empty() && live.bulk.undoing,
+            .Leave => !live.desktop.bulk.active,
+            .Refresh => over == .Some(.Refresh),
+            .Inspector => c.posters.inspector != playcaddy.renderer.PostersView {}.inspector,
+            .Explorer => c.explorer.open,
+            .Filters => c.filters_open,
+            .Group => over == .Some(.GroupMenu),
+            .Palette => over == .Some(.Palette),
+            .Search => live.desktop.toolbar.search_focused && live.desktop.toolbar.query.is_empty(),
+            .Home => c.page == .Hub && c.hub.tab == 0,
+            .Activity => live.desktop.nav.activity_open,
+            .Scan => over == .Some(.RefreshMenu) && c.drawer.refresh.cursor == 1 && live.pending.is_empty(),
+            .Add => over == .Some(.Refresh) && c.drawer.tools.tool == .Manual,
+            .Settings => over == .Some(.Settings),
+            .Theme => over == .Some(.ThemeEditor),
+            .Sheet => c.cheat.open && c.cheat.pinned,
+        }
+        assert done
+    }
+    // The second ways to the same places.
+    for (key, mods, id) in [(ui.KeyIn.Char('r'), ui.Mods { cmd: true }, Shortcut.Scan), (.Char('?'), ui.Mods { shift: true }, .Sheet), (.Char('/'), ui.Mods { shift: true }, .Search)] {
+        assert common_shortcut(key, mods) == .Some(id)
+    }
+}
+
+test "shortcuts: none of them touches a text, a question or a panel that has the keyboard" {
+    let asks: [(ui.KeyIn, ui.Mods); 14] = [(.Char('/'), ui.Mods {}), (.Char('?'), ui.Mods { shift: true }), (.F(1), ui.Mods {}), (.F(2), ui.Mods {}), (.F(5), ui.Mods {}),
+        (.Delete, ui.Mods {}), (.Enter, ui.Mods { opt: true }), (.Char('a'), ui.Mods { cmd: true }), (.Char('r'), ui.Mods { cmd: true }), (.Char('R'), ui.Mods { cmd: true, shift: true }),
+        (.Char('n'), ui.Mods { cmd: true }), (.Char('h'), ui.Mods { cmd: true }), (.Char('g'), ui.Mods { cmd: true }), (.Char('F'), ui.Mods { cmd: true, shift: true })]
+    for case in 0..4u64 {
+        for (key, mods) in asks {
+            let live = shell_fixture()?
+            dispatch_click(mut live, .View(.List), 1)
+            match case {
+                0 => live.desktop.focus_search(),
+                1 => dispatch_click(mut live, .Filters, 1),
+                2 => { live.desktop.overlay = .Some(.Settings) },
+                _ => { live.palette.field = true },
+            }
+            project(mut live)
+            // The name of a filter, which goes as soon as the panel is built again without one to keep.
+            if case == 1 { live.facets.typing = .Save }
+            assert !shortcut_ready(live)
+            live.pending.clear()
+            let overlay = live.desktop.overlay
+            key_press(mut live, key, mods, 2)
+            assert !live.desktop.bulk.active && !live.state.chrome.cheat.open && live.state.chrome.page == .Library && live.state.chrome.view == .List
+            assert live.desktop.overlay == overlay && !live.pending.any({ w => w is .Link(_) | .Drawer(.RemoveWithExclude(_, _)) })
+        }
+    }
+    // The tree and the filters search with letters, and Delete is not about the game behind them.
+    let live = shell_fixture()?
+    resize_live(mut live, playcaddy.theme_engine.Viewport { width: 1600.0, height: 900.0 })
+    key_press(mut live, .Char('e'), ui.Mods { cmd: true }, 1)
+    assert live.explorer.focused
+    for key in [ui.KeyIn.Delete, .Char('/'), .Char('?')] { key_press(mut live, key, ui.Mods {}, 2) }
+    assert live.desktop.overlay.is_none() && !live.desktop.toolbar.search_focused && !live.state.chrome.cheat.open
+}
+
+test "shortcuts: Delete only asks, with the answer that keeps the game lit, and Enter starts a game only by itself" {
+    for known in [false, true] {
+        let live = shell_fixture()?
+        dispatch_click(mut live, .View(.List), 1)
+        if known {
+            remember_page(mut live, playcaddy.renderer.Details { game_id: 3 }, playcaddy.renderer.CopiesView { game: 3 })
+            remember_facts(mut live, sample_form(3), MenuCan { folder: true })
+        }
+        live.pending.clear()
+        key_press(mut live, .Delete, ui.Mods {}, 2)
+        assert live.desktop.overlay == .Some(.ContextActions(3)) && menu_step(live).level == .Remove
+        let lines = raw_lines(live, menu_step(live))
+        assert lines[lit_line(menu_step(live), lines)].0 == .Back
+        key_press(mut live, .Enter, ui.Mods {}, 3)
+        collect_intents(mut live, 3_000_000)
+        assert !live.pending.any({ w => w is .Drawer(.RemoveWithExclude(_, _)) | .Drawer(.Remove(_)) | .Link(_) })
+    }
+    let bulk = shell_fixture()?
+    dispatch_click(mut bulk, .View(.List), 1)
+    key_press(mut bulk, .Char('a'), ui.Mods { cmd: true }, 2)
+    key_press(mut bulk, .Delete, ui.Mods {}, 3)
+    assert bulk.desktop.overlay == .Some(.BulkMenu) && bulk.bulk.pane == .Remove && bulk.bulk.cursor == .Some(1) && bulk.bulk.queue.is_empty()
+    for mods in [ui.Mods { opt: true }, ui.Mods { shift: true }, ui.Mods { cmd: true }, ui.Mods { cmd: true, opt: true }] {
+        let live = shell_fixture()?
+        dispatch_click(mut live, .View(.List), 1)
+        live.pending.clear()
+        key_press(mut live, .Enter, mods, 2)
+        collect_intents(mut live, 2_000_000)
+        assert live.pending.is_empty() && live.state.chrome.launching.is_none()
+    }
+    // The game that is running cannot be taken out from under itself.
+    let live = shell_fixture()?
+    playing_changed(mut live, .Some(3), 2)
+    key_press(mut live, .Delete, ui.Mods {}, 3)
+    assert live.desktop.overlay.is_none()
 }
 
 test "live filtered rows follow shell order and fullscreen can reopen an excluded game" {
