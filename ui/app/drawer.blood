@@ -32,6 +32,11 @@ priv struct DrawerState {
     /// Post-session Ludusavi backup preference ("auto" | "ask" | "off") and per-game skip list.
     saves_post_session_mode: str = "auto",
     saves_skip_games: Vec<i64> = [],
+    /// Sessions that wait for him to say whether their saves are copied, oldest first and one for each game.
+    save_prompts: Vec<SavePrompt> = [],
+    /// The game whose copy is to be reviewed as soon as its page can, and the one whose page has to show it.
+    restore_check: Option<i64> = .None,
+    saves_seek: Option<i64> = .None,
     /// The order of the library that his settings asked for last.
     order: Option<(playcaddy.model.SortField, playcaddy.model.SortDir)> = .None,
     /// Settings, plugins and themes have been read.
@@ -252,6 +257,7 @@ priv enum DrawerAsk {
     FluxSync,
     /// Imports plugin API keys and Ludusavi config from a closed Playnite folder (empty = auto-detect).
     PlayniteCreds(str),
+    Saves(SavesAsk),
     DiagnosticsProbe { generation: u64, last: Option<playcaddy.model.DiscordProbeResult> = .None },
     DiscordUpdate { generation: u64, config: playcaddy.model.DiscordConfig, presence: Option<playcaddy.model.DiscordPresenceState> = .None },
     DiscordSetGameSuppress { generation: u64, game_id: i64, suppress: bool },
@@ -264,6 +270,18 @@ priv enum DrawerAsk {
     /// What is installed, read again after something else than the editor has changed it.
     Inventory,
     CatalogRevertTheme { generation: u64, expected_generation: u64 },
+}
+
+/// What the window asks about his saves. Only the service decides and writes, so that the window never acts on an old answer.
+priv enum SavesAsk {
+    Read,
+    /// This session of this game has ended: is he to be asked?
+    Ended(i64, str),
+    Mode(str),
+    Skip(i64, bool),
+    SkipNone,
+    /// A copy of this game for this session.
+    Copy(i64, str),
 }
 
 priv enum DrawerData {
@@ -318,6 +336,8 @@ priv enum DrawerData {
     DiscordTested { generation: u64, result: playcaddy.model.DiscordProbeResult },
     FluxSynced(playcaddy.app.FluxSyncResult),
     PlayniteCreds { summary: str, ok: bool },
+    /// What is stored now (none when it cannot be read), and how the request went. For a session, whether to ask him.
+    Saves { ask: SavesAsk, ok: bool, saves: Option<playcaddy.app.PostSessionSaves> },
     Diagnostics { generation: u64, snapshot: playcaddy.model.DiagnosticsSnapshot },
     DiscordUpdated { generation: u64, state: playcaddy.model.DiscordPresenceState, error: Option<str> },
     DiscordGameSuppressUpdated { generation: u64, game_id: i64, suppressed: bool, error: Option<str> },
@@ -334,7 +354,7 @@ priv enum DrawerData {
 priv fn drawer_ask(mut live: Live, move ask: DrawerAsk) {
     match ask {
         .Hide(id, _) | .Remove(id) | .RemoveWithExclude(id, _) | .Listed(id, _) => forget_page(mut live, id),
-        .OpenDiscordPortal | .DiscordTest { .. } | .DiagnosticsProbe { .. } | .FluxSync | .PlayniteCreds(_) if live.offscreen => return,
+        .OpenDiscordPortal | .DiscordTest { .. } | .DiagnosticsProbe { .. } | .FluxSync | .PlayniteCreds(_) | .Saves(_) if live.offscreen => return,
         .DiscordTest { generation, .. } => {
             if generation <= live.drawer.discord_test_generation { return }
             live.drawer.discord_test_generation = generation
@@ -623,6 +643,7 @@ priv fn drawer_message(mut live: Live, msg: playcaddy.renderer.DrawerMsg, now: u
         .Job(SYNC_JOB, _) => sync_now(mut live),
         .Job(id, retry) => drawer_ask(mut live, .Job(id, retry)),
         .PluginAct(plugin, action) => {
+            if plugin == SAVES && saves_press(mut live, action, .None) { return }
             // Its card says how it goes.
             if live.looks.pressed.any({ p => p.0 == plugin && p.1 == action }) { return }
             live.looks.pressed.push((plugin.clone(), action.clone()))
@@ -872,9 +893,13 @@ priv fn drawer_update(mut live: Live, data: DrawerData) {
             if live.drawer.performance.diagnostics_open { live.drawer.diagnostics_sample = true }
         },
         .FluxSynced(result) => return flux_answered(mut live, result),
+        .Saves { ask, ok, saves } => return saves_answered(mut live, ask, ok, saves),
         .PlayniteCreds { summary, ok } => {
             drawer_note(mut live, summary, !ok)
-            if ok { drawer_ask(mut live, .Inventory) }
+            if ok {
+                drawer_ask(mut live, .Inventory)
+                drawer_ask(mut live, .Saves(.Read))
+            }
             return
         },
         .DiscordUpdated { generation, state, error } => discord_answered(mut live, generation, state, error),
@@ -976,6 +1001,7 @@ priv fn drawer_host(mut live: Live, mut scene: ui.Scene<playcaddy.renderer.Rende
         live.state.frame.mark_dirty()
     }
     for key in std.mem.take(mut live.drawer.presses) { pad_key(mut live, mut scene, key) }
+    saves_scroll(mut live, scene)
     menu_tick(mut live, scene, now)
     menu_follow(mut live, mut scene)
     if !leap_over(mut live, mut scene) {

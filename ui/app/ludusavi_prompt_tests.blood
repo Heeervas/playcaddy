@@ -1,0 +1,299 @@
+/// The question after a game, the choice of what happens when one closes, and the way from a menu to the review of a copy.
+namespace playcaddy.gui
+
+/// Ludusavi on and able to restore, game 3 chosen and nothing on its way.
+priv fn prompt_fixture() -> Live fails { playcaddy.theme_engine.ThemeError, playcaddy.locales.InvalidCatalog } {
+    let live = saves_fixture(true)?
+    live.drawer.ready = true
+    live.focused = true
+    let _ = live.desktop.select_game(3)
+    project(mut live)
+    live.pending.clear()
+    live.message = ""
+    live
+}
+
+priv fn saves_sent(mut live: Live) -> Vec<SavesAsk> {
+    let out: Vec<SavesAsk> = []
+    for w in std.mem.take(mut live.pending) { if w is .Drawer(.Saves(ask)) { out.push(ask.clone()) } }
+    out
+}
+
+priv fn saves_reply(mut live: Live, ask: SavesAsk, ok: bool, mode: str = "ask", skipped: Vec<i64> = []) {
+    drawer_update(mut live, .Saves { ask: ask.clone(), ok, saves: .Some(playcaddy.app.PostSessionSaves { mode: mode.clone(), skip_games: skipped.clone() }) })
+}
+
+priv fn reviews_sent(live: Live, game: i64) -> u64 {
+    let n: u64 = 0
+    for w in live.pending { if w is .Drawer(.LudusaviPreview(.Preview(id, "latest"))) && id == game { n += 1 } }
+    n
+}
+
+priv fn answer_prompt(mut live: Live, game: i64, choice: playcaddy.renderer.SaveChoice) {
+    save_prompt_answer(mut live, game, choice)
+}
+
+test "ludusavi prompt: the session that ended reaches the window once, by the id it had" {
+    provide { std.sys.Clock.Test } {
+        let live = prompt_fixture()?
+        let bridge = Shared.new_mutex(Bridge {})
+        defer Shared.release_mutex(move bridge)
+        provide { ProcessBridge(bridge.share()) } {
+            playcaddy.app.GameHost.lifecycle(.Started(2))
+            playcaddy.app.GameHost.lifecycle(.SessionEnded { game_id: 2, session_id: "original-1", duration_s: 60 })
+        }
+        sessions_ended(mut live, bridge)
+        let sent = saves_sent(mut live)
+        assert sent.len() == 1 && sent[0] is .Ended(2, "original-1")
+        // Nobody is asked until the service says so.
+        assert live.state.save_prompt.is_none()
+        sessions_ended(mut live, bridge)
+        assert saves_sent(mut live).is_empty()
+        saves_reply(mut live, .Ended(2, "original-1"), true)
+        assert live.state.save_prompt is .Some(x) && x.game == 2 && x.name == "Alpha"
+    }
+}
+
+test "ludusavi prompt: only what the service says he wants to be asked about is asked" {
+    for (ok, mode) in [(true, "ask"), (false, "ask"), (false, "auto"), (false, "off")] {
+        let live = prompt_fixture()?
+        saves_reply(mut live, .Ended(2, "s"), ok, mode)
+        assert live.state.save_prompt.is_some() == ok && live.drawer.saves_post_session_mode == mode
+        // Once he is no longer to be asked about it, what was waiting goes.
+        saves_reply(mut live, .Read, true, "ask", [2])
+        assert live.state.save_prompt.is_none() && live.drawer.save_prompts.is_empty()
+    }
+}
+
+test "ludusavi prompt: each answer does its one thing with the original session" {
+    let live = prompt_fixture()?
+    saves_reply(mut live, .Ended(2, "s2"), true)
+    saves_reply(mut live, .Ended(1, "s1"), true)
+    // One question at a time, the oldest first, and an answer counts only for the game it names.
+    assert live.state.save_prompt is .Some(x) && x.game == 2
+    answer_prompt(mut live, 4, .Now)
+    assert live.drawer.save_prompts.len() == 2 && saves_sent(mut live).is_empty()
+    answer_prompt(mut live, 2, .Now)
+    let now = saves_sent(mut live)
+    assert now.len() == 1 && now[0] is .Copy(2, "s2") && live.message.contains("Alpha")
+    assert live.state.save_prompt is .Some(next) && next.game == 1
+    answer_prompt(mut live, 1, .Later)
+    assert saves_sent(mut live).is_empty() && live.state.save_prompt.is_none()
+    // A later session of a game replaces the one that waited.
+    for id in ["old", "new"] { saves_reply(mut live, .Ended(2, id.clone()), true) }
+    saves_reply(mut live, .Ended(1, "other"), true)
+    answer_prompt(mut live, 2, .Always)
+    let always = saves_sent(mut live)
+    assert always.len() == 3 && always[0] is .Mode("auto") && always[1] is .Copy(2, "new") && always[2] is .Copy(1, "other")
+    assert live.state.save_prompt.is_none() && live.drawer.save_prompts.is_empty()
+    saves_reply(mut live, .Ended(2, "s3"), true)
+    answer_prompt(mut live, 2, .Never)
+    let never = saves_sent(mut live)
+    assert never.len() == 1 && never[0] is .Skip(2, true) && live.state.save_prompt.is_none()
+    // A copy that could not begin is said, and the question comes back with its session.
+    saves_reply(mut live, .Copy(2, "s3"), false)
+    assert live.message.contains("No se pudo") && live.drawer.save_prompts == [SavePrompt { game: 2, session: "s3" }]
+}
+
+test "ludusavi prompt: it waits while he is elsewhere, and is not put over a game or on the sofa" {
+    let live = prompt_fixture()?
+    live.focused = false
+    saves_reply(mut live, .Ended(2, "s"), true)
+    let overlay = live.desktop.overlay
+    answer_prompt(mut live, 2, .Later)
+    for day in 1..4u64 {
+        dossier_tick(mut live, day * 86_400_000)
+        save_prompt_show(mut live)
+    }
+    assert live.state.save_prompt.is_some() && !live.focused && !live.resume && live.desktop.overlay == overlay && active_panel(live).is_none()
+    playing_changed(mut live, .Some(4), 1)
+    save_prompt_show(mut live)
+    assert live.state.save_prompt.is_none() && live.drawer.save_prompts.len() == 1
+    playing_changed(mut live, .None, 2)
+    save_prompt_show(mut live)
+    assert live.state.save_prompt.is_some()
+    navigate(mut live, .Fullscreen, .Some(1), false, 3)
+    save_prompt_show(mut live)
+    assert live.state.save_prompt.is_none() && live.drawer.save_prompts.len() == 1
+    // There it is only said that it waits.
+    saves_reply(mut live, .Ended(2, "s-2"), true)
+    assert live.state.save_prompt.is_none() && live.message.contains("Escritorio") && live.full.screen != .QuickMenu
+    navigate(mut live, .Desktop, .Some(3), false, 4)
+    save_prompt_show(mut live)
+    assert live.state.save_prompt is .Some(x) && x.game == 2 && live.drawer.save_prompts[0].session == "s-2"
+}
+
+@tag("gui_native")
+test "ludusavi prompt: the card is pressed where it is drawn, and takes neither focus, keys nor frames" {
+    for (w, h) in [(2560.0f32, 1440.0f32), (1280.0, 720.0), (880.0, 640.0)] {
+        let live = prompt_fixture()?
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(512, w, h)
+        let fake = ui.FakeShell {}
+        saves_reply(mut live, .Ended(2, "s"), true)
+        live.message = "Un aviso"
+        let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+        let held = scene.focused()
+        let card = scene.rect_of(playcaddy.renderer.save_prompt_id()) ?? fail NotFound {}
+        let notice = scene.rect_of(ui.key("live").child("notice").child("dismiss")) ?? fail NotFound {}
+        assert card.x >= 0.0 && card.y >= 0.0 && card.x + card.w <= w && card.y + card.h <= notice.y
+        let inside: u64 = 0
+        for key in ["now", "always", "never", "later"] {
+            for line in 0..4u64 {
+                if scene.rect_of(playcaddy.renderer.save_prompt_id().child("line-$line").child(key)) is .Some(r) && r.x >= card.x && r.x + r.w <= card.x + card.w && r.y + r.h <= card.y + card.h { inside += 1 }
+            }
+        }
+        assert inside == 4
+        // Passing over it repaints and builds nothing.
+        live.state.frame.record_presented(1)
+        for i in 0..8u64 { scene.input_with(mut live, .Move { x: card.x + 10.0 + i.to_f32() * 20.0, y: card.y + card.h - 30.0 }, draw_live, live_message) }
+        assert !live.state.frame.should_present() && scene.focused() == held
+        // The page behind it still hears the keyboard.
+        let before = live.state.nav.selected_id
+        key_press(mut live, .Down, ui.Mods {}, 5)
+        key_press(mut live, .Right, ui.Mods {}, 6)
+        assert live.state.save_prompt.is_some() && live.desktop.overlay.is_none() && saves_sent(mut live).is_empty() && before.is_some()
+        click_node(mut live, mut scene, playcaddy.renderer.save_prompt_id().child("line-0").child("now"))?
+        let sent = saves_sent(mut live)
+        assert sent.len() == 1 && sent[0] is .Copy(2, "s") && live.state.save_prompt.is_none()
+    }
+}
+
+test "ludusavi restore: from the menu of a game that is not chosen, its page opens and the copy is read there" {
+    let live = prompt_fixture()?
+    choose_view(mut live, .Grid)
+    project(mut live)
+    live.pending.clear()
+    assert live.state.nav.selected_id == .Some(3)
+    plugin_act(mut live, "ludusavi", "ludusavi.restore.preview", .Some(2))
+    assert live.state.nav.selected_id == .Some(2) && live.state.chrome.view == .Details && live.state.chrome.tab == 0
+    // Nothing reaches the plugin but the review itself, which writes nothing.
+    assert !live.pending.any({ w => w is .Invoke { .. } })
+    assert reviews_sent(live, 2) == 1
+    assert saves_now(live)?.busy && live.drawer.restore_check.is_none()
+    // Asked again while it is being read: still one.
+    plugin_act(mut live, "ludusavi", "ludusavi.restore.preview", .Some(2))
+    dossier_tick(mut live, 1)
+    assert reviews_sent(live, 2) == 1
+}
+
+test "ludusavi restore: it waits for the copy under way, and is let go when he leaves, plays or is on the sofa" {
+    let live = prompt_fixture()?
+    let _ = live.desktop.select_game(2)
+    project(mut live)
+    put(mut live, "dossier.backup")
+    plugin_act(mut live, "ludusavi", "ludusavi.restore.preview", .Some(2))
+    assert live.drawer.restore_check == .Some(2) && !live.pending.any({ w => w is .Drawer(.LudusaviPreview(_)) })
+    saves_job(mut live, 5, .Succeeded, 1000)
+    dossier_tick(mut live, 2000)
+    assert live.drawer.restore_check.is_none() && live.pending.any({ w => w is .Drawer(.LudusaviPreview(.Preview(2, "latest"))) })
+
+    let other = prompt_fixture()?
+    other.drawer.restore_check = .Some(2)
+    dossier_tick(mut other, 1)
+    assert other.drawer.restore_check.is_none() && other.pending.is_empty()
+
+    playing_changed(mut other, .Some(4), 1)
+    other.pending.clear()
+    plugin_act(mut other, "ludusavi", "ludusavi.restore.preview", .Some(2))
+    assert other.pending.is_empty() && other.state.nav.selected_id == .Some(3) && other.message.contains("Cierra el juego")
+    playing_changed(mut other, .None, 2)
+    plugin_act(mut other, "ludusavi", "ludusavi.restore.preview", .None)
+    assert other.message.contains("Elige primero")
+    navigate(mut other, .Fullscreen, .Some(3), false, 3)
+    other.pending.clear()
+    plugin_act(mut other, "ludusavi", "ludusavi.restore.preview", .Some(2))
+    assert other.pending.is_empty() && fullscreen(other) && other.message.contains("Escritorio")
+}
+
+@tag("gui_native")
+test "ludusavi restore: the page brings his saves into sight" {
+    for (w, h) in [(2560.0f32, 1440.0f32), (1280.0, 720.0)] {
+        let live = prompt_fixture()?
+        let scene = ui.Scene.open<playcaddy.renderer.RendererMsg>(512, w, h)
+        resize_live(mut live, playcaddy.theme_engine.Viewport { width: w, height: h })
+        plugin_act(mut live, "ludusavi", "ludusavi.restore.preview", .Some(2))
+        assert live.drawer.saves_seek == .Some(2)
+        let fake = ui.FakeShell {}
+        let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+        saves_scroll(mut live, scene)
+        assert live.drawer.saves_seek.is_none()
+        follow_dossier(mut live, mut scene)
+        scene.invalidate()
+        let _ = scene.step_with(live, mut fake, ui.OutlineText { advance: 8.5 }, draw_live)
+        let page = scene.rect_of(playcaddy.renderer.dossier_id(2, 0)) ?? fail NotFound {}
+        let found = false
+        for id in playcaddy.renderer.saves_section_ids(2) { if scene.rect_of(id) is .Some(at) && at.y >= page.y && at.y < page.y + page.h { found = true } }
+        assert found
+    }
+}
+
+test "ludusavi choices: what happens when a game closes is changed and undone from its menu and from its card" {
+    let live = prompt_fixture()?
+    live.desktop.overlay = .Some(.ContextActions(2))
+    live.drawer.menu = MenuState { game: 2, ready: true }
+    live.looks.at = Looked { game: 2, menu: true }
+    looks_arrived(mut live, [playcaddy.app.PluginView { plugin: "ludusavi", game_id: 2, parts: [playcaddy.app.ViewPart { slot: "game.context_actions", component: "actions",
+        payload: "{\"actions\":[{\"id\":\"ludusavi.backup\",\"label\":\"Guardar copia ahora\"},{\"id\":\"ludusavi.restore.preview\",\"label\":\"Restaurar copia…\"}]}" }] }])
+    let lines = raw_lines(live, MenuStep { level: .Offers, plugin: "ludusavi" })
+    assert [l.1.label.clone() for l in lines] == ["Guardar copia ahora", "Restaurar copia…", "Preguntar al cerrar", "Guardar automáticamente", "Manual", "Dejar fuera este juego"]
+    assert [l.1.on for l in lines] == [false, false, false, true, false, false] && lines[2].1.group == "Al cerrar un juego"
+    for (at, mode) in [(2u64, "ask"), (3, "auto"), (4, "off")] {
+        menu_do(mut live, 0, lines[at].0, false, 1)
+        let sent = saves_sent(mut live)
+        assert sent.len() == 1 && sent[0] is .Mode(m) && m == mode && live.desktop.overlay == .Some(.ContextActions(2))
+        saves_reply(mut live, .Mode(mode.clone()), true, mode)
+        assert raw_lines(live, MenuStep { level: .Offers, plugin: "ludusavi" })[at].1.on
+    }
+    menu_do(mut live, 0, lines[5].0, false, 2)
+    assert saves_sent(mut live)[0] is .Skip(2, true)
+    saves_reply(mut live, .Skip(2, true), true, "ask", [2])
+    assert raw_lines(live, MenuStep { level: .Offers, plugin: "ludusavi" })[5].1.on
+    menu_do(mut live, 0, lines[5].0, false, 3)
+    assert saves_sent(mut live)[0] is .Skip(2, false)
+    // The same from the card in Ajustes, with the way back for the games left out.
+    live.looks.at = Looked { plugin: "ludusavi", on: true }
+    looks_show(mut live)
+    let parts = live.state.chrome.plugins.settings.clone()
+    assert parts.len() == 2 && parts[1].component is .Actions { actions } && actions.len() == 4 && actions[0].on == .Some(true) && actions[3].label.contains("el juego")
+    dispatch_click(mut live, .Drawer(.PluginAct("ludusavi", "playcaddy.saves.clear")), 4)
+    dispatch_click(mut live, .Drawer(.PluginAct("ludusavi", "playcaddy.saves.off")), 5)
+    let sent = saves_sent(mut live)
+    assert sent.len() == 2 && sent[0] is .SkipNone && sent[1] is .Mode("off") && live.looks.pressed.is_empty()
+    // A change that was not stored is not shown as if it were.
+    saves_reply(mut live, .Mode("off"), false, "ask", [2])
+    assert live.drawer.saves_post_session_mode == "ask" && !(live.message.is_empty() && live.state.chrome.drawer.note.text.is_empty())
+}
+
+@tag("gui_native")
+test "ludusavi service: the choice is stored one thing at a time, and Playnite's comes in through the window" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("ui/app")?, "saves")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let source = temp.join("Playnite")?
+        let folder = std.path.join(std.path.join(source, "ExtensionsData"), "72e2de43-d859-44d8-914e-4277741c8208")
+        let copies = temp.join("copias")?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(copies)?
+        std.sys.write_text(std.path.join(folder, "config.json"), "{\"OverrideBackupPath\":true,\"BackupPath\":${std.json.encode(copies)},\"DoBackupOnGameStopped\":true,\"AskBackupOnGameStopped\":true}")?
+        let app = playcaddy.app.AppRuntime.open(temp.join("perfil")?, playcaddy.app.Startup {}, "ui/locales")?
+        let bridge = Shared.new_mutex(Bridge {})
+        defer Shared.release_mutex(move bridge)
+        let updates = std.sync.Channel.new<Update>(20)
+        defer std.sync.Channel.release(move updates)
+        provide { ProcessBridge(bridge.share()), NoLinks, NoKeys, playcaddy.app.NoPrograms, playcaddy.app.NoDiscordIpc } {
+            assert drawer_work(mut app, .PlayniteCreds(copies.clone()))? is .PlayniteCreds { ok: false, .. }
+            // Leaving a game out is not choosing what happens with the others, so Playnite's choice still comes in.
+            assert drawer_work(mut app, .Saves(.Skip(2, true)))? is .Saves { ok: true, saves: .Some(out), .. } && out == playcaddy.app.PostSessionSaves { skip_games: [2] }
+            service_command(mut app, .Drawer(.PlayniteCreds(source.clone())), updates, std.sys.EnvMap.empty())?
+            assert updates.try_recv() is .Ok(.SyncInvalidated { settings }) && settings.len() == 1 && settings[0].0 == "plugins.enabled_plugins"
+            assert updates.try_recv() is .Ok(.Drawer(.PlayniteCreds { summary, ok: true })) && summary.contains("Ludusavi") && summary.contains("te preguntará")
+            assert drawer_work(mut app, .Saves(.Read))? is .Saves { saves: .Some(read), .. } && read == playcaddy.app.PostSessionSaves { mode: "ask", skip_games: [2] }
+            for (ask, ok, mode, left) in [(SavesAsk.Skip(3, true), true, "ask", 2u64), (.Skip(3, true), true, "ask", 2), (.Skip(2, false), true, "ask", 1), (.Mode("siempre"), false, "ask", 1), (.Mode("off"), true, "off", 1), (.SkipNone, true, "off", 0)] {
+                assert drawer_work(mut app, .Saves(ask.clone()))? is .Saves { ok: done, saves: .Some(s), .. } && done == ok && s.mode == mode && s.skip_games.len() == left
+            }
+            // Without the plugin there is nobody to ask for, and no copy to ask of.
+            assert drawer_work(mut app, .Saves(.Ended(1, "s")))? is .Saves { ok: false, .. }
+            assert drawer_work(mut app, .Saves(.Copy(1, "s")))? is .Saves { ok: false, .. }
+        }
+    }
+}

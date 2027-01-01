@@ -19,7 +19,8 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
         .DiscordTest { generation, .. } => .DiscordTested { generation, result: .Unsupported },
         .DiagnosticsProbe { generation, last } => .Diagnostics { generation, snapshot: playcaddy.app.diagnostics_probe(app, last) },
         .FluxSync => .FluxSynced(if app.read_only { .ReadOnly } else { playcaddy.app.sync_flux_plugin(mut app) }),
-        .PlayniteCreds(_) => .PlayniteCreds { summary: "Usa PlayCaddy.exe --import-playnite-creds para importar claves.", ok: false },
+        .PlayniteCreds(dir) => import_playnite(mut app, dir),
+        .Saves(saves) => saves_work(mut app, saves),
         .Sessions(id, cmd) => .Sessions(id, app.sessions(id, cmd)?),
         .Backup(_) | .Storage(_) | .Clientless(_, _, _) => fail playcaddy.app.AppError.InvalidAction,
         // service_loop normally intercepts this and advances its persistent cursor.
@@ -223,6 +224,50 @@ priv fn drawer_work(mut app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> Drawer
 /// Fail-closed dispatch seam for all 19 Wave 3 operations.
 /// Delegates directly to the replaceable Track 3A (`core/app/{captures,journal}.blood`) and
 /// Track 3B (`core/app/{sync,discord,catalog}.blood`) backend files.
+/// Reads what is useful from Playnite's folder, which is never written to. What goes wrong is said, not passed on.
+priv fn import_playnite(mut app: playcaddy.app.AppRuntime, dir: str) -> DrawerData needs { std.sys.Fs, std.sys.Clock, playcaddy.app.PluginKeys } {
+    if app.read_only { return .PlayniteCreds { summary: "Esta biblioteca está abierta solo para leer.", ok: false } }
+    match try app.import_playnite_credentials_from(dir) {
+        .Ok(.Some(report)) => {
+            let summary = report.summary_es()
+            if !report.stores_to_signin.is_empty() { summary.push(" Inicia sesión en: ${std.text.join(report.stores_to_signin, ", ")}.") }
+            .PlayniteCreds { summary, ok: true }
+        },
+        .Ok(.None) => .PlayniteCreds { ok: false,
+            summary: if dir.trim().is_empty() { "No se ha encontrado Playnite. Elige tú la carpeta donde guarda sus datos." } else { "En esa carpeta no hay datos de Playnite. Tiene que contener «ExtensionsData»." } },
+        .Err(.Auth) => .PlayniteCreds { summary: "Windows no ha podido proteger las claves, así que no se han importado.", ok: false },
+        .Err(_) => .PlayniteCreds { summary: "No se ha podido importar de Playnite. Ciérralo y vuelve a probar.", ok: false },
+    }
+}
+
+priv fn saves_work(mut app: playcaddy.app.AppRuntime, ask: SavesAsk) -> DrawerData needs { std.sys.Fs, std.sys.Clock, playcaddy.app.PluginKeys } {
+    let ok = match ask {
+        .Read => true,
+        .Ended(game, _) => app.asks_after_session(game) ?? false,
+        .Copy(game, session) => (try app.backup_session(game, session)).is_ok(),
+        .Mode(_) | .Skip(_, _) | .SkipNone => (try change_saves(mut app, ask)).is_ok(),
+    }
+    .Saves { ask: ask.clone(), ok, saves: (try app.post_session_saves()).ok() }
+}
+
+/// Changes only what he asked for: the rest stays as if he had never chosen it.
+priv fn change_saves(mut app: playcaddy.app.AppRuntime, ask: SavesAsk) needs { std.sys.Fs, std.sys.Clock } fails { playcaddy.app.AppError } {
+    let saves = app.post_session_saves()?
+    let key = if ask is .Mode(_) { playcaddy.app.SAVES_MODE.clone() } else { playcaddy.app.SAVES_SKIPPED.clone() }
+    match ask {
+        .Mode(mode) => {
+            if !(mode is "auto" | "ask" | "off") { fail playcaddy.app.AppError.InvalidAction }
+            saves.mode = mode.clone()
+        },
+        .Skip(game, out) => {
+            saves.skip_games.retain { id => id != game }
+            if out { saves.skip_games.push(game) }
+        },
+        _ => { saves.skip_games = [] },
+    }
+    app.save_settings([e.clone() for e in saves.entries() if e.0 == key])?
+}
+
 priv fn wave3_drawer_work(app: playcaddy.app.AppRuntime, ask: DrawerAsk) -> DrawerData
     needs { std.sys.Fs, std.sys.Clock, playcaddy.app.LinkHost, playcaddy.app.DiscordIpc } {
     match ask {

@@ -28,18 +28,24 @@ RESTORE_PREVIEW = "ludusavi.restore.preview"
 RESTORE_CONFIRM = "ludusavi.restore.confirm"
 SESSION_ENDED_EVENT = "game.session_ended"
 FIND_SECONDS, BACKUP_SECONDS, RESTORE_SECONDS = 30, 120, 120  # A job has 180.
+NETWORK_PREFIXES = ("//", "\\\\", "/\\", "\\/")
+MAX_KEPT_COPIES = 100
 
 
 def check_cli_path(raw):
     """The program itself, after following the links with which some installers put it in its place."""
-    require(isinstance(raw, str) and raw.isprintable() and not raw.startswith(("//", "\\\\", "/\\", "\\/")),
-            "Invalid CLI path")
+    require(isinstance(raw, str) and raw.isprintable() and not raw.startswith(NETWORK_PREFIXES), "Invalid CLI path")
     path = Path(raw)
     if path.is_absolute():
         path = path.resolve()
     expected = "ludusavi.exe" if os.name == "nt" else "ludusavi"
     require(path.is_absolute() and path.name.lower() == expected and len(path.drive) <= 2, "Invalid CLI path")
     require(os.name == "nt" or "\\" not in raw)
+    return check_local_path(path, stat.S_ISREG)
+
+
+def check_local_path(path, is_kind):
+    """A path on a disk of this PC, without links in it, that ends in what it has to be."""
     for part in path.parts[1:]:
         stem = part.split(".", 1)[0].rstrip(" ").lower()
         require(stem not in DOS_DEVICES and not part.endswith((".", " ")) and ":" not in part,
@@ -58,11 +64,27 @@ def check_cli_path(raw):
         try:
             info = component.lstat()
         except OSError:
-            raise RpcError(-32602, "Invalid CLI path") from None
+            raise RpcError(-32602, "Missing path") from None
         require(not stat.S_ISLNK(info.st_mode), "Links forbidden")
         if component == path:
-            require(stat.S_ISREG(info.st_mode), "Expected a regular file")
+            require(is_kind(info.st_mode), "Unexpected kind of file")
     return str(path)
+
+
+def check_backup_path(raw):
+    """The folder exactly as he wrote it: one that leads somewhere else through a link or ".." is refused."""
+    require(isinstance(raw, str) and raw.isprintable(), "Invalid backup folder")
+    text = raw.strip().strip('"')
+    require(not text.startswith(NETWORK_PREFIXES) and (os.name == "nt" or "\\" not in text), "Invalid backup folder")
+    path = Path(text)
+    require(path.is_absolute() and len(path.drive) <= 2 and ".." not in path.parts, "Invalid backup folder")
+    return check_local_path(path, stat.S_ISDIR)
+
+
+def check_limit(raw):
+    text = raw.strip() if isinstance(raw, str) else ""
+    require(text.isascii() and text.isdecimal() and len(text) <= 3 and 1 <= int(text) <= MAX_KEPT_COPIES, "Invalid limit")
+    return str(int(text))
 
 
 class Said(Exception):
@@ -206,11 +228,11 @@ def format_save_pill(kept, status_row, now_s):
     return "Sin copia"
 
 
-def resolve_concrete_backup(cli, title, requested_id):
+def resolve_concrete_backup(cli, folder, title, requested_id):
     """Queries Ludusavi's `backups --api` schema and resolves a concrete backup ID, timestamp, and metadata digest.
     Never keeps `"latest"` unresolved and never fabricates backup IDs from `now_s`."""
     failed = Said("Ludusavi no ha podido listar las copias disponibles para este juego")
-    report, well = run_cli([*cli, "backups", "--api", "--", title], FIND_SECONDS)
+    report, well = run_cli([*cli, "backups", "--api", *folder, "--", title], FIND_SECONDS)
     if not well or report is None or any((report.get("errors") or {}).values()):
         raise failed
     game_entry = report["games"].get(title)
@@ -465,7 +487,11 @@ def safe_kv_set(key, value, idempotency_key):
 
 class Ludusavi:
     def initialize(self, p):
-        self.cli = p.get("settings", {}).get("cli_path")
+        settings = p.get("settings", {})
+        self.cli = settings.get("cli_path")
+        self.backup_path = settings.get("backup_path") or ""
+        self.full_limit = settings.get("full_limit") or ""
+        self.diff_limit = settings.get("diff_limit") or ""
 
     def require_cli(self):
         if not self.cli:
@@ -475,13 +501,35 @@ class Ludusavi:
         except RpcError:
             raise Said("el programa elegido en los ajustes no es Ludusavi o ya no está ahí") from None
 
-    def title(self, cli, game):
+    def folder_args(self):
+        """His folder for copies, or nothing so that Ludusavi uses its own. A bad one is never replaced by the default."""
+        if not self.backup_path:
+            return []
+        try:
+            return ["--path", check_backup_path(self.backup_path)]
+        except RpcError:
+            raise Said("la carpeta de copias elegida no existe o no se puede usar; cámbiala en los ajustes de este plugin") from None
+
+    def limit_args(self):
+        args = []
+        for flag, limit in (("--full-limit", self.full_limit), ("--differential-limit", self.diff_limit)):
+            if not limit:
+                continue
+            try:
+                args += [flag, check_limit(limit)]
+            except RpcError:
+                raise Said(f"el límite de copias tiene que ser un número del 1 al {MAX_KEPT_COPIES}; "
+                           "cámbialo en los ajustes de este plugin") from None
+        return args
+
+    def title(self, cli, folder, game):
         """The game's name in Ludusavi's own list: by the number of its store, or by its title."""
         ids = []
         for flag, plugin in (("--steam-id", "steam-library"), ("--gog-id", "gog-library")):
             number = store_number(game, plugin)
             ids += [flag, number] if number else []
-        report, _ = run_cli([*cli, "find", "--api", "--backup", "--normalized", *ids, "--", game["name"]], FIND_SECONDS)
+        report, _ = run_cli([*cli, "find", "--api", *folder, "--backup", "--normalized", *ids, "--", game["name"]],
+                            FIND_SECONDS)
         found = list(report["games"]) if report else []
         if len(found) != 1:
             raise Said(f"Ludusavi no conoce ningún juego que se llame {game['name']}")
@@ -534,8 +582,10 @@ class Ludusavi:
 
         try:
             cli = self.require_cli()
-            title = self.title(cli, game)
-            report, well = run_cli([*cli, "backup", "--api", "--force", "--no-cloud-sync", "--", title], BACKUP_SECONDS)
+            folder, limits = self.folder_args(), self.limit_args()
+            title = self.title(cli, folder, game)
+            report, well = run_cli([*cli, "backup", "--api", "--force", "--no-cloud-sync", *folder, *limits, "--", title],
+                                   BACKUP_SECONDS)
             size, count = saved_size(report, well, title)
             if not count:
                 raise Said(f"Ludusavi no ha encontrado partidas guardadas de {game['name']}")
@@ -592,11 +642,12 @@ class Ludusavi:
             raise Said("marca de tiempo no válida para la vista previa")
 
         cli = self.require_cli()
-        title = self.title(cli, game)
-        resolved = resolve_concrete_backup(cli, title, requested_snapshot_id)
+        folder = self.folder_args()
+        title = self.title(cli, folder, game)
+        resolved = resolve_concrete_backup(cli, folder, title, requested_snapshot_id)
         resolved_id = resolved["id"]
 
-        argv = [*cli, "restore", "--preview", "--api", "--backup", resolved_id, "--", title]
+        argv = [*cli, "restore", "--preview", "--api", *folder, "--backup", resolved_id, "--", title]
         report, well = run_cli(argv, RESTORE_SECONDS)
         plan = extract_restore_plan(report, well, title, snapshot_ts_s=resolved["when_s"])
 
@@ -613,6 +664,7 @@ class Ludusavi:
             "game_id": game_id,
             "snapshot_id": resolved_id,
             "backup_digest": resolved["digest"],
+            "backup_path": self.backup_path,
             "title": title,
             "token": token,
             "local_fingerprint": plan["local_fingerprint"],
@@ -684,17 +736,23 @@ class Ludusavi:
             safe_kv_set(preview_key_of(game_id), None, f"preview-expire:{game_id}:{now_s}")
             raise Said("la vista previa caducó; vuelve a revisar la copia antes de restaurar")
 
+        # The same name in another folder is another copy.
+        if stored.get("backup_path", "") != self.backup_path:
+            safe_kv_set(preview_key_of(game_id), None, f"preview-folder:{game_id}:{now_s}")
+            raise Said("la carpeta de copias cambió desde la vista previa; vuelve a revisar antes de restaurar")
+
         cli = self.require_cli()
-        title = stored.get("title") or self.title(cli, game)
+        folder = self.folder_args()
+        title = stored.get("title") or self.title(cli, folder, game)
 
         # Re-verify concrete backup existence and metadata digest immediately before restoring.
-        live_backup = resolve_concrete_backup(cli, title, snapshot_id)
+        live_backup = resolve_concrete_backup(cli, folder, title, snapshot_id)
         if live_backup["id"] != snapshot_id or not hmac.compare_digest(live_backup["digest"], stored_digest):
             safe_kv_set(preview_key_of(game_id), None, f"preview-backup-drift:{game_id}:{now_s}")
             raise Said("la copia en Ludusavi cambió desde la vista previa; vuelve a revisar antes de restaurar")
 
         # Re-verify live local save content SHA-256 fingerprint immediately before restoring.
-        preview_argv = [*cli, "restore", "--preview", "--api", "--backup", snapshot_id, "--", title]
+        preview_argv = [*cli, "restore", "--preview", "--api", *folder, "--backup", snapshot_id, "--", title]
         live_plan = extract_restore_plan(*run_cli(preview_argv, RESTORE_SECONDS), title, snapshot_ts_s=live_backup["when_s"])
         if live_plan["local_fingerprint"] != stored.get("local_fingerprint"):
             safe_kv_set(preview_key_of(game_id), None, f"preview-stale:{game_id}:{now_s}")
@@ -714,7 +772,7 @@ class Ludusavi:
         if remaining is not None:
             raise Said("el token de vista previa no se pudo invalidar; restauración cancelada")
 
-        commit_argv = [*cli, "restore", "--api", "--force", "--backup", snapshot_id, "--", title]
+        commit_argv = [*cli, "restore", "--api", "--force", *folder, "--backup", snapshot_id, "--", title]
         restored_count = verify_restore_commit(*run_cli(commit_argv, RESTORE_SECONDS), title)
         line = f"Copia de {game['name']} restaurada ({restored_count} elementos)"
         try:
@@ -746,24 +804,49 @@ class Ludusavi:
         except Said as said:
             return {"ok": False, "error": str(said)}
 
+    def settings_rows(self):
+        if not self.cli:
+            return [{"label": "Estado", "value": "Falta elegir el programa de Ludusavi"}]
+        rows = [{"label": "Estado", "value": "Listo para guardar y restaurar tus partidas"}]
+        folder = self.backup_path or "Carpeta por defecto de Ludusavi"
+        try:
+            self.folder_args()
+        except Said:
+            folder = "No se encuentra o no se puede usar; elige otra"
+        rows.append({"label": "Carpeta de copias", "value": folder})
+        try:
+            self.limit_args()
+            kept = " y ".join(f"{int(limit)} {kind}" for limit, kind in (
+                (self.full_limit, "completas"), (self.diff_limit, "diferenciales")) if limit)
+            kept = f"Hasta {kept}" if kept else ""
+        except Said:
+            kept = f"Límite no válido; escribe un número del 1 al {MAX_KEPT_COPIES}"
+        if kept:
+            rows.append({"label": "Copias que se guardan", "value": kept})
+        return rows
+
+    def details_rows(self, value):
+        """The first row is the state of the copy, which the app also reads; the folder only when he chose one."""
+        rows = [{"label": "Copia de la partida", "value": value}]
+        if self.backup_path:
+            rows.append({"label": "Carpeta de copias", "value": self.backup_path})
+        return {"rows": rows}
+
     def ui_resolve(self, p):
         slot, game = p.get("slot"), p.get("game")
         now_s = p.get("now_s", 0)
         if slot == "settings.ludusavi":
-            value = "Listo; respaldo automático al salir y restauración con vista previa" if self.cli else "Falta elegir el programa"
-            return shown(slot, "metadata-rows", {"rows": [{"label": "Ludusavi", "value": value}]})
+            return shown(slot, "metadata-rows", {"rows": self.settings_rows()})
         if not isinstance(game, dict):
             return None
         if slot == "game.context_actions" and self.cli:
-            actions = [{"id": BACKUP, "label": "Guardar copia de la partida"}]
+            actions = [{"id": BACKUP, "label": "Guardar copia ahora"}, {"id": RESTORE_PREVIEW, "label": "Restaurar copia…"}]
             return shown(slot, "actions", {"actions": actions})
         if slot == "details.details":
             kept = safe_kv_get(key_of(game))
             status_row = safe_kv_get(status_key_of(game["id"])) if isinstance(game.get("id"), int) else None
             if isinstance(status_row, dict) and status_row.get("status") in ("pending", "failed"):
-                return shown(slot, "metadata-rows", {
-                    "rows": [{"label": "Copia de la partida", "value": format_save_pill(kept, status_row, now_s)}]
-                })
+                return shown(slot, "metadata-rows", self.details_rows(format_save_pill(kept, status_row, now_s)))
             if isinstance(kept, dict) and isinstance(kept.get("at"), int):
                 day = datetime.fromtimestamp(kept["at"], timezone.utc)
                 if isinstance(now_s, int) and now_s > kept["at"] and (now_s - kept["at"]) >= 60:
@@ -771,7 +854,7 @@ class Ludusavi:
                     value = f"{pill} · {megabytes(kept['bytes'])}"
                 else:
                     value = f"{megabytes(kept['bytes'])}, del {day.day}/{day.month}/{day.year}"
-                return shown(slot, "metadata-rows", {"rows": [{"label": "Copia de la partida", "value": value}]})
+                return shown(slot, "metadata-rows", self.details_rows(value))
         return None
 
 

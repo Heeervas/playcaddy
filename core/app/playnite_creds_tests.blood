@@ -187,3 +187,149 @@ test "pr12: fallback, no overwrite, explicit replacement, invalid SteamID and mi
         }
     }
 }
+
+priv const LUDUSAVI_GUID: str = "72e2de43-d859-44d8-914e-4277741c8208"
+
+priv fn saves_config(path: str, on: str, full: str, diff: str) -> str {
+    "{\"OverrideBackupPath\":$on,\"BackupPath\":${std.json.encode(path)},\"OverrideBackupRetention\":$on,\"FullBackupLimit\":$full,\"DifferentialBackupLimit\":$diff,\"DoBackupOnGameStopped\":$on,\"AskBackupOnGameStopped\":$on}"
+}
+
+priv fn skipped_keys(r: PlayniteCredsReport) -> Vec<str> { [i.key.clone() for i in r.skipped] }
+
+@tag("db_native")
+test "playnite_creds ludusavi: folder, limits and the question at the end come over only when Playnite had them on" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, TestKeys } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/app")?, "creds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        let copies = temp.join("copias")?
+        std.sys.Fs.make_dir_all(copies)?
+        let app = AppRuntime.open(temp.join("profile")?, Startup {}, "ui/locales")?
+        // A profile kept somewhere else has nothing beside it, and a folder without Playnite is not guessed around.
+        assert app.import_playnite_credentials_from("")?.is_none() && app.import_playnite_credentials_from(copies)?.is_none()
+        // Off, or a text that only says "true", is not on.
+        for off in ["false", "\"true\"", "null"] {
+            extension_fixture(root, LUDUSAVI_GUID, saves_config(copies, off, "5", "10"))?
+            let .Some(nothing) = app.import_playnite_credentials_from(root)? else { fail NotFound {} }
+            assert nothing.imported.is_empty() && nothing.skipped.is_empty() && !nothing.asks_after_game
+        }
+        assert app.post_session_saves()? == PostSessionSaves {}
+        // What cannot be used is left out and said: a relative path, one that is not there, and limits out of reach.
+        for path in ["copias", "~/copias", "", temp.join("nada")?, "//servidor/copias", "$copies/../copias"] {
+            extension_fixture(root, LUDUSAVI_GUID, saves_config(path, "true", "0", "\"muchas\""))?
+            let .Some(bad) = app.import_playnite_credentials_from(root)? else { fail NotFound {} }
+            assert bad.imported.is_empty() && skipped_keys(bad) == (if path.is_empty() { ["full_limit", "diff_limit"] } else { ["backup_path", "full_limit", "diff_limit"] })
+        }
+        app.save_settings([(SAVES_MODE.clone(), "\"off\"")])?
+        extension_fixture(root, LUDUSAVI_GUID, saves_config(copies, "true", "5", "10"))?
+        let .Some(good) = app.import_playnite_credentials_from(root)? else { fail NotFound {} }
+        assert [i.key.clone() for i in good.imported] == ["backup_path", "full_limit", "diff_limit"]
+        for (key, value) in [("backup_path", copies.clone()), ("full_limit", "5"), ("diff_limit", "10")] { assert field_matches(app, "ludusavi", key, value)? }
+        // He had already chosen here, and that stands.
+        assert !good.asks_after_game && app.post_session_saves()?.mode == "off"
+        // What is stored is not written over.
+        extension_fixture(root, LUDUSAVI_GUID, saves_config(copies, "true", "9", "9"))?
+        let .Some(again) = app.import_playnite_credentials_from(root)? else { fail NotFound {} }
+        assert again.imported.is_empty() && again.already_stored.len() == 3 && field_matches(app, "ludusavi", "full_limit", "5")?
+    }
+}
+
+@tag("db_native")
+test "playnite_creds ludusavi: with no environment Playnite is found beside the profile, and asking is taken over once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null, TestKeys } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("core/app")?, "creds")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = AppRuntime.open(temp.join("Local/PlayCaddy")?, Startup {}, "ui/locales")?
+        let asks = r#"{"DoBackupOnGameStopped":true,"AskBackupOnGameStopped":true}"#
+        extension_fixture(temp.join("Roaming/Playnite")?, LUDUSAVI_GUID, r#"{"DoBackupOnGameStopped":false,"AskBackupOnGameStopped":true}"#)?
+        let .Some(roaming) = app.import_playnite_credentials_from("  ")? else { fail NotFound {} }
+        assert roaming.source_dir.contains("Roaming") && !roaming.asks_after_game && app.post_session_saves()?.mode == "auto"
+        extension_fixture(temp.join("Local/Playnite")?, LUDUSAVI_GUID, asks)?
+        let .Some(local) = app.import_playnite_credentials_from("")? else { fail NotFound {} }
+        assert local.source_dir.contains("Local") && local.asks_after_game && local.summary_es().contains("te preguntará")
+        assert app.post_session_saves()? == PostSessionSaves { mode: "ask" }
+        assert !(app.import_playnite_credentials_from("")? ?? fail NotFound {}).asks_after_game
+    }
+}
+
+test "ludusavi: what is stored about saves is read back, and nonsense is the default" {
+    assert PostSessionSaves.read("", "") == PostSessionSaves {} && PostSessionSaves.read("\"siempre\"", "{}") == PostSessionSaves {}
+    for mode in ["auto", "ask", "off"] {
+        let saves = PostSessionSaves { mode: mode.clone(), skip_games: [7, 9] }
+        let stored = saves.entries()
+        assert stored[0] == (SAVES_MODE.clone(), "\"$mode\"") && stored[1] == (SAVES_SKIPPED.clone(), "[7,9]")
+        assert PostSessionSaves.read(stored[0].1, stored[1].1) == saves
+        assert saves.copies(1) == (mode == "auto") && saves.asks(1) == (mode == "ask") && !saves.copies(7) && !saves.asks(7)
+    }
+}
+
+priv fn queued_copies(app: AppRuntime) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { AppError, bsqlite.Error } {
+    let db = raw_connection(app.root)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT idempotency_key FROM jobs WHERE idempotency_key LIKE 'core/ludusavi/%' ORDER BY id")?
+    [r.vals[0].as_str() ?? "" for r in rows.rows]
+}
+
+/// The manifest that ships, with a file in the place of its program.
+priv fn saves_profile() -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AppError, std.sys.IoError, bsqlite.Error, std.Malformed } {
+    let app = runner_profile()?
+    let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text("plugins/ludusavi/plugin.toml")? }
+    std.sys.Fs.make_dir_all("/plugins/ludusavi/dist")?
+    std.sys.write_text("/plugins/ludusavi/plugin.toml", text)?
+    std.sys.write_text("/plugins/ludusavi/${manifest_at("/plugins/ludusavi")?.entry}", "fixture")?
+    app.save_settings([("plugins.enabled_plugins", "[\"ludusavi\"]"), ("plugins.trusted_worker_consents", "[\"ludusavi\"]")])?
+    app
+}
+
+@tag("db_native")
+test "ludusavi: a game that closes is copied, asked about or left alone, as he said" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe, TestKeys } {
+        let app = saves_profile()?
+        for (mode, skipped, copied) in [("auto", "[]", true), ("auto", "[7]", false), ("ask", "[]", false), ("ask", "[7]", false), ("off", "[]", false)] {
+            app.save_settings([(SAVES_MODE.clone(), "\"$mode\""), (SAVES_SKIPPED.clone(), skipped.clone())])?
+            let before = queued_copies(app)?.len()
+            on_session_ended(mut app, 7, "$mode-$skipped", 60)
+            assert queued_copies(app)?.len() - before == (if copied { 1u64 } else { 0 })
+        }
+        // Without the program there is nothing to ask about; with it, only in "ask" and not for a game left out.
+        app.save_settings([(SAVES_MODE.clone(), "\"ask\""), (SAVES_SKIPPED.clone(), "[]")])?
+        assert !app.asks_after_session(7)? && (try app.backup_session(7, "s")).is_err()
+        std.sys.write_text("/programa", "fixture")?
+        assert app.set_plugin_field("ludusavi", "cli_path", std.Redacted.new("/programa"), false)? == .Stored
+        assert app.asks_after_session(7)?
+        app.save_settings([(SAVES_SKIPPED.clone(), "[7]")])?
+        assert !app.asks_after_session(7)?
+        app.save_settings([("plugins.trusted_worker_consents", "[]"), (SAVES_SKIPPED.clone(), "[]")])?
+        assert !app.asks_after_session(7)? && (try app.backup_session(7, "s")).is_err()
+    }
+}
+
+@tag("db_native")
+test "ludusavi: a copy he says yes to is the automatic one's request, and a session has only one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, OpenProbe } {
+        let app = saves_profile()?
+        app.save_settings([(SAVES_MODE.clone(), "\"ask\"")])?
+        std.sys.write_text("/programa", "fixture")?
+        let script = Mutex.new(Script { says: [READY, WORKED] })
+        defer { let _ = Mutex.into_inner(move script) }
+        let runner = PluginRunner {}
+        provide { Scripted(script), NoWeb, TestKeys, NoPlaces } {
+            let _ = app.set_plugin_field("ludusavi", "cli_path", std.Redacted.new("/programa"), false)?
+            on_session_ended(mut app, 7, "original", 67)
+            assert queued_copies(app)?.is_empty()
+            for bad in ["", std.text.repeat("x", 257)] { assert (try app.backup_session(7, bad)).is_err() }
+            assert (try app.backup_session(99, "original")).is_err()
+            app.backup_session(7, "original")?
+            app.backup_session(7, "original")?
+            assert queued_copies(app)? == ["core/ludusavi/game.session_ended/original"]
+            turns(mut app, mut runner, 12)?
+            assert script.with({ s => s.started == 1 && s.told[1].contains("\"session_id\":\"original\"") && s.told[1].contains("\"action_id\":\"ludusavi.backup\"") && s.told[1].contains("\"event\":\"game.session_ended\"") })
+            // Asked again after it ended, by him or by itself: the session is spent.
+            app.backup_session(7, "original")?
+            app.save_settings([(SAVES_MODE.clone(), "\"auto\"")])?
+            tell_of_game(mut app, "game.session_ended", 7, .Some(67), "original")
+            turns(mut app, mut runner, 12)?
+            assert script.with({ s => s.started == 1 })
+        }
+    }
+}

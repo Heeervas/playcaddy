@@ -186,7 +186,17 @@ priv fn looks_show(mut live: Live) {
                 for a in actions { live.looks.actions.push(PluginChoice { plugin: part.plugin.clone(), name: part.name.clone(), action: a.id.clone(), label: a.label.clone(), on: a.on }) }
             }
         }
-    } else if !at.plugin.is_empty() { shown.settings = [p.1.clone() for p in looks_parts(mut live, at)] }
+        if live.looks.actions.find({ a => a.plugin == SAVES }) is .Some(theirs) {
+            let name = theirs.name.clone()
+            for a in saves_choices(live, at.game) { live.looks.actions.push(PluginChoice { plugin: SAVES.clone(), name: name.clone(), action: a.id.clone(), label: a.label.clone(), on: a.on }) }
+        }
+    } else if !at.plugin.is_empty() {
+        shown.settings = [p.1.clone() for p in looks_parts(mut live, at)]
+        if at.plugin == SAVES && saves_plugin(live) is .Some(m) {
+            shown.settings.push(playcaddy.renderer.PluginPart { plugin: m.id.clone(), name: m.name.clone(), component: .Text { heading: live.state.chrome.words.say("saves.mode_title"), text: "", tone: .Body } })
+            shown.settings.push(playcaddy.renderer.PluginPart { plugin: m.id.clone(), name: m.name.clone(), component: .Actions { actions: saves_choices(live, 0) } })
+        }
+    }
     live.state.chrome.plugins = shown
     if live.drawer.was == .Some(.Settings) { settings_view(mut live) }
     menu_view(mut live)
@@ -194,7 +204,187 @@ priv fn looks_show(mut live: Live) {
 }
 
 /// Queues what he pressed. It works in the background, so he is told where to see it.
-priv fn plugin_act(mut live: Live, plugin: str, action: str, game: Option<i64>) {
+priv fn plugin_act(mut live: Live, plugin: str, action: str, move game: Option<i64>) {
+    if plugin == SAVES && saves_press(mut live, action, game) { return }
     live.pending.push(.Invoke { plugin: plugin.clone(), action: action.clone(), game })
     live.message = "En marcha. Puedes seguirlo en Actividad."
+}
+
+// Ludusavi: what happens when a game closes, and the way to the review of a copy
+
+/// One session whose saves he has not decided about.
+@derive(Eq)
+priv struct SavePrompt { game: i64, session: str }
+
+/// The choices that are PlayCaddy's own, shown next to those of the plugin. They never reach it.
+priv const HOST_SAVES: str = "playcaddy.saves."
+
+priv fn saves_choices(live: Live, game: i64) -> Vec<playcaddy.components.DeclarativeAction> {
+    let w = live.state.chrome.words
+    let out: Vec<playcaddy.components.DeclarativeAction> = []
+    for mode in ["ask", "auto", "off"] {
+        out.push(playcaddy.components.DeclarativeAction { id: "$HOST_SAVES$mode", label: w.say("saves.mode_$mode"), style: .Secondary, on: .Some(live.drawer.saves_post_session_mode == mode) })
+    }
+    let skipped = live.drawer.saves_skip_games
+    if game != 0 { out.push(playcaddy.components.DeclarativeAction { id: "${HOST_SAVES}skip", label: w.say("saves.mode_skip"), style: .Secondary, on: .Some(skipped.contains(game)) }) }
+    else if !skipped.is_empty() {
+        out.push(playcaddy.components.DeclarativeAction { id: "${HOST_SAVES}clear", style: .Secondary,
+            label: if skipped.len() == 1 { w.say("saves.mode_clear_one") } else { w.fill("saves.mode_clear", "count", "${skipped.len()}") } })
+    }
+    out
+}
+
+/// True when it was for the app and not for the plugin.
+priv fn saves_press(mut live: Live, action: str, game: Option<i64>) -> bool {
+    if action == "ludusavi.restore.preview" {
+        restore_open(mut live, game)
+        return true
+    }
+    if !action.starts_with(HOST_SAVES) { return false }
+    let choice = action[HOST_SAVES.len()..].clone()
+    if choice is "ask" | "auto" | "off" { drawer_ask(mut live, .Saves(.Mode(choice))) }
+    else if choice == "clear" { drawer_ask(mut live, .Saves(.SkipNone)) }
+    else if choice == "skip" && game is .Some(id) { drawer_ask(mut live, .Saves(.Skip(id, !live.drawer.saves_skip_games.contains(id)))) }
+    true
+}
+
+/// Goes to the page of the game, where a copy is read and shown before anything is written. Nothing is restored from a menu.
+priv fn restore_open(mut live: Live, game: Option<i64>) {
+    let w = live.state.chrome.words.clone()
+    live.state.frame.mark_dirty()
+    let .Some(id) = game else {
+        drawer_note(mut live, w.say("saves.restore_pick"), true)
+        return
+    }
+    if fullscreen(live) || live.state.playing_game_id.is_some() || !saves_restore(live) {
+        live.message = w.say(if fullscreen(live) { "saves.restore_desktop" } else if live.state.playing_game_id.is_some() { "saves.playing" } else { "saves.elsewhere" })
+        return
+    }
+    live.desktop.overlay = .None
+    choose_view(mut live, .Details)
+    if !reveal(mut live, id) { return }
+    choose_tab(mut live, 0)
+    live.drawer.restore_check = .Some(id)
+    live.drawer.saves_seek = .Some(id)
+    project(mut live)
+    restore_ready(mut live)
+}
+
+/// The review he asked for begins when its page is there and nothing else goes on in it. He may have gone elsewhere since.
+priv fn restore_ready(mut live: Live) {
+    let .Some(id) = live.drawer.restore_check else { return }
+    if fullscreen(live) || live.state.nav.selected_id != .Some(id) || !saves_restore(live) {
+        live.drawer.restore_check = .None
+        return
+    }
+    if live.offscreen || live.quiet.dossier.game != id { return }
+    if live.quiet.dossier.errand is .Some(errand) {
+        // It is already being read.
+        if errand.work == .Check { live.drawer.restore_check = .None }
+        return
+    }
+    live.drawer.restore_check = .None
+    dossier_put(mut live, "dossier.check")
+    dossier_show(mut live)
+}
+
+/// Brings his saves into sight once, when the page has been laid out.
+priv fn saves_scroll(mut live: Live, scene: ui.Scene<playcaddy.renderer.RendererMsg>) {
+    let .Some(id) = live.drawer.saves_seek else { return }
+    if fullscreen(live) || live.state.nav.selected_id != .Some(id) || live.state.chrome.page != .Library || live.state.chrome.tab != 0 {
+        live.drawer.saves_seek = .None
+        return
+    }
+    let key = playcaddy.renderer.dossier_id(id, 0)
+    let .Some(page) = scene.rect_of(key) else { return }
+    for place in playcaddy.renderer.saves_section_ids(id) {
+        let .Some(at) = scene.rect_of(place) else { continue }
+        live.drawer.saves_seek = .None
+        if at.y < page.y || at.y + at.h > page.y + page.h { live.dossier_to = .Some((key, scene.scroll_of(key) + at.y - page.y - 16.0)) }
+        return
+    }
+}
+
+/// Every turn of the window. The service says whether he wants to be asked about what has ended.
+priv fn sessions_ended(mut live: Live, bridge: Shared<Mutex<Bridge>>) {
+    for (game, session) in bridge.with_mutex({ slot => std.mem.take(mut slot.ended) }) { drawer_ask(mut live, .Saves(.Ended(game, session.clone()))) }
+    save_prompt_show(mut live)
+}
+
+/// One question at a time, and none over a game or on the sofa, where the controller could not answer it without
+/// taking its buttons from what he is doing.
+priv fn save_prompt_show(mut live: Live) {
+    if live.drawer.save_prompts.is_empty() && live.state.save_prompt.is_none() { return }
+    let view: Option<playcaddy.renderer.SavePromptView> = .None
+    if live.drawer.ready && !fullscreen(live) && live.state.playing_game_id.is_none() && !live.drawer.save_prompts.is_empty() {
+        let id = live.drawer.save_prompts[0].game
+        if live.rows.get_view(id) is .Some(row) { view = .Some(playcaddy.renderer.SavePromptView { game: id, name: row.name.clone() }) }
+        else { live.drawer.save_prompts.retain { p => p.game != id } }
+    }
+    if view == live.state.save_prompt { return }
+    live.state.save_prompt = move view
+    live.state.frame.mark_dirty()
+}
+
+/// The newest session of a game takes the place of an older one: a copy made now has both.
+priv fn save_prompt_add(mut live: Live, game: i64, session: str) {
+    live.drawer.save_prompts.retain { p => p.game != game }
+    live.drawer.save_prompts.push(SavePrompt { game, session: session.clone() })
+    save_prompt_show(mut live)
+}
+
+priv fn save_prompt_answer(mut live: Live, game: i64, choice: playcaddy.renderer.SaveChoice) {
+    let .Some(at) = live.drawer.save_prompts.find_index({ p => p.game == game }) else { return }
+    if !live.focused || live.offscreen { return }
+    let asked = live.drawer.save_prompts.remove(at) ?? return
+    let name = if live.rows.get_view(game) is .Some(row) { row.name.clone() } else { "" }
+    let w = live.state.chrome.words.clone()
+    match choice {
+        .Now => {
+            drawer_ask(mut live, .Saves(.Copy(game, asked.session.clone())))
+            live.message = w.fill("saves.ask_started", "name", name)
+        },
+        .Always => {
+            drawer_ask(mut live, .Saves(.Mode("auto")))
+            drawer_ask(mut live, .Saves(.Copy(game, asked.session.clone())))
+            // Those that were still waiting are the ones it would have copied by itself.
+            for p in std.mem.take(mut live.drawer.save_prompts) { drawer_ask(mut live, .Saves(.Copy(p.game, p.session.clone()))) }
+            live.message = w.say("saves.ask_auto")
+        },
+        .Never => {
+            drawer_ask(mut live, .Saves(.Skip(game, true)))
+            live.message = w.fill("saves.ask_skipped", "name", name)
+        },
+        .Later => {},
+    }
+    save_prompt_show(mut live)
+    live.state.frame.mark_dirty()
+}
+
+/// What is stored is what he sees, whoever wrote it.
+priv fn saves_answered(mut live: Live, ask: SavesAsk, ok: bool, saves: Option<playcaddy.app.PostSessionSaves>) {
+    if saves is .Some(now) {
+        let changed = now.mode != live.drawer.saves_post_session_mode || now.skip_games != live.drawer.saves_skip_games
+        live.drawer.saves_post_session_mode = now.mode.clone()
+        live.drawer.saves_skip_games = now.skip_games.clone()
+        // A question for a game he has left out meanwhile, or that is now answered by itself, is over.
+        live.drawer.save_prompts.retain { p => now.asks(p.game) }
+        if changed { looks_show(mut live) }
+    }
+    let w = live.state.chrome.words.clone()
+    match ask {
+        .Ended(game, session) => if ok {
+            save_prompt_add(mut live, game, session)
+            if fullscreen(live) && live.rows.get_view(game) is .Some(row) { live.message = w.fill("saves.ask_sofa", "name", row.name.clone()) }
+        },
+        .Copy(game, session) => if !ok {
+            let name = if live.rows.get_view(game) is .Some(row) { row.name.clone() } else { "" }
+            drawer_note(mut live, w.fill("saves.ask_failed", "name", name), true)
+            // He can try again, unless he no longer wants to be asked.
+            if saves is .Some(now) && now.asks(game) { save_prompt_add(mut live, game, session) }
+        },
+        .Mode(_) | .Skip(_, _) | .SkipNone => if !ok { drawer_note(mut live, w.say("saves.mode_failed"), true) },
+        .Read => {},
+    }
+    save_prompt_show(mut live)
 }

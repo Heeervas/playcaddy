@@ -31,23 +31,80 @@ priv fn listeners(app: AppRuntime, event: str, only_local: bool = false) -> Vec<
     out
 }
 
+pub const SAVES_MODE: str = "saves.post_session_mode"
+pub const SAVES_SKIPPED: str = "saves.skip_games"
+
+/// What happens to the saves of a game when it closes: "auto" copies them, "ask" leaves it to him and "off" does nothing.
+@derive(Eq)
+pub struct PostSessionSaves { pub mode: str = "auto", pub skip_games: Vec<i64> = [] }
+
+/// Anything that cannot be read is what it is for somebody who has chosen nothing.
+pub fn PostSessionSaves.read(mode: str, skipped: str) -> PostSessionSaves {
+    let saves = PostSessionSaves { skip_games: std.json.decode<Vec<i64>>(skipped) ?? [] }
+    let chosen = std.json.decode<str>(mode) ?? ""
+    if chosen is "ask" | "off" { saves.mode = chosen }
+    saves
+}
+
+pub fn PostSessionSaves.entries(s: PostSessionSaves) -> Vec<(str, str)> {
+    [(SAVES_MODE.clone(), std.json.encode(s.mode)), (SAVES_SKIPPED.clone(), std.json.encode(s.skip_games))]
+}
+
+pub fn PostSessionSaves.copies(s: PostSessionSaves, game: i64) -> bool { s.mode == "auto" && !s.skip_games.contains(game) }
+pub fn PostSessionSaves.asks(s: PostSessionSaves, game: i64) -> bool { s.mode == "ask" && !s.skip_games.contains(game) }
+
+pub fn AppRuntime.post_session_saves(app: AppRuntime) -> PostSessionSaves needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let db = app.database()?
+    defer playcaddy.db.Database.close(move db)
+    let mode = playcaddy.db.get_setting(mut db, SAVES_MODE) catch { _ => fail AppError.Database }
+    let skipped = playcaddy.db.get_setting(mut db, SAVES_SKIPPED) catch { _ => fail AppError.Database }
+    PostSessionSaves.read(mode ?? "", skipped ?? "")
+}
+
+/// Whether Ludusavi is on, allowed, and has its program.
+priv fn saves_ready(app: AppRuntime) -> bool needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if app.read_only || !listeners(app, "game.session_ended")?.contains("ludusavi") { return false }
+    let manifest = manifest_at(std.path.join(app.plugins_dir, "ludusavi"))?
+    manifest.activation_actions.contains("ludusavi.backup") && app.plugin_fields([manifest.clone()])?.any({ f => f.key == "cli_path" && f.stored })
+}
+
+/// Whether he has to be asked about the saves of a game that has just closed.
+pub fn AppRuntime.asks_after_session(app: AppRuntime, game: i64) -> bool needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    app.post_session_saves()?.asks(game) && saves_ready(app)?
+}
+
+/// The copy of one session that he has said yes to. It is the request that the automatic one makes, with its key and its
+/// session, so that however it is asked for there is one copy per session.
+pub fn AppRuntime.backup_session(mut app: AppRuntime, game: i64, session_id: str) needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    if session_id.is_empty() || session_id.len() > 256 || !app.games.any({ g => g.id == game }) || !saves_ready(app)? { fail AppError.InvalidAction }
+    app.queue_work(session_request("ludusavi", "game.session_ended", game, .None, session_id, .Interactive, true))?
+}
+
+priv fn session_request(plugin: str, event: str, id: i64, played: Option<i64>, session_id: str, priority: playcaddy.model.JobPriority, copy: bool) -> playcaddy.jobs.Request {
+    let time = if played is .Some(seconds) { ",\"duration_s\":$seconds" } else { "" }
+    let identity = if session_id.is_empty() { "" } else { ",\"session_id\":${std.json.encode(session_id)}" }
+    let action = if copy { ",\"action_id\":\"ludusavi.backup\"" } else { "" }
+    playcaddy.jobs.Request {
+        plugin_id: plugin.clone(), kind: if copy { "action.invoke" } else { event.clone() }, priority,
+        idempotency_key: if session_id.is_empty() { "" } else { "core/$plugin/$event/$session_id" },
+        payload_json: "{\"event\":\"$event\",\"game_id\":$id$time$identity$action}",
+    }
+}
+
 /// Tells of his game, also while he plays: a child for a moment, and never what a game waits for or fails with.
 priv fn tell_of_game(mut app: AppRuntime, event: str, id: i64, played: Option<i64>, session_id: str = "") needs { std.sys.Fs, std.sys.Clock } {
     if app.read_only { return }
-    let time = if played is .Some(seconds) { ",\"duration_s\":$seconds" } else { "" }
-    let identity = if session_id.is_empty() { "" } else { ",\"session_id\":${std.json.encode(session_id)}" }
     for plugin in listeners(app, event) ?? [] {
-        let key = if session_id.is_empty() { "" } else { "core/$plugin/$event/$session_id" }
         let ludusavi = plugin == "ludusavi" && event == "game.session_ended"
-        if ludusavi && session_id.is_empty() { continue }
+        if ludusavi {
+            if session_id.is_empty() { continue }
+            // Without knowing what he prefers nothing is copied. Where he wants to be asked, the window does it.
+            let .Ok(saves) = (try app.post_session_saves()) else { continue }
+            if !saves.copies(id) { continue }
+        }
         let action = ludusavi && (try manifest_at(std.path.join(app.plugins_dir, plugin))) is .Ok(m) && m.activation_actions.contains("ludusavi.backup")
-        let method = if action { "action.invoke" } else { event.clone() }
-        let backup = if action { ",\"action_id\":\"ludusavi.backup\"" } else { "" }
         let background = ludusavi || (plugin == "success-story" && event == "game.session_ended")
-        let told = try app.queue_work(playcaddy.jobs.Request {
-            plugin_id: plugin.clone(), kind: method, priority: if background { .Background } else { .Interactive }, idempotency_key: key,
-            payload_json: "{\"event\":\"$event\",\"game_id\":$id$time$identity$backup}",
-        })
+        let told = try app.queue_work(session_request(plugin, event, id, played, session_id, if background { .Background } else { .Interactive }, action))
         if told.is_err() { diag(app.root, "job", "could not queue $event for $plugin", true) }
     }
 }

@@ -11,6 +11,8 @@ pub struct PlayniteCredsReport {
     pub skipped: Vec<PlayniteCredsItem> = [],
     pub stores_to_signin: Vec<str> = [],
     pub activated_plugins: Vec<str> = [],
+    /// Playnite asked before it copied the saves of a game, and from now on PlayCaddy does too.
+    pub asks_after_game: bool = false,
 }
 
 pub fn PlayniteCredsReport.summary_es(r: PlayniteCredsReport) -> str {
@@ -22,6 +24,7 @@ pub fn PlayniteCredsReport.summary_es(r: PlayniteCredsReport) -> str {
     text.push(".")
     if !r.already_stored.is_empty() { text.push(" Ya guardados: ${r.already_stored.len()}.") }
     if !r.skipped.is_empty() { text.push(" Omitidos: ${r.skipped.len()}.") }
+    if r.asks_after_game { text.push(" Al cerrar un juego te preguntará si quieres guardar la partida, como en Playnite.") }
     if r.stores_to_signin.contains("Steam") { text.push(" Steam: vuelve a introducir la clave API o inicia sesión.") }
     text
 }
@@ -73,6 +76,15 @@ pub fn detect_playnite_data_dir(explicit: str) -> Option<str> needs { std.sys.Fs
     .None
 }
 
+/// Where Playnite is when nobody says: beside the usual folder of PlayCaddy, or in Roaming beside that one.
+/// The service has no environment to read, and a profile that is somewhere else has nothing to go by.
+priv fn playnite_beside(profile: str) -> Option<str> needs { std.sys.Fs } {
+    let local = std.path.parent(profile) ?? return .None
+    if extensions_dir(std.path.join(local, "Playnite")) is .Some(dir) { return .Some(dir.clone()) }
+    let all = std.path.parent(local) ?? return .None
+    extensions_dir(std.path.join(std.path.join(all, "Roaming"), "Playnite"))
+}
+
 // This check also runs before CLI profile creation and locking. Compare the
 // closest existing parent, since a first run may not have a profile yet.
 priv fn separate_profile(profile: str, extensions: str) -> bool needs { std.sys.Fs } {
@@ -85,6 +97,7 @@ priv fn separate_profile(profile: str, extensions: str) -> bool needs { std.sys.
 
 priv const PLAYNITE_STEAM: str = "cb91dfc9-b977-43bf-8e70-55f46e410fab"
 priv const PLAYNITE_SCREEN: str = "7f06b81a-3271-44ee-a234-b32fc15c42f1"
+priv const PLAYNITE_LUDUSAVI: str = "72e2de43-d859-44d8-914e-4277741c8208"
 
 priv fn config_text(dir: str) -> std.Redacted<str> needs { std.sys.Fs } {
     let empty = std.Redacted.new("{}")
@@ -109,6 +122,21 @@ priv fn config_value(root: str, guid: str, name: str) -> std.Redacted<str> needs
     // Keep an integer SteamID in decimal, never round-trip through a float.
     if name == "UserId" { return std.Redacted.new(c.str_or(name, "") ?? json_field(c, name)) }
     std.Redacted.new(c.str_or(name, "") ?? "")
+}
+
+// Only a real true: a text that says so is not one.
+priv fn config_on(root: str, guid: str, name: str) -> bool needs { std.sys.Fs } {
+    let text = config_text(std.path.join(root, guid))
+    let data: view str = text.expose()
+    std.json.Cursor.new(data).bool_or(name, false) ?? false
+}
+
+/// Empty when it is not there; anything else is looked at before it is kept.
+priv fn config_number(root: str, guid: str, name: str) -> std.Redacted<str> needs { std.sys.Fs } {
+    let text = config_text(std.path.join(root, guid))
+    let data: view str = text.expose()
+    let raw = json_field(std.json.Cursor.new(data), name)
+    std.Redacted.new(if raw == "null" { "" } else { raw })
 }
 
 priv fn connected_stores(root: str) -> Vec<str> needs { std.sys.Fs } {
@@ -158,6 +186,18 @@ priv fn local_tool(value: str) -> bool needs { std.sys.Fs } {
     parent.is_empty() || local_dir(parent).is_some()
 }
 
+/// A whole path to a folder that is there, on a disk of this PC. Ludusavi would make one that is missing.
+priv fn local_folder(value: str) -> bool needs { std.sys.Fs } {
+    let .Some(path) = local_path(value.trim()) else { return false }
+    let whole = if path.len() > 2 && path.byte(1) == ':' { true } else { !std.os.windows() && path.starts_with("/") }
+    whole && local_dir(path).is_some()
+}
+
+priv fn keeps_copies(value: str) -> bool {
+    let n = std.num.parse_i64(value) ?? 0
+    n >= 1 && n <= 100
+}
+
 priv fn keep_import(mut app: AppRuntime, mut report: PlayniteCredsReport, overwrite: bool, plugin: str, key: str, label: str, value: std.Redacted<str>)
     needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     let plain: view str = value.expose()
@@ -169,7 +209,14 @@ priv fn keep_import(mut app: AppRuntime, mut report: PlayniteCredsReport, overwr
     }
     let secret = key is "api_key" | "password"
     let manifest = manifest_at(std.path.join(app.plugins_dir, plugin))?
-    let .Some(index) = manifest.settings.find_index({ s => s.key == key }) else { fail AppError.Plugin }
+    let .Some(index) = manifest.settings.find_index({ s => s.key == key }) else {
+        // An older copy of the plugin has no place for these, and the rest is still worth importing.
+        if key is "backup_path" | "full_limit" | "diff_limit" {
+            report.skipped.push(item)
+            return
+        }
+        fail AppError.Plugin
+    }
     let field = manifest.settings[index]
     if manifest.id != plugin || (plugin == "ludusavi") != (manifest.runtime == .TrustedWorker)
         || (key == "cli_path" && field.kind != .File)
@@ -188,7 +235,7 @@ priv fn keep_import(mut app: AppRuntime, mut report: PlayniteCredsReport, overwr
             if existing.is_some() { fail AppError.Auth }
         }
     }
-    if key == "cli_path" && !local_tool(plain) {
+    if (key == "cli_path" && !local_tool(plain)) || (key == "backup_path" && !local_folder(plain)) || (key is "full_limit" | "diff_limit" && !keeps_copies(plain)) {
         report.skipped.push(item)
         return
     }
@@ -225,6 +272,27 @@ priv fn activate_imports(mut app: AppRuntime, mut report: PlayniteCredsReport) n
 pub fn AppRuntime.import_playnite_credentials(mut app: AppRuntime, playnite_dir: str = "", overwrite: bool = false) -> PlayniteCredsReport
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, PluginKeys } fails { AppError } {
     let .Some(root) = detect_playnite_data_dir(playnite_dir) else { fail AppError.InvalidAction }
+    import_from(mut app, root, overwrite)?
+}
+
+/// The same from the window, whose service has no environment. Empty looks beside the profile; a folder that he chose
+/// is the only one looked at. None when Playnite is not there.
+pub fn AppRuntime.import_playnite_credentials_from(mut app: AppRuntime, playnite_dir: str, overwrite: bool = false) -> Option<PlayniteCredsReport>
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
+    let .Some(root) = (if playnite_dir.trim().is_empty() { playnite_beside(app.root) } else { extensions_dir(playnite_dir.trim()) }) else { return .None }
+    .Some(import_from(mut app, root, overwrite)?)
+}
+
+/// What the Ludusavi extension did when a game closed, unless he has already chosen here.
+priv fn import_saves_mode(mut app: AppRuntime, mut report: PlayniteCredsReport, root: str) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if !config_on(root, PLAYNITE_LUDUSAVI, "DoBackupOnGameStopped") || !config_on(root, PLAYNITE_LUDUSAVI, "AskBackupOnGameStopped") { return }
+    if app.settings()?.any({ e => e.0 == SAVES_MODE }) { return }
+    app.save_settings([(SAVES_MODE.clone(), std.json.encode("ask"))])?
+    report.asks_after_game = true
+}
+
+priv fn import_from(mut app: AppRuntime, root: str, overwrite: bool) -> PlayniteCredsReport
+    needs { std.sys.Fs, std.sys.Clock, PluginKeys } fails { AppError } {
     if app.read_only || !separate_profile(app.root, root) { fail AppError.InvalidAction }
     let report = PlayniteCredsReport { source_dir: root.clone(), stores_to_signin: connected_stores(root) }
     let keys: Vec<(str, str, str, str)> = [
@@ -242,9 +310,18 @@ pub fn AppRuntime.import_playnite_credentials(mut app: AppRuntime, playnite_dir:
     for plugin in ["steam-library", "success-story"] {
         keep_import(mut app, mut report, overwrite, plugin, "steam_id", "Steam", steam)?
     }
-    let path = config_value(root, "72e2de43-d859-44d8-914e-4277741c8208", "ExecutablePath")
+    let path = config_value(root, PLAYNITE_LUDUSAVI, "ExecutablePath")
     if path.expose().trim_view().is_empty() { path = config_value(root, "e9861c36-68a8-4654-8071-a9c50612bc24", "LudusaviExecutablePath") }
     keep_import(mut app, mut report, overwrite, "ludusavi", "cli_path", "Ludusavi", path)?
+    if config_on(root, PLAYNITE_LUDUSAVI, "OverrideBackupPath") {
+        keep_import(mut app, mut report, overwrite, "ludusavi", "backup_path", "Ludusavi", config_value(root, PLAYNITE_LUDUSAVI, "BackupPath"))?
+    }
+    if config_on(root, PLAYNITE_LUDUSAVI, "OverrideBackupRetention") {
+        for (key, name) in [("full_limit", "FullBackupLimit"), ("diff_limit", "DifferentialBackupLimit")] {
+            keep_import(mut app, mut report, overwrite, "ludusavi", key, "Ludusavi", config_number(root, PLAYNITE_LUDUSAVI, name))?
+        }
+    }
+    import_saves_mode(mut app, mut report, root)?
     for (key, name) in [("user", "Username"), ("password", "Password")] {
         keep_import(mut app, mut report, overwrite, "screenscraper-metadata", key, "ScreenScraper", config_value(root, PLAYNITE_SCREEN, name))?
     }

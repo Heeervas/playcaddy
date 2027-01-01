@@ -153,6 +153,83 @@ class Worker(unittest.TestCase):
         later = self.shown("details.details", now_s=NOW + 7200)
         self.assertEqual(later["payload"]["rows"], [{"label": "Copia de la partida", "value": "Guardado hace 2 h · 12,0 MB"}])
 
+    def test_his_folder_and_limits_reach_every_command(self):
+        folder = self.tmpdir / "copias"
+        folder.mkdir()
+        self.start(cli_path=str(self.cli), backup_path=str(folder), full_limit="5", diff_limit="10")
+        self.assertTrue(self.press()["ok"])
+        find, backup = self.asked()
+        self.assertEqual(find, ["--no-interactive", "--no-manifest-update", "find", "--api", "--path", str(folder),
+                                "--backup", "--normalized", "--steam-id", "42", "--", GAME["name"]])
+        self.assertEqual(backup, ["--no-interactive", "--no-manifest-update", "backup", "--api", "--force", "--no-cloud-sync",
+                                  "--path", str(folder), "--full-limit", "5", "--differential-limit", "10",
+                                  "--", GAME["name"].title()])
+        self.assertEqual(self.shown("details.details")["payload"]["rows"], [
+            {"label": "Copia de la partida", "value": "12,0 MB, del 1/1/2026"},
+            {"label": "Carpeta de copias", "value": str(folder)},
+        ])
+
+        def restore(action, **more):
+            return self.call("action.invoke", action_id=f"ludusavi.restore.{action}", game_id=GAME["id"], game=GAME,
+                             game_running=False, now_s=NOW, **more)
+
+        preview = restore("preview", snapshot_id="latest")["preview"]
+        confirm = {"snapshot_id": preview["snapshot_id"], "token": preview["token"]}
+        self.assertTrue(restore("confirm", **confirm)["ok"])
+        asked = self.asked()
+        for argv in asked:
+            at = argv.index("--path")
+            self.assertEqual(argv[at + 1], str(folder))
+            self.assertLess(at, argv.index("--"))
+            self.assertEqual("--full-limit" in argv, argv[2] == "backup")
+        # find, backup; find, backups, preview; backups, preview, restore.
+        self.assertEqual([argv[2] for argv in asked],
+                         ["find", "backup", "find", "backups", "restore", "backups", "restore", "restore"])
+
+        # A preview of one folder never restores from another.
+        preview = restore("preview", snapshot_id="latest")["preview"]
+        self.start(cli_path=str(self.cli))
+        refused = restore("confirm", snapshot_id=preview["snapshot_id"], token=preview["token"])
+        self.assertIn("carpeta de copias cambió", refused["error"])
+        self.assertEqual(sum("restore" in argv and "--force" in argv for argv in self.asked()), 1)
+
+    def test_a_bad_folder_or_limit_stops_instead_of_using_the_default(self):
+        folder = self.tmpdir / "copias"
+        folder.mkdir()
+        (self.tmpdir / "enlace").symlink_to(folder)
+        for path in ("copias", str(self.tmpdir / "nada"), str(self.cli), str(self.tmpdir / "enlace"), f"{folder}/../copias",
+                     r"\\host\share", "//host/share", str(self.tmpdir / "NUL")):
+            self.start(cli_path=str(self.cli), backup_path=path)
+            self.assertIn("carpeta de copias", self.press()["error"])
+            preview = self.call("action.invoke", action_id="ludusavi.restore.preview", game_id=GAME["id"], game=GAME,
+                                snapshot_id="latest", game_running=False, now_s=NOW)
+            self.assertIn("carpeta de copias", preview["error"])
+            self.assertEqual(self.shown("settings.ludusavi")["payload"]["rows"][1]["value"],
+                             "No se encuentra o no se puede usar; elige otra")
+        for limit in ("0", "101", "-1", "1.5", "cinco", "²", "--force"):
+            for key in ("full_limit", "diff_limit"):
+                self.start(cli_path=str(self.cli), **{key: limit})
+                self.assertIn("del 1 al 100", self.press()["error"])
+        self.assertFalse(self.asked())
+
+    def test_the_menu_and_the_card_say_it_plainly(self):
+        self.assertEqual(self.shown("game.context_actions")["payload"]["actions"], [
+            {"id": "ludusavi.backup", "label": "Guardar copia ahora"},
+            {"id": "ludusavi.restore.preview", "label": "Restaurar copia…"},
+        ])
+        self.assertEqual(self.shown("settings.ludusavi")["payload"]["rows"], [
+            {"label": "Estado", "value": "Listo para guardar y restaurar tus partidas"},
+            {"label": "Carpeta de copias", "value": "Carpeta por defecto de Ludusavi"},
+        ])
+        self.start(cli_path=str(self.cli), backup_path=str(self.tmpdir), full_limit="5", diff_limit="10")
+        self.assertEqual(self.shown("settings.ludusavi")["payload"]["rows"][1:], [
+            {"label": "Carpeta de copias", "value": str(self.tmpdir)},
+            {"label": "Copias que se guardan", "value": "Hasta 5 completas y 10 diferenciales"},
+        ])
+        self.start()
+        self.assertEqual(self.shown("settings.ludusavi")["payload"]["rows"],
+                         [{"label": "Estado", "value": "Falta elegir el programa de Ludusavi"}])
+
     def test_what_did_not_end_well_is_never_a_copy(self):
         failed = "Ludusavi no ha podido guardar la copia entera; ábrelo para ver qué ha pasado"
         for name, sentence in {"nadie": "Ludusavi no conoce ningún juego que se llame nadie", "partial": failed, "invalid": failed,
