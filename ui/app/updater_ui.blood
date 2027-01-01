@@ -19,6 +19,8 @@ priv struct UpdateWorker {
     screen: UpdateView,
     offer: Option<playcaddy.app.ReleaseManifest> = .None,
     transfer: Option<UpdateTransfer> = .None,
+    passive: bool = false,
+    auto_checked: bool = false,
 }
 
 priv fn new_updater(exe: str) -> UpdateWorker {
@@ -27,7 +29,7 @@ priv fn new_updater(exe: str) -> UpdateWorker {
         let words = std.text.split_whitespace(line)
         words.pop() ?? ""
     } else { "" }
-    let dir = if std.path.OsPath.from_str(exe).is_absolute() { std.path.parent(exe) ?? "" } else { "" }
+    let dir = playcaddy.app.install_dir_for(exe)
     UpdateWorker { dir, screen: UpdateView { installed } }
 }
 
@@ -92,6 +94,8 @@ priv fn save_update_choice(mut screen: UpdateView, change: playcaddy.app.UpdateP
 priv fn start_update(mut worker: UpdateWorker, mut app: playcaddy.app.AppRuntime, ticket: u64, action: UpdateAction)
     needs { playcaddy.app.PluginWeb, std.sys.Fs, std.sys.Clock } {
     cancel_update(mut worker)
+    worker.passive = false
+    worker.auto_checked = true
     worker.screen.ticket = ticket
     let offer = std.mem.take(mut worker.offer)
     match action {
@@ -123,6 +127,24 @@ priv fn start_update(mut worker: UpdateWorker, mut app: playcaddy.app.AppRuntime
             worker.transfer = .Some(.Downloading(handle))
         },
     }
+}
+
+/// Runs once per interactive session after startup settles. Never opens modals or surfaces errors on offline launch;
+/// only reports when a verified newer release or already-staged restart update is available.
+priv fn start_passive_update_check(mut worker: UpdateWorker, mut app: playcaddy.app.AppRuntime) -> bool
+    needs { playcaddy.app.PluginWeb, std.sys.Fs, std.sys.Clock } {
+    if app.read_only || worker.auto_checked || worker.transfer.is_some() || worker.screen.installed.is_empty() { return false }
+    worker.auto_checked = true
+    load_updates(mut worker, app)
+    if worker.screen.phase is .Ready(_) { return true }
+    if !(worker.screen.phase is .Idle) {
+        worker.screen.phase = .Idle
+        return false
+    }
+    let .Ok(handle) = (try app.check_for_updates()) else { return false }
+    worker.passive = true
+    worker.transfer = .Some(.Checking(handle))
+    false
 }
 
 /// Only report terminal results. Pending handles (including redirects) keep their mutated state.
@@ -165,10 +187,12 @@ priv fn poll_update(mut worker: UpdateWorker, mut app: playcaddy.app.AppRuntime)
 }
 
 priv fn checked_update(mut worker: UpdateWorker, result: playcaddy.app.UpdateCheckResult) {
+    let passive = worker.passive
+    worker.passive = false
     worker.screen.phase = match result {
-        .UpToDate { .. } => .Current,
-        .Skipped(version) => .Skipped(version.clone()),
-        .Error(detail) => .Error(update_error(detail, false)),
+        .UpToDate { .. } => if passive { .Idle } else { .Current },
+        .Skipped(version) => if passive { .Idle } else { .Skipped(version.clone()) },
+        .Error(detail) => if passive { .Idle } else { .Error(update_error(detail, false)) },
         .Available { release, .. } => {
             worker.offer = .Some(release.clone())
             .Available(release.version.clone(), release_summary(release.notes))
@@ -211,6 +235,15 @@ priv fn update_status(phase: UpdatePhase) -> str {
         .Available(version, _) => "Disponible: ${version_label(version)}",
         .Ready(version) => "Lista al reiniciar (${version_label(version)})",
         .Error(message) => message.clone(),
+    }
+}
+
+priv fn update_notice_label(updater: Option<UpdateView>) -> str {
+    let .Some(view) = updater else { return "" }
+    match view.phase {
+        .Available(version, _) => "Nueva ${version_label(version)}",
+        .Ready(version) => "Reiniciar · ${version_label(version)}",
+        _ => "",
     }
 }
 
@@ -281,7 +314,10 @@ priv fn update_press(mut live: Live, key: str, value: f32, now: u64) {
             .Save(.Skip(version.clone()))
         },
         // Use the ordinary close path, including any unsaved-draft warnings. Never launch the pending file.
-        "updater.restart" if view.phase is .Ready(_) => return want_quit(mut live, now),
+        "updater.restart" if view.phase is .Ready(_) => {
+            live.updater_restart = true
+            return want_quit(mut live, now)
+        },
         _ => return,
     }
     let next = view.clone()

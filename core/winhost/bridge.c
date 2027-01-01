@@ -1331,3 +1331,182 @@ int32_t pc_host_resolve_shortcut(const uint8_t *path, uint8_t *output, size_t ca
     if (did_init) { CoUninitialize(); }
     return status;
 }
+
+uint32_t pc_host_current_pid(void)
+{
+    return (uint32_t)GetCurrentProcessId();
+}
+
+/* Wait passively for `pid` to exit without forcing termination. 0 = exited/gone, 1 = timeout, -1 = error. */
+int32_t pc_host_wait_pid(uint32_t pid, uint32_t timeout_ms)
+{
+    if (pid == 0) {
+        return 0;
+    }
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (h == NULL) {
+        DWORD err = GetLastError();
+        return (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_FOUND) ? 0 : -1;
+    }
+    DWORD w = WaitForSingleObject(h, (DWORD)timeout_ms);
+    CloseHandle(h);
+    if (w == WAIT_OBJECT_0) { return 0; }
+    if (w == WAIT_TIMEOUT) { return 1; }
+    return -1;
+}
+
+/* Atomic same-volume executable swap via ReplaceFileW. `backup` may be empty (rollback). 0 = ok, else Win32 error. */
+int32_t pc_host_replace_file(const uint8_t *replaced, const uint8_t *replacement, const uint8_t *backup)
+{
+    if (replaced == NULL || replaced[0] == '\0' || replacement == NULL || replacement[0] == '\0') {
+        return (int32_t)ERROR_INVALID_PARAMETER;
+    }
+    wchar_t *w_replaced = NULL;
+    wchar_t *w_replacement = NULL;
+    wchar_t *w_backup = NULL;
+    if (pc_internal_utf8_to_wide((const char *)replaced, &w_replaced) != PC_OK ||
+        pc_internal_utf8_to_wide((const char *)replacement, &w_replacement) != PC_OK) {
+        pc_free(w_replaced);
+        pc_free(w_replacement);
+        return (int32_t)ERROR_INVALID_PARAMETER;
+    }
+    if (backup != NULL && backup[0] != '\0') {
+        if (pc_internal_utf8_to_wide((const char *)backup, &w_backup) != PC_OK) {
+            pc_free(w_replaced);
+            pc_free(w_replacement);
+            return (int32_t)ERROR_INVALID_PARAMETER;
+        }
+    }
+    BOOL ok = ReplaceFileW(w_replaced, w_replacement, w_backup, REPLACEFILE_WRITE_THROUGH, NULL, NULL);
+    DWORD err = ok ? 0 : GetLastError();
+    pc_free(w_backup);
+    pc_free(w_replacement);
+    pc_free(w_replaced);
+    return (int32_t)err;
+}
+
+/* Launch an executable detached without shell parsing. `arguments` is NUL-separated. 0 = ok, else Win32 error. */
+int32_t pc_host_spawn_detached(const uint8_t *exe, const uint8_t *arguments, size_t arguments_size,
+                               const uint8_t *directory, uint32_t no_window)
+{
+    if (exe == NULL || exe[0] == '\0') {
+        return (int32_t)ERROR_INVALID_PARAMETER;
+    }
+    const char *list[MAX_ARGUMENTS];
+    size_t count = 0;
+    for (size_t at = 0; at < arguments_size; at += strlen((const char *)arguments + at) + 1) {
+        if (count == MAX_ARGUMENTS) { return (int32_t)ERROR_INVALID_PARAMETER; }
+        list[count++] = (const char *)arguments + at;
+    }
+    wchar_t *w_exe = NULL;
+    wchar_t *w_cwd = NULL;
+    wide_builder command = {0};
+    if (pc_internal_utf8_to_wide((const char *)exe, &w_exe) != PC_OK) {
+        return (int32_t)ERROR_INVALID_PARAMETER;
+    }
+    if (directory != NULL && directory[0] != '\0') {
+        if (pc_internal_utf8_to_wide((const char *)directory, &w_cwd) != PC_OK) {
+            pc_free(w_exe);
+            return (int32_t)ERROR_INVALID_PARAMETER;
+        }
+    }
+    pc_worker_options opts = {0};
+    opts.arguments = list;
+    opts.argument_count = count;
+    pc_status st = build_command_line(w_exe, &opts, &command);
+    if (st != PC_OK || command.text == NULL) {
+        pc_free(command.text);
+        pc_free(w_cwd);
+        pc_free(w_exe);
+        return (int32_t)ERROR_INVALID_PARAMETER;
+    }
+    STARTUPINFOW si = {0};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {0};
+    DWORD flags = DETACHED_PROCESS | (no_window ? CREATE_NO_WINDOW : 0u);
+    BOOL ok = CreateProcessW(w_exe, command.text, NULL, NULL, FALSE, flags, NULL, w_cwd, &si, &pi);
+    DWORD err = ok ? 0 : GetLastError();
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    pc_free(command.text);
+    pc_free(w_cwd);
+    pc_free(w_exe);
+    return (int32_t)err;
+}
+
+/* Run `<exe> --version` with redirected stdout and bounded timeout (ms). 0 = exited 0, else error. */
+int32_t pc_host_probe_version(const uint8_t *exe, uint32_t timeout_ms, uint8_t *output, size_t capacity, uint64_t *out)
+{
+    if (out != NULL) { out[0] = 0; out[1] = 0; }
+    if (exe == NULL || exe[0] == '\0' || output == NULL || capacity == 0) {
+        return PC_ERR_INVALID_ARG;
+    }
+    wchar_t *w_exe = NULL;
+    wide_builder command = {0};
+    if (pc_internal_utf8_to_wide((const char *)exe, &w_exe) != PC_OK) {
+        return PC_ERR_INVALID_ARG;
+    }
+    const char *argv[1] = {"--version"};
+    pc_worker_options opts = {0};
+    opts.arguments = argv;
+    opts.argument_count = 1;
+    if (build_command_line(w_exe, &opts, &command) != PC_OK || command.text == NULL) {
+        pc_free(command.text);
+        pc_free(w_exe);
+        return PC_ERR_INVALID_ARG;
+    }
+    SECURITY_ATTRIBUTES sa = {0};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rpipe = NULL, wpipe = NULL;
+    if (!CreatePipe(&rpipe, &wpipe, &sa, 0)) {
+        pc_free(command.text);
+        pc_free(w_exe);
+        return PC_ERR_OS;
+    }
+    SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = {0};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wpipe;
+    si.hStdError = wpipe;
+    PROCESS_INFORMATION pi = {0};
+    BOOL ok = CreateProcessW(w_exe, command.text, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wpipe);
+    pc_free(command.text);
+    pc_free(w_exe);
+    if (!ok) {
+        if (out != NULL) { out[1] = GetLastError(); }
+        CloseHandle(rpipe);
+        return PC_ERR_OS;
+    }
+    CloseHandle(pi.hThread);
+    DWORD wait = WaitForSingleObject(pi.hProcess, (DWORD)timeout_ms);
+    if (wait != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(rpipe);
+        return PC_ERR_TIMEOUT;
+    }
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    size_t total = 0;
+    while (total < capacity) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(rpipe, NULL, 0, NULL, &avail, NULL) || avail == 0) { break; }
+        DWORD want = (DWORD)((capacity - total) < avail ? (capacity - total) : avail);
+        DWORD got = 0;
+        if (!ReadFile(rpipe, output + total, want, &got, NULL) || got == 0) { break; }
+        total += (size_t)got;
+    }
+    CloseHandle(rpipe);
+    if (out != NULL) {
+        out[0] = total;
+        out[1] = exit_code;
+    }
+    return exit_code == 0 ? PC_OK : PC_ERR_OS;
+}

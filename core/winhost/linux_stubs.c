@@ -141,3 +141,31 @@ int32_t pc_host_resolve_shortcut(const uint8_t *path, uint8_t *output, size_t ca
     if (out != NULL) { out[0] = 0; out[1] = 0; }
     return PC_ERR_UNSUPPORTED;
 }
+
+uint32_t pc_host_current_pid(void) { return 0; }
+
+int32_t pc_host_wait_pid(uint32_t pid, uint32_t timeout_ms)
+{
+    (void)pid; (void)timeout_ms;
+    return -1;
+}
+
+int32_t pc_host_replace_file(const uint8_t *replaced, const uint8_t *replacement, const uint8_t *backup)
+{
+    (void)replaced; (void)replacement; (void)backup;
+    return PC_ERR_UNSUPPORTED;
+}
+
+int32_t pc_host_spawn_detached(const uint8_t *exe, const uint8_t *arguments, size_t arguments_size,
+                               const uint8_t *directory, uint32_t no_window)
+{
+    (void)exe; (void)arguments; (void)arguments_size; (void)directory; (void)no_window;
+    return PC_ERR_UNSUPPORTED;
+}
+
+int32_t pc_host_probe_version(const uint8_t *exe, uint32_t timeout_ms, uint8_t *output, size_t capacity, uint64_t *out)
+{
+    (void)exe; (void)timeout_ms; (void)output; (void)capacity;
+    if (out != NULL) { out[0] = 0; out[1] = 0; }
+    return PC_ERR_UNSUPPORTED;
+}

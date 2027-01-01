@@ -41,6 +41,27 @@ pub struct UpdatePreferences {
 
 priv fn channel_name(channel: UpdateChannel) -> str { if channel == .Main { "main" } else { "stable" } }
 
+/// Picks Windows path rules whenever a path carries backslashes or a drive prefix, so Windows paths
+/// resolve identically on Windows hosts and Linux tests instead of failing on POSIX-only `std.path.parent`.
+pub fn updater_path_flavor(path: str) -> std.path.PathFlavor {
+    if path.contains("\\") || (path.len() >= 2 && path.byte(1) == ':') {
+        std.path.PathFlavor.Windows
+    } else { std.path.host_flavor() }
+}
+
+/// Trusted parent directory of an absolute executable path, or `""` if relative/root/empty.
+pub fn install_dir_for(exe: str) -> str {
+    if exe.is_empty() { return "" }
+    let flavor = updater_path_flavor(exe)
+    if !std.path.OsPath.from_str(exe).is_absolute_in(flavor) { return "" }
+    let dir = std.path.parent_in(flavor, exe) ?? ""
+    if dir == exe || dir.is_empty() { "" } else { dir }
+}
+
+pub fn join_install(dir: str, name: str) -> str {
+    std.path.join_in(updater_path_flavor(dir), dir, name)
+}
+
 /// Same (key, value_json) rows as AppRuntime.settings and its transactional save_settings.
 priv fn update_preferences(rows: Vec<(str, str)>) -> UpdatePreferences {
     let prefs = UpdatePreferences {}
@@ -398,7 +419,7 @@ priv fn restart_update(info: PendingUpdate, path: str) -> StagedUpdate fails { U
 /// Different profiles can share one install. Serialize only publication and recovery, never network I/O.
 priv fn update_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
     if dir.is_empty() || std.sys.Fs.lstat(dir)?.kind != .Dir { fail UpdateError.Failed("invalid install directory") }
-    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(dir, "update-pending"))? else { fail UpdateError.Failed("updater busy") }
+    let .Some(lock) = std.sys.Fs.try_lock_path(join_install(dir, "update-pending"))? else { fail UpdateError.Failed("updater busy") }
     lock
 }
 
@@ -410,9 +431,9 @@ priv fn remove_update_file(path: str) needs { std.sys.Fs } fails { std.sys.IoErr
 priv fn stage_update(dir: str, release: ReleaseManifest, bytes: [u8]) -> StagedUpdate needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
     let lock = update_lock(dir)?
     defer std.sys.Fs.Lock.release(move lock)
-    let staging = std.path.join(dir, "PlayCaddy.exe.staging")
-    let path = std.path.join(dir, "PlayCaddy.exe.pending")
-    let marker = std.path.join(dir, "update-pending.json")
+    let staging = join_install(dir, "PlayCaddy.exe.staging")
+    let path = join_install(dir, "PlayCaddy.exe.pending")
+    let marker = join_install(dir, "update-pending.json")
     if std.sys.Fs.exists(marker)? { fail UpdateError.Failed("update already pending") }
     remove_update_file(staging)?
     remove_update_file(path)?
@@ -446,10 +467,10 @@ priv fn pending_update(dir: str, current: str, prefs: UpdatePreferences) -> Opti
     needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
     let lock = update_lock(dir)?
     defer std.sys.Fs.Lock.release(move lock)
-    remove_update_file(std.path.join(dir, "PlayCaddy.exe.staging"))?
-    let marker = std.path.join(dir, "update-pending.json")
+    remove_update_file(join_install(dir, "PlayCaddy.exe.staging"))?
+    let marker = join_install(dir, "update-pending.json")
     if !std.sys.Fs.exists(marker)? {
-        remove_update_file(std.path.join(dir, "PlayCaddy.exe.pending"))?
+        remove_update_file(join_install(dir, "PlayCaddy.exe.pending"))?
         return .None
     }
     let staged = recover_pending(dir, { path, limit => try std.sys.Fs.read_regular_bounded_nofollow(path, limit) }, remove_update_file)?
@@ -463,8 +484,8 @@ priv fn pending_update(dir: str, current: str, prefs: UpdatePreferences) -> Opti
 
 priv fn recover_pending(dir: str, read: (str, u64) -> Result<std.bytes.Bytes, std.sys.IoError>, remove: str -> () fails E)
     -> StagedUpdate fails { UpdateError, E } {
-    let path = std.path.join(dir, "PlayCaddy.exe.pending")
-    let marker = std.path.join(dir, "update-pending.json")
+    let path = join_install(dir, "PlayCaddy.exe.pending")
+    let marker = join_install(dir, "update-pending.json")
     try {
         let .Ok(raw) = read(marker, 1024) else { fail UpdateError.Failed("unreadable pending metadata") }
         let text = raw.to_str() catch { _ => fail UpdateError.Failed("invalid pending metadata") }
@@ -478,4 +499,65 @@ priv fn recover_pending(dir: str, read: (str, u64) -> Result<std.bytes.Bytes, st
         remove(path)?
         fail e
     } }
+}
+
+priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return true }
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+/// Checks whether a verified pending update should be applied on startup before opening the GUI.
+/// Cleans up stale/same-version markers so an already-applied update can never loop.
+pub fn should_apply_on_startup(dir: str, current: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() || current.is_empty() { return .None }
+    let marker = join_install(dir, "update-pending.json")
+    if !(std.sys.Fs.exists(marker) ?? false) { return .None }
+    let lock = (try update_lock(dir)).ok() ?? return .None
+    defer std.sys.Fs.Lock.release(move lock)
+    let _ = remove_best_effort(join_install(dir, "PlayCaddy.exe.staging"))
+    let staged = (try recover_pending(dir, { path, limit => try std.sys.Fs.read_regular_bounded_nofollow(path, limit) }, remove_update_file)).ok() ?? return .None
+    let apply = (try newer_build(current, staged.version, staged.channel)).ok() ?? false
+    if !apply || staged.version == current {
+        let _ = remove_best_effort(marker)
+        let _ = remove_best_effort(staged.staged_path)
+        return .None
+    }
+    .Some(staged.version)
+}
+
+/// Best-effort cleanup of leftover helper and backup binaries after a successful startup.
+pub fn cleanup_updater_artifacts(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    if std.sys.Fs.exists(join_install(dir, "update-pending.json")) ?? true { return }
+    let _ = remove_best_effort(join_install(dir, "PlayCaddy.updater.exe"))
+    let _ = remove_best_effort(join_install(dir, "PlayCaddy.exe.bak"))
+    let _ = remove_best_effort(join_install(dir, "PlayCaddy.exe.staging"))
+}
+
+/// Re-verifies the staged pair immediately before replacement, swaps via `replace(target, pending, backup)`,
+/// verifies the replaced executable via `verify_new(target, version)`, and rolls back on verification failure.
+pub fn apply_staged_update(dir: str, replace: (str, str, str) -> bool, verify_new: (str, str) -> bool) -> str
+    needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    let lock = update_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let target = join_install(dir, "PlayCaddy.exe")
+    let backup = join_install(dir, "PlayCaddy.exe.bak")
+    let marker = join_install(dir, "update-pending.json")
+    remove_update_file(join_install(dir, "PlayCaddy.exe.staging"))?
+    let staged = recover_pending(dir, { path, limit => try std.sys.Fs.read_regular_bounded_nofollow(path, limit) }, remove_update_file)?
+    if !std.sys.Fs.exists(target)? { fail UpdateError.Failed("missing target executable") }
+    remove_update_file(backup)?
+    if !replace(target, staged.staged_path, backup) {
+        fail UpdateError.Failed("executable replacement failed")
+    }
+    if !verify_new(target, staged.version) {
+        let _ = replace(target, backup, "")
+        let _ = remove_best_effort(marker)
+        let _ = remove_best_effort(staged.staged_path)
+        fail UpdateError.Failed("replaced executable verification failed")
+    }
+    let _ = remove_best_effort(marker)
+    let _ = remove_best_effort(staged.staged_path)
+    let _ = remove_best_effort(backup)
+    staged.version
 }

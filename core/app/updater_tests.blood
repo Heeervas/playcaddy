@@ -183,6 +183,66 @@ test "updater rechecks SHA-256 and rolls back both pending files on corruption" 
     assert fs.read("app/PlayCaddy.exe")? == std.bytes.of_str("running")
 }
 
+test "updater resolves Windows and POSIX install directories and joins native separators" {
+    assert install_dir_for("C:\\Programs\\PlayCaddy\\PlayCaddy.exe") == "C:\\Programs\\PlayCaddy"
+    assert join_install("C:\\Programs\\PlayCaddy", "PlayCaddy.exe.pending") == "C:\\Programs\\PlayCaddy\\PlayCaddy.exe.pending"
+    assert install_dir_for("/opt/playcaddy/PlayCaddy") == "/opt/playcaddy"
+    assert join_install("/opt/playcaddy", "update-pending.json") == "/opt/playcaddy/update-pending.json"
+    assert install_dir_for("") == ""
+    assert install_dir_for("PlayCaddy.exe") == ""
+    assert install_dir_for("relative\\PlayCaddy.exe") == ""
+    assert install_dir_for("C:\\") == ""
+}
+
+test "updater apply_staged_update verifies, retires marker on success, and rolls back on broken binary" {
+    let metadata = "{\"version\":\"0.2.0\",\"channel\":\"stable\",\"byte_size\":3,\"sha256\":\"$ABC_HASH\"}"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/PlayCaddy.exe", "old")?
+        std.sys.write_text("/app/PlayCaddy.exe.pending", "abc")?
+        std.sys.write_text("/app/update-pending.json", metadata)?
+        assert should_apply_on_startup("/app", "0.1.0") == .Some("0.2.0")
+
+        // Verify rollback when replaced binary fails probe
+        let calls: Vec<str> = []
+        let rolled_back = try {
+            let _ = apply_staged_update("/app", { target, src, bak =>
+                calls.push("$target|$src|$bak")
+                if !bak.is_empty() {
+                    let cur = std.sys.Fs.read(target) ?? []
+                    let _ = try std.sys.Fs.write(bak, cur)
+                }
+                let next = std.sys.Fs.read(src) ?? []
+                (try std.sys.Fs.write(target, next)).is_ok()
+            }, { _target, _ver => false })?
+            false
+        } catch { UpdateError.Failed(_) => true, _ => ? }
+        assert rolled_back && calls.len() == 2
+        assert std.sys.Fs.read_text("/app/PlayCaddy.exe")? == "old"
+        assert !std.sys.Fs.exists("/app/update-pending.json")?
+
+        // Verify clean swap + marker/backup retirement on success
+        std.sys.write_text("/app/PlayCaddy.exe.pending", "abc")?
+        std.sys.write_text("/app/update-pending.json", metadata)?
+        let applied = apply_staged_update("/app", { target, src, bak =>
+            let cur = std.sys.Fs.read(target) ?? []
+            let _ = try std.sys.Fs.write(bak, cur)
+            let next = std.sys.Fs.read(src) ?? []
+            (try std.sys.Fs.write(target, next)).is_ok()
+        }, { target, ver => ver == "0.2.0" && (try std.sys.Fs.read_text(target)).ok() == .Some("abc") })?
+        assert applied == "0.2.0"
+        assert std.sys.Fs.read_text("/app/PlayCaddy.exe")? == "abc"
+        assert !std.sys.Fs.exists("/app/update-pending.json")?
+        assert !std.sys.Fs.exists("/app/PlayCaddy.exe.bak")?
+
+        // Same-version startup cleans up stale marker without looping
+        std.sys.write_text("/app/PlayCaddy.exe.pending", "abc")?
+        std.sys.write_text("/app/update-pending.json", metadata)?
+        assert should_apply_on_startup("/app", "0.2.0").is_none()
+        assert !std.sys.Fs.exists("/app/update-pending.json")?
+    }
+}
+
 @tag("db_native")
 test "release staging publishes only verified bytes and rolls back a corrupted pending binary" {
     let release = parse_github_release_json(release_json(), .Stable)?

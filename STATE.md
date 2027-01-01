@@ -1,6 +1,6 @@
 # PlayCaddy — current state
 
-**Release `v0.2.0` · 2027-01-01.** The [design brief](docs/change-brief.md) defines the architectural targets and [docs/DESIGN.md](docs/DESIGN.md) owns the UI visual design system. The coordinator integrates branches through `wheelsdown`.
+**Release `v0.2.1` · 2027-01-01.** The [design brief](docs/change-brief.md) defines the architectural targets and [docs/DESIGN.md](docs/DESIGN.md) owns the UI visual design system. The coordinator integrates branches through `wheelsdown`.
 
 ## In this tree
 
@@ -13,7 +13,7 @@
   - While gaming: `12.5 MiB` Private WS and `0.62%` CPU (`>515 MiB` freed vs Playnite).
 - **27 Bundled Plugin Packages:** 23 sandboxed Lua plugins + 4 Trusted Workers (`xbox-library`, `ludusavi`, `sunshine`, `rubylight`), with community marketplace at [`Heeervas/playcaddy-plugins`](https://github.com/Heeervas/playcaddy-plugins).
 
-## Known limitations (v0.2.0)
+## Known limitations (v0.2.1)
 
 - Account-only store sign-in (`battlenet-library`, `playstation-library`, `ubisoft-library`) remains opt-in / partial (local installation discovery covers installed games on Battle.net and Ubisoft).
 - Trusted Workers (`ludusavi`, `sunshine`, `xbox-library`, `rubylight`) require external binaries/setup and explicit SHA-256-bound user consent.

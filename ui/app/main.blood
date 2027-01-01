@@ -12,10 +12,13 @@ priv fn take_mem_trace(mut args: Vec<str>) -> bool {
     (try args.remove(index)).is_ok()
 }
 
+@derive(Copy)
+priv struct RestartSignal { restart: bool = false }
+
 priv layer Native(trace: bool, work: view std.sync.Channel<Work>, updates: view std.sync.Channel<Update>,
     art_work: view std.sync.Channel<ArtJob>, art_done: view std.sync.Channel<ArtResult>,
     bridge: view Shared<Mutex<Bridge>>, videos: view std.sync.Channel<VideoJob>, screen: view Shared<Mutex<VideoDesk>>,
-    device_entropy: view Vec<u8>): playcaddy.app.Frontend needs {
+    device_entropy: view Vec<u8>, restart_slot: view Shared<Mutex<RestartSignal>>): playcaddy.app.Frontend needs {
     ui.WindowHost, Feedback, Tray, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost,
 } {
     fn allow_foreground() { Tray.allow_foreground() }
@@ -28,12 +31,109 @@ priv layer Native(trace: bool, work: view std.sync.Channel<Work>, updates: view 
             }
             if seeded is .Err(e) { playcaddy.app.diag(app.root, "sync", "device_id_seed error=$e", true) }
         }
-        desktop(mut app, request, trace, work, updates, art_work, art_done, bridge, videos, screen)
+        desktop(mut app, request, trace, work, updates, art_work, art_done, bridge, videos, screen, restart_slot)
     }
+}
+
+priv fn is_updater_helper(exe: str) -> bool {
+    exe.ascii_lower_str().ends_with("playcaddy.updater.exe")
+}
+
+priv fn is_interactive_launch(args: Vec<str>) -> bool {
+    if args.len() == 1 && args[0].starts_with("playcaddy://") { return false }
+    for arg in args {
+        if arg is "--version" | "-V" | "--help" | "-h" | "--plugin-host" | "--bench" | "--capture" | "--import-playnite-creds" | "--apply-update" | "--uri" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn forwarded_launch_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a is "--fullscreen" | "--desktop" {
+            out.push(a.clone())
+        } else if (a == "--data-dir" || a == "--locale") && i + 1 < args.len() {
+            out.push(a.clone())
+            out.push(args[i + 1].clone())
+            i += 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn launch_updater_helper(exe: str, forwarded: Vec<str>) -> bool needs { playcaddy.winhost.Bridge, std.sys.Fs } {
+    if !(std.os.target() is .Windows) || exe.is_empty() || is_updater_helper(exe) { return false }
+    let dir = playcaddy.app.install_dir_for(exe)
+    if dir.is_empty() { return false }
+    let helper = playcaddy.app.join_install(dir, "PlayCaddy.updater.exe")
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(exe, 67_108_864u64)).ok() ?? return false
+    if (try std.sys.Fs.write_atomic(helper, bytes)).is_err() { return false }
+    let pid = playcaddy.winhost.current_pid()
+    let helper_args: Vec<str> = ["--apply-update", "$pid", "--relaunch"]
+    for a in forwarded { helper_args.push(a.clone()) }
+    playcaddy.winhost.spawn_detached(helper, helper_args, dir, true) == 0
+}
+
+priv fn retry_win_replace(replaced: str, replacement: str, backup: str) -> bool needs { playcaddy.winhost.Bridge, std.sys.Clock } {
+    for attempt in 0u64..15 {
+        if playcaddy.winhost.replace_file(replaced, replacement, backup) == 0 { return true }
+        if attempt + 1 < 15 { std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 }) }
+    }
+    false
+}
+
+priv fn win_verify_version(exe: str, expected: str) -> bool needs { playcaddy.winhost.Bridge } {
+    let .Some(out) = playcaddy.winhost.probe_version(exe, 10_000u32) else { return false }
+    let text = out.trim()
+    if expected.starts_with("main-") { return !text.is_empty() && text.ascii_lower_str().contains("playcaddy") }
+    text.contains(expected)
+}
+
+priv fn run_apply_update(exe: str, args: Vec<str>) -> u8 needs { playcaddy.winhost.Bridge, std.sys.Fs, std.sys.Clock } {
+    if !(std.os.target() is .Windows) || args.len() < 2 { return 1 }
+    let pid = (try std.num.parse_u64(args[1])).ok() ?? return 1
+    let relaunch = args.contains("--relaunch")
+    let forwarded = forwarded_launch_args(args)
+    let dir = playcaddy.app.install_dir_for(exe)
+    if dir.is_empty() { return 1 }
+    if pid > 0 && pid <= std.u32.MAX.to_u64() {
+        if playcaddy.winhost.wait_pid(pid.to_u32(), 30_000u32) != 0 { return 1 }
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
+    }
+    let applied: Option<str> = try playcaddy.app.apply_staged_update(
+        dir,
+        { target, pending, backup => retry_win_replace(target, pending, backup) },
+        { target, expected => win_verify_version(target, expected) },
+    )
+    if applied.is_none() { return 1 }
+    if relaunch {
+        let target_exe = playcaddy.app.join_install(dir, "PlayCaddy.exe")
+        let _ = playcaddy.winhost.spawn_detached(target_exe, forwarded, dir, false)
+    }
+    0
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc } {
     let args = std.os.args()
+    let exe = std.sys.Process.self_path() ?? ""
+    if args.len() >= 2 && args[0] == "--apply-update" {
+        return provide { playcaddy.winhost.Bridge } { run_apply_update(exe, args) }
+    }
+    let forwarded = forwarded_launch_args(args)
+    if std.os.target() is .Windows && is_interactive_launch(args) && !is_updater_helper(exe) {
+        let dir = playcaddy.app.install_dir_for(exe)
+        if playcaddy.app.should_apply_on_startup(dir, playcaddy.app.app_version()).is_some() {
+            let launched = provide { playcaddy.winhost.Bridge } { launch_updater_helper(exe, forwarded) }
+            if launched { return 0 }
+        } else {
+            playcaddy.app.cleanup_updater_artifacts(dir)
+        }
+    }
     let trace = take_mem_trace(mut args)
     let device_entropy = std.sys.Random.bytes(32u64) ?? []
     let work = std.sync.Channel.new<Work>(64)
@@ -52,7 +152,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     let videos = std.sync.Channel.new<VideoJob>(8)
     let screen = Shared.new_mutex(VideoDesk {})
     let discord_slot = Shared.new_mutex(playcaddy.app.DiscordSlot {})
-    let exe = std.sys.Process.self_path() ?? ""
+    let restart_slot = Shared.new_mutex(RestartSignal {})
     let program_data = std.sys.Env.var("ProgramData") ?? ""
     let app_data = std.sys.Env.var("APPDATA") ?? ""
     let local_data = std.sys.Env.var("LOCALAPPDATA") ?? ""
@@ -65,6 +165,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     defer std.sync.Channel.release(move videos)
     defer Shared.release_mutex(move screen)
     defer Shared.release_mutex(move discord_slot)
+    defer Shared.release_mutex(move restart_slot)
     provide { std.tasks.PoolTasks } {
         scope {
             let task = fork {
@@ -112,7 +213,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             let result = provide { playcaddy.winhost.Bridge } {
                 provide { playcaddy.winhost.Windows } {
                     provide { WindowsPackages } {
-                        provide { ui.WindowHost, Feedback, Tray, MemoryProbe, playcaddy.app.GameHost.Live, WindowsPrograms, playcaddy.app.GameHost.WithSteam, Native(trace, work, updates, art_work, art_done, bridge, videos, screen, device_entropy) } {
+                        provide { ui.WindowHost, Feedback, Tray, MemoryProbe, playcaddy.app.GameHost.Live, WindowsPrograms, playcaddy.app.GameHost.WithSteam, Native(trace, work, updates, art_work, art_done, bridge, videos, screen, device_entropy, restart_slot) } {
                             if std.os.target() is .Windows {
                                 provide { WindowsKeys(store_clients), WindowsDiscordIpc } {
                                     if trace { provide { GuiArgs(args) } { playcaddy.app.run_with_keys() } }
@@ -142,6 +243,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
             std.tasks.Task.join_ok(move art_three)
             std.tasks.Task.join_ok(move art_four)
             // The library is closed and every plugin has ended: a server or a video file that does not answer holds nothing up.
+            if result == 0 && std.os.target() is .Windows && restart_slot.with_mutex({ s => s.restart }) {
+                let _ = provide { playcaddy.winhost.Bridge } { launch_updater_helper(exe, forwarded) }
+            }
             let busy = close_web(web, desk)
             if !video_ended(screen) || busy { std.os.exit(result) }
             std.tasks.Task.join_ok(move network)
@@ -157,7 +261,7 @@ priv const WARMUP: u64 = 15
 priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startup, trace: bool,
     work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
     art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>, bridge: Shared<Mutex<Bridge>>,
-    videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> u8
+    videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>, restart_slot: Shared<Mutex<RestartSignal>>) -> u8
     needs { ui.WindowHost, Feedback, Tray, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let vp = playcaddy.theme_engine.Viewport { width: 2560.0, height: 1440.0 }
     let measured = request.capture.is_some()
@@ -207,7 +311,7 @@ priv fn desktop(mut app: playcaddy.app.AppRuntime, request: playcaddy.app.Startu
             app.logos = std.mem.take(mut live.state.game_logos)
             if sh.is_open() { release_art(mut sh, mut live.state, mut live.art) }
         }
-        return interactive(mut app, mut sh, mut live, request.capture, trace, work, updates, art_work, art_done, bridge, videos, screen)
+        return interactive(mut app, mut sh, mut live, request.capture, trace, work, updates, art_work, art_done, bridge, videos, screen, restart_slot)
     }
     let art = ArtState {}
     defer {
@@ -290,7 +394,7 @@ priv fn report(s: playcaddy.diagnostics.FrameStats, loop_p99: u64, headless: boo
 priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut live: Live, shots: Option<str>, trace: bool,
     work: std.sync.Channel<Work>, updates: std.sync.Channel<Update>,
     art_work: std.sync.Channel<ArtJob>, art_done: std.sync.Channel<ArtResult>, bridge: Shared<Mutex<Bridge>>,
-    videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>) -> u8
+    videos: std.sync.Channel<VideoJob>, screen: Shared<Mutex<VideoDesk>>, restart_slot: Shared<Mutex<RestartSignal>>) -> u8
     needs { ui.WindowHost, Feedback, Tray, MemoryProbe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, playcaddy.app.GameHost } {
     let now = std.perf.now_ns() / 1_000_000
     // Without them his unsaved changes and his settings would be taken for none, and written over.
@@ -327,6 +431,9 @@ priv fn interactive(mut app: playcaddy.app.AppRuntime, mut sh: ui.Window, mut li
     } else {
         life.action = game_action(.None, live.state.playing_game_id, live.settings.saved())
         run_window(mut live, mut sh, mut life, trace, work, updates, art_work, art_done, bridge, videos, screen)
+        if live.quit && live.updater_restart {
+            restart_slot.with_mutex { s => s.restart = true }
+        }
     }
     for update in std.mem.take(mut live.deferred) {
         if update is .Drawer(.Kept(ok)) { draft_kept(mut live, ok) }

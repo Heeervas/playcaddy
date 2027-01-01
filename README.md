@@ -2,7 +2,7 @@
 
 **Fast, lightweight, local-first native Windows game launcher — an open-source Playnite & GOG Galaxy alternative without Electron or permanent Chromium.**
 
-[![Release v0.2.0](https://img.shields.io/badge/release-v0.2.0-crimson)](https://github.com/Heeervas/playcaddy/releases/tag/v0.2.0)
+[![Release v0.2.1](https://img.shields.io/badge/release-v0.2.1-crimson)](https://github.com/Heeervas/playcaddy/releases/tag/v0.2.1)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)]()
 [![Plugins Marketplace](https://img.shields.io/badge/plugins-playcaddy--plugins-emerald)](https://github.com/Heeervas/playcaddy-plugins)
@@ -63,7 +63,7 @@ Measured on Windows 11 (`2560×1440` on a `144 Hz` test monitor, RX 9070 XT stoc
 
 ## Easy Install — Humans (30 seconds)
 
-1. Download **`PlayCaddy-v0.2.0-win-x64.zip`** from [GitHub Releases](https://github.com/Heeervas/playcaddy/releases/tag/v0.2.0).
+1. Download **`PlayCaddy-v0.2.1-win-x64.zip`** from [GitHub Releases](https://github.com/Heeervas/playcaddy/releases/tag/v0.2.1).
 2. Extract anywhere (e.g., `C:\Tools\PlayCaddy` or `%LOCALAPPDATA%\Programs\PlayCaddy`) — 100% portable, no installer required.
 3. Run **`PlayCaddy.exe`**.
 4. Follow the built-in **3-step onboarding** in **Inicio**:
@@ -82,7 +82,7 @@ PlayCaddy is designed to be **agent-friendly out of the box**: verified release 
 ### 1. One-shot PowerShell install with SHA-256 verification (Windows x64)
 
 ```powershell
-$ver = "v0.2.0"
+$ver = "v0.2.1"
 $dest = "$env:LOCALAPPDATA\Programs\PlayCaddy"
 $base = "https://github.com/Heeervas/playcaddy/releases/download/$ver"
 New-Item -ItemType Directory -Force $dest | Out-Null
@@ -97,7 +97,7 @@ Expand-Archive -Path "$env:TEMP\PlayCaddy.zip" -DestinationPath $dest -Force
 
 ### 2. Copy-paste prompt for your AI coding agent
 
-> Install PlayCaddy `v0.2.0` from `https://github.com/Heeervas/playcaddy/releases/tag/v0.2.0` into `%LOCALAPPDATA%\Programs\PlayCaddy`, verify `SHA256SUMS.txt`, and if I have an existing Playnite installation, close Playnite cleanly (`Playnite.DesktopApp.exe --shutdown`) and run a **read-only** migration using `PlayCaddy.Import` + `PlayCaddy.exe --import-playnite-creds` (never modify Playnite's folder). Then walk me through the free API keys in `docs/API-KEYS.md` and register `PlayCaddy.Mcp` in my MCP config.
+> Install PlayCaddy `v0.2.1` from `https://github.com/Heeervas/playcaddy/releases/tag/v0.2.1` into `%LOCALAPPDATA%\Programs\PlayCaddy`, verify `SHA256SUMS.txt`, and if I have an existing Playnite installation, close Playnite cleanly (`Playnite.DesktopApp.exe --shutdown`) and run a **read-only** migration using `PlayCaddy.Import` + `PlayCaddy.exe --import-playnite-creds` (never modify Playnite's folder). Then walk me through the free API keys in `docs/API-KEYS.md` and register `PlayCaddy.Mcp` in my MCP config.
 
 ### 3. CLI & Deep-Link Automation Reference
 
